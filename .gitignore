@@ -7,3 +7,11 @@ experience.log
 config.txt
 node_modules/
 *.pid
+*.exe
+selfshot*.png
+wpf-*.png
+shot-*.png
+skin3d-shot.png
+capture.*
+*.pfx
+*.cer

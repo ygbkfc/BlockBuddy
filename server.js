@@ -340,7 +340,7 @@ const server = http.createServer(async (req, res) => {
       const buf = Buffer.from(m[1], 'base64')
       // PNG IHDR 宽高校验: 皮肤须 64x64 或 64x32
       const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20)
-      if (w !== 64 || (h !== 64 && h !== 32)) return json(res, 400, { ok: false, error: `皮肤尺寸不对: ${w}x${h}, 要 64x64` })
+      if (w % 64 !== 0 || (h !== w && h !== w / 2)) return json(res, 400, { ok: false, error: `这不是 Minecraft 皮肤格式: ${w}x${h}, 要 64x64 新格式或 64x32 旧格式` })
       const safe = (name || 'custom').replace(/[^\w\- ]/g, '').trim().replace(/\s+/g, '-') || 'custom'
       const file = safe + '.png'
       fs.writeFileSync(path.join(SKIN_DIR, file), buf)

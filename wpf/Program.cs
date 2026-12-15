@@ -1,0 +1,987 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("BlockBuddy 方块伙伴")]
+[assembly: AssemblyDescription("Minecraft AI 陪玩机器人，Blockbox 家族")]
+[assembly: AssemblyCompany("小乂656")]
+[assembly: AssemblyProduct("BlockBuddy 方块伙伴")]
+[assembly: AssemblyCopyright("Copyright © 2026 小乂656 (guibin)")]
+[assembly: AssemblyTrademark("BlockBuddy")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+
+namespace BlockBuddy
+{
+    public class App : Application
+    {
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            App app = new App();
+            MainWin win = new MainWin(args);
+            app.Run(win.Win);
+        }
+    }
+
+    public class MainWin
+    {
+        Window win;
+        string appDir, settingsFile, skinDir, runtimeDir, logFile, cmdFile;
+        Dictionary<string, object> settings;
+        Process botProc, viaProc;
+        // 3D
+        Viewport3D viewport;
+        Model3DGroup rootGroup, headGroup, armR, armL, legR, legL;
+        PerspectiveCamera camera;
+        double yaw = 0.5, pitch = 0.12, camDist = 58, yawTarget = double.NaN;
+        string animMode = "idle";
+        bool dragging; Point lastMouse;
+        string curSkin = "muse-blue.png";
+        DispatcherTimer statusTimer;
+
+        T F<T>(string name) where T : class { return win.FindName(name) as T; }
+
+        string startPage = "", shotPath = "";
+        public MainWin(string[] args)
+        {
+            foreach (string a in args)
+            {
+                if (a.StartsWith("--page=")) startPage = a.Substring(7);
+                if (a.StartsWith("--shot=")) shotPath = a.Substring(7);
+            }
+            appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            // exe 放在软件根目录时 settings/skins/runtime 就在旁边
+            settingsFile = Path.Combine(appDir, "settings.json");
+            skinDir = Path.Combine(appDir, "skins");
+            runtimeDir = Path.Combine(appDir, "runtime");
+            Directory.CreateDirectory(skinDir); Directory.CreateDirectory(runtimeDir);
+            logFile = Path.Combine(runtimeDir, "bot.log");
+            cmdFile = Path.Combine(runtimeDir, "commands.txt");
+            LoadSettings();
+
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("MainWindow.xaml"))
+            {
+                win = (Window)XamlReader.Load(s);
+            }
+            try
+            {
+                using (Stream ls = Assembly.GetExecutingAssembly().GetManifestResourceStream("blockbuddy.png"))
+                {
+                    if (ls != null)
+                    {
+                        BitmapImage logo = new BitmapImage();
+                        logo.BeginInit(); logo.CacheOption = BitmapCacheOption.OnLoad;
+                        logo.StreamSource = ls; logo.EndInit(); logo.Freeze();
+                        F<Image>("LogoImg").Source = logo;
+                    }
+                }
+            }
+            catch { }
+            WireUi();
+            Build3D();
+            FillUi();
+            LoadSkin(curSkin);
+            RefreshSkinList();
+            statusTimer = new DispatcherTimer();
+            statusTimer.Interval = TimeSpan.FromSeconds(3);
+            statusTimer.Tick += delegate { RefreshStatus(); };
+            statusTimer.Start();
+            RefreshStatus();
+            // 入场动画: 窗口淡入上浮 (启动器质感)
+            win.Opacity = 0;
+            win.Loaded += delegate
+            {
+                DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(420));
+                win.BeginAnimation(Window.OpacityProperty, fade);
+                if (shotPath != "")
+                {
+                    DispatcherTimer t = new DispatcherTimer();
+                    t.Interval = TimeSpan.FromMilliseconds(1500);
+                    t.Tick += delegate
+                    {
+                        t.Stop();
+                        try
+                        {
+                            int w = (int)win.ActualWidth, h = (int)win.ActualHeight;
+                            RenderTargetBitmap rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+                            rtb.Render(win);
+                            using (FileStream fs = new FileStream(shotPath, FileMode.Create))
+                            {
+                                PngBitmapEncoder enc = new PngBitmapEncoder();
+                                enc.Frames.Add(BitmapFrame.Create(rtb));
+                                enc.Save(fs);
+                            }
+                        }
+                        catch { }
+                        Application.Current.Shutdown();
+                    };
+                    t.Start();
+                }
+            };
+        }
+
+        public Window Win { get { return win; } }
+
+        // ---------- 设置 ----------
+        Dictionary<string, object> Defaults()
+        {
+            Dictionary<string, object> b = new Dictionary<string, object>();
+            b["survivalFirst"] = true; b["chatFrequency"] = 5; b["prankFrequency"] = 2;
+            b["developmentStage"] = 1; b["buildHouse"] = false; b["homeX"] = ""; b["homeZ"] = "";
+            b["markX"] = 1337; b["markZ"] = -1577; b["followDistance"] = 2; b["autoSurvival"] = true;
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["serverHost"] = ""; d["serverPort"] = 25565; d["serverVersion"] = "26.4";
+            d["useViaProxy"] = true; d["viaProxyPort"] = 25568; d["botName"] = "Muse"; d["ownerName"] = "";
+            d["coreDir"] = @"D:\ygb13\Documents\work\muse-bot";
+            d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
+            d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["personalityCustom"] = "";
+            d["behavior"] = b; d["skin"] = "muse-blue.png";
+            return d;
+        }
+        void LoadSettings()
+        {
+            settings = Defaults();
+            try
+            {
+                if (File.Exists(settingsFile))
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> raw = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(settingsFile, Encoding.UTF8));
+                    foreach (KeyValuePair<string, object> kv in raw)
+                    {
+                        if (kv.Key == "behavior" && kv.Value is Dictionary<string, object>)
+                        {
+                            Dictionary<string, object> b = (Dictionary<string, object>)settings["behavior"];
+                            foreach (KeyValuePair<string, object> bk in (Dictionary<string, object>)kv.Value) b[bk.Key] = bk.Value;
+                        }
+                        else settings[kv.Key] = kv.Value;
+                    }
+                }
+            }
+            catch { }
+            curSkin = S("skin"); if (curSkin == "") curSkin = "muse-blue.png";
+        }
+        string S(string k) { object v; return settings.TryGetValue(k, out v) && v != null ? v.ToString() : ""; }
+        bool B(string k) { object v; return settings.TryGetValue(k, out v) && v is bool && (bool)v; }
+        Dictionary<string, object> Beh() { return (Dictionary<string, object>)settings["behavior"]; }
+        string BS(string k) { object v; return Beh().TryGetValue(k, out v) && v != null ? v.ToString() : ""; }
+        bool BB(string k) { object v; return Beh().TryGetValue(k, out v) && v is bool && (bool)v; }
+        string CleanKey(string k)
+        {
+            if (k == null) return "";
+            k = k.Trim().Trim('"', '\'', '“', '”');
+            k = Regex.Replace(k, @"[\s\u200B-\u200D\uFEFF]", "");
+            return k;
+        }
+        int ToInt(string s, int def) { int n; return int.TryParse((s ?? "").Trim(), out n) ? n : def; }
+
+        void SaveSettings()
+        {
+            settings["serverHost"] = F<TextBox>("TxtHost").Text.Trim();
+            settings["serverPort"] = ToInt(F<TextBox>("TxtPort").Text, 25565);
+            settings["serverVersion"] = F<TextBox>("TxtVersion").Text.Trim();
+            settings["botName"] = F<TextBox>("TxtBotName").Text.Trim();
+            settings["ownerName"] = F<TextBox>("TxtOwner").Text.Trim();
+            settings["useViaProxy"] = F<CheckBox>("ChkVia").IsChecked == true;
+            settings["coreDir"] = F<TextBox>("TxtCoreDir").Text.Trim();
+            settings["aiEnabled"] = F<CheckBox>("ChkAi").IsChecked == true;
+            settings["aiBaseUrl"] = F<TextBox>("TxtAiUrl").Text.Trim();
+            string key = CleanKey(F<PasswordBox>("TxtAiKey").Password);
+            if (key != "") settings["aiApiKey"] = key;
+            settings["aiModel"] = F<ComboBox>("CmbAiModel").Text.Trim();
+            ComboBoxItem prov = F<ComboBox>("CmbAiProvider").SelectedItem as ComboBoxItem;
+            settings["aiProvider"] = prov != null ? prov.Content.ToString() : "自定义";
+            ComboBoxItem item = F<ComboBox>("CmbPersonality").SelectedItem as ComboBoxItem;
+            settings["personality"] = item != null ? item.Tag.ToString() : "playful";
+            settings["personalityCustom"] = F<TextBox>("TxtPersonalityCustom").Text.Trim();
+            settings["skin"] = curSkin;
+            Dictionary<string, object> b = Beh();
+            b["survivalFirst"] = F<CheckBox>("ChkSurvivalFirst").IsChecked == true;
+            b["autoSurvival"] = F<CheckBox>("ChkAutoSurvival").IsChecked == true;
+            b["buildHouse"] = F<CheckBox>("ChkBuildHouse").IsChecked == true;
+            b["chatFrequency"] = ToInt(F<TextBox>("TxtChatFreq").Text, 5);
+            b["prankFrequency"] = ToInt(F<TextBox>("TxtPrankFreq").Text, 2);
+            b["followDistance"] = ToInt(F<TextBox>("TxtFollow").Text, 2);
+            b["developmentStage"] = ToInt(F<TextBox>("TxtStage").Text, 1);
+            b["homeX"] = F<TextBox>("TxtHomeX").Text.Trim(); b["homeZ"] = F<TextBox>("TxtHomeZ").Text.Trim();
+            b["markX"] = ToInt(F<TextBox>("TxtMarkX").Text, 1337);
+            b["markZ"] = ToInt(F<TextBox>("TxtMarkZ").Text, -1577);
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            File.WriteAllText(settingsFile, js.Serialize(settings), new UTF8Encoding(false));
+            F<TextBlock>("RunMsg").Text = "设置已保存";
+        }
+        void FillUi()
+        {
+            F<TextBox>("TxtHost").Text = S("serverHost");
+            F<TextBox>("TxtPort").Text = S("serverPort");
+            F<TextBox>("TxtVersion").Text = S("serverVersion");
+            F<TextBox>("TxtBotName").Text = S("botName");
+            F<TextBox>("TxtOwner").Text = S("ownerName");
+            F<CheckBox>("ChkVia").IsChecked = B("useViaProxy");
+            F<TextBox>("TxtCoreDir").Text = S("coreDir");
+            F<CheckBox>("ChkAi").IsChecked = B("aiEnabled");
+            F<TextBox>("TxtAiUrl").Text = S("aiBaseUrl");
+            if (S("aiApiKey") != "")
+                F<TextBlock>("AiMsg").Text = "已保存密钥（长度 " + CleanKey(S("aiApiKey")).Length + "），留空不改，填新密钥会覆盖。";
+            F<ComboBox>("CmbAiModel").Text = S("aiModel");
+            foreach (ComboBoxItem it in F<ComboBox>("CmbAiProvider").Items)
+                if (it.Tag.ToString() == S("aiBaseUrl") || it.Content.ToString() == S("aiProvider"))
+                    F<ComboBox>("CmbAiProvider").SelectedItem = it;
+            foreach (ComboBoxItem it in F<ComboBox>("CmbPersonality").Items)
+                if (it.Tag.ToString() == S("personality")) F<ComboBox>("CmbPersonality").SelectedItem = it;
+            F<TextBox>("TxtPersonalityCustom").Text = S("personalityCustom");
+            F<CheckBox>("ChkSurvivalFirst").IsChecked = BB("survivalFirst");
+            F<CheckBox>("ChkAutoSurvival").IsChecked = BB("autoSurvival");
+            F<CheckBox>("ChkBuildHouse").IsChecked = BB("buildHouse");
+            F<TextBox>("TxtChatFreq").Text = BS("chatFrequency");
+            F<TextBox>("TxtPrankFreq").Text = BS("prankFrequency");
+            F<TextBox>("TxtFollow").Text = BS("followDistance");
+            F<TextBox>("TxtStage").Text = BS("developmentStage");
+            F<TextBox>("TxtHomeX").Text = BS("homeX"); F<TextBox>("TxtHomeZ").Text = BS("homeZ");
+            F<TextBox>("TxtMarkX").Text = BS("markX"); F<TextBox>("TxtMarkZ").Text = BS("markZ");
+            foreach (ComboBoxItem it in F<ComboBox>("CmbSkinModel").Items)
+                if (it.Tag.ToString() == (S("skinModel") == "" ? "auto" : S("skinModel")))
+                    F<ComboBox>("CmbSkinModel").SelectedItem = it;
+        }
+
+        // ---------- 界面 ----------
+        void ShowPage(string page, string title)
+        {
+            string[] pages = { "PageHome", "PageSkin", "PageSettings", "PageAi", "PageLog" };
+            foreach (string p in pages)
+            {
+                FrameworkElement el = F<FrameworkElement>(p);
+                bool on = p == page;
+                if (on && el.Visibility != Visibility.Visible)
+                {
+                    el.Visibility = Visibility.Visible;
+                    el.Opacity = 0;
+                    TranslateTransform tt = new TranslateTransform(0, 14);
+                    el.RenderTransform = tt;
+                    el.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260)));
+                    tt.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14, 0, TimeSpan.FromMilliseconds(260)));
+                }
+                else if (!on) el.Visibility = Visibility.Collapsed;
+            }
+            F<TextBlock>("PageTitle").Text = title;
+            string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavLog" };
+            for (int i = 0; i < navs.Length; i++)
+            {
+                Button btn = F<Button>(navs[i]);
+                bool on = pages[i] == page;
+                btn.Background = on ? new SolidColorBrush(Color.FromRgb(0xDB, 0xEA, 0xFE)) : Brushes.Transparent;
+                btn.Foreground = on ? new SolidColorBrush(Color.FromRgb(0x1D, 0x4E, 0xD8)) : new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55));
+                btn.FontWeight = on ? FontWeights.Bold : FontWeights.Normal;
+            }
+        }
+        void WireUi()
+        {
+            F<Button>("NavHome").Click += delegate { ShowPage("PageHome", "首页启动"); };
+            F<Button>("NavSkin").Click += delegate { ShowPage("PageSkin", "皮肤衣柜"); };
+            F<Button>("NavSettings").Click += delegate { ShowPage("PageSettings", "服务器与行为"); };
+            F<Button>("NavAi").Click += delegate { ShowPage("PageAi", "AI 大脑"); };
+            F<Button>("NavLog").Click += delegate { ShowPage("PageLog", "聊天与日志"); RefreshStatus(); };
+            ShowPage("PageHome", "首页启动");
+            if (startPage == "ai") ShowPage("PageAi", "AI 大脑");
+            else if (startPage == "skin") ShowPage("PageSkin", "皮肤衣柜");
+            else if (startPage == "settings") ShowPage("PageSettings", "服务器与行为");
+            else if (startPage == "log") ShowPage("PageLog", "聊天与日志");
+            F<Button>("BtnMin").Click += delegate { win.WindowState = WindowState.Minimized; };
+            F<Button>("BtnClose").Click += delegate { win.Close(); };
+            F<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
+            F<Button>("BtnSave1").Click += delegate { SaveSettings(); };
+            F<Button>("BtnSave2").Click += delegate { SaveSettings(); };
+            F<Button>("BtnSave3").Click += delegate { SaveSettings(); };
+            F<Button>("BtnLaunch").Click += delegate { SaveSettings(); StartBot(); };
+            F<Button>("BtnStop").Click += delegate { StopBot(); };
+            F<Button>("BtnSay").Click += delegate { SendCmd("say " + F<TextBox>("TxtSay").Text.Trim()); };
+            F<Button>("BtnSurvival").Click += delegate { SendCmd("survival"); };
+            F<Button>("BtnStopCmd").Click += delegate { SendCmd("stop"); };
+            F<Button>("BtnTestAi").Click += delegate { SaveSettings(); TestAi(); };
+            F<Button>("BtnReadModels").Click += delegate { ReadModels(); };
+            F<ComboBox>("CmbAiProvider").SelectionChanged += delegate
+            {
+                ComboBoxItem it = F<ComboBox>("CmbAiProvider").SelectedItem as ComboBoxItem;
+                if (it != null && it.Tag.ToString() != "") F<TextBox>("TxtAiUrl").Text = it.Tag.ToString();
+            };
+            F<Button>("BtnImportSkin").Click += delegate { ImportSkin(); };
+            F<ComboBox>("CmbSkinModel").SelectionChanged += delegate
+            {
+                ComboBoxItem it = F<ComboBox>("CmbSkinModel").SelectedItem as ComboBoxItem;
+                if (it == null) return;
+                settings["skinModel"] = it.Tag.ToString();
+                LoadSkin(curSkin);
+            };
+            F<Button>("BtnExportSkin").Click += delegate { ExportSkin(); };
+            F<Button>("BtnIdle").Click += delegate { animMode = "idle"; };
+            F<Button>("BtnWalk").Click += delegate { animMode = "walk"; };
+            F<Button>("BtnFront").Click += delegate { yawTarget = 0; };
+            F<Button>("BtnBack").Click += delegate { yawTarget = Math.PI; };
+            Border host = F<Border>("ViewportHost");
+            host.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            { dragging = true; lastMouse = e.GetPosition(host); host.CaptureMouse(); yawTarget = double.NaN; };
+            host.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (!dragging) return;
+                Point p = e.GetPosition(host);
+                yaw += (p.X - lastMouse.X) * 0.012;
+                pitch = Math.Max(-1.2, Math.Min(1.2, pitch + (p.Y - lastMouse.Y) * 0.012));
+                lastMouse = p;
+            };
+            host.MouseLeftButtonUp += delegate { dragging = false; host.ReleaseMouseCapture(); };
+            host.MouseWheel += delegate(object s, MouseWheelEventArgs e)
+            { camDist = Math.Max(34, Math.Min(110, camDist - e.Delta * 0.05)); };
+        }
+
+        // ---------- 3D 皮肤 ----------
+        void Build3D()
+        {
+            viewport = F<Viewport3D>("SkinViewport");
+            RenderOptions.SetBitmapScalingMode(viewport, BitmapScalingMode.NearestNeighbor);
+            camera = new PerspectiveCamera(new Point3D(0, 17, camDist), new Vector3D(0, 0, -1), new Vector3D(0, 1, 0), 42);
+            camera.NearPlaneDistance = 1; camera.FarPlaneDistance = 300;
+            viewport.Camera = camera;
+            Model3DGroup lights = new Model3DGroup();
+            lights.Children.Add(new AmbientLight(Color.FromRgb(200, 200, 200)));
+            lights.Children.Add(new DirectionalLight(Colors.White, new Vector3D(-0.4, -0.8, -1)));
+            viewport.Children.Add(new ModelVisual3D { Content = lights });
+            rootGroup = new Model3DGroup();
+            viewport.Children.Add(new ModelVisual3D { Content = rootGroup });
+            CompositionTarget.Rendering += delegate { Animate3D(); };
+        }
+        MeshGeometry3D BoxMesh(double w, double h, double d, double u, double v, double imgH, BitmapSource alphaBmp, double pw, double ph, double pd)
+        {
+            double x = w / 2, y = h / 2, z = d / 2;
+            double[][] uv = new double[][]
+            {
+                Rect(u + pd, v, pw, pd, imgH), Rect(u + pd + pw, v, pw, pd, imgH),
+                Rect(u, v + pd, pd, ph, imgH), Rect(u + pd, v + pd, pw, ph, imgH),
+                Rect(u + pd + pw, v + pd, pd, ph, imgH), Rect(u + pd + pw + pd, v + pd, pw, ph, imgH)
+            };
+            Point3D[][] faces = new Point3D[][]
+            {
+                new[]{ P(-x,-y,z),P(x,-y,z),P(x,y,z),P(-x,y,z) },
+                new[]{ P(x,-y,-z),P(-x,-y,-z),P(-x,y,-z),P(x,y,-z) },
+                new[]{ P(-x,-y,z),P(-x,y,z),P(-x,y,-z),P(-x,-y,-z) },
+                new[]{ P(x,-y,-z),P(x,y,-z),P(x,y,z),P(x,-y,z) },
+                new[]{ P(-x,y,z),P(x,y,z),P(x,y,-z),P(-x,y,-z) },
+                new[]{ P(-x,-y,-z),P(x,-y,-z),P(x,-y,z),P(-x,-y,z) }
+            };
+            int[] order = { 3, 4, 2, 5, 0, 1 };
+            MeshGeometry3D mesh = new MeshGeometry3D();
+            byte[] alpha = null;
+            if (alphaBmp != null)
+            {
+                alpha = new byte[64 * (int)imgH * 4];
+                new FormatConvertedBitmap(alphaBmp, PixelFormats.Bgra32, null, 0).CopyPixels(alpha, 64 * 4, 0);
+            }
+            for (int f = 0; f < 6; f++)
+            {
+                double[] r = uv[order[f]];
+                Vector3D n = Vector3D.CrossProduct(faces[f][1] - faces[f][0], faces[f][2] - faces[f][0]);
+                n.Normalize();
+                if (alpha == null)
+                {
+                    Point[] quadUv = { new Point(r[0], r[3]), new Point(r[2], r[3]), new Point(r[2], r[1]), new Point(r[0], r[1]) };
+                    int baseIdx = mesh.Positions.Count;
+                    for (int i = 0; i < 4; i++) { mesh.Positions.Add(faces[f][i]); mesh.TextureCoordinates.Add(quadUv[i]); mesh.Normals.Add(n); }
+                    foreach (int i in new[] { 0, 1, 2, 0, 2, 3 }) mesh.TriangleIndices.Add(baseIdx + i);
+                }
+                else
+                {
+                    int cols = (int)Math.Round((r[2] - r[0]) * 64);
+                    int rows = (int)Math.Round((r[3] - r[1]) * imgH);
+                    int px0 = (int)Math.Round(r[0] * 64), py0 = (int)Math.Round(r[1] * imgH);
+                    for (int cy = 0; cy < rows; cy++)
+                        for (int cx = 0; cx < cols; cx++)
+                        {
+                            if (px0 + cx >= 64 || py0 + cy >= (int)imgH) continue;
+                            if (alpha[((py0 + cy) * 64 + px0 + cx) * 4 + 3] < 10) continue;
+                            double fx0 = (double)cx / cols, fx1 = (double)(cx + 1) / cols;
+                            double fy0 = (double)cy / rows, fy1 = (double)(cy + 1) / rows;
+                            Func<double, double, Point3D> at = delegate(double fx, double fy)
+                            {
+                                Point3D top = Lerp(faces[f][3], faces[f][2], fx);
+                                Point3D bot = Lerp(faces[f][0], faces[f][1], fx);
+                                return Lerp(top, bot, fy);
+                            };
+                            Point3D[] quad = { at(fx0, fy1), at(fx1, fy1), at(fx1, fy0), at(fx0, fy0) };
+                            double u0 = r[0] + (r[2] - r[0]) * fx0, u1 = r[0] + (r[2] - r[0]) * fx1;
+                            double v0 = r[1] + (r[3] - r[1]) * fy0, v1 = r[1] + (r[3] - r[1]) * fy1;
+                            Point[] quadUv = { new Point(u0, v1), new Point(u1, v1), new Point(u1, v0), new Point(u0, v0) };
+                            int baseIdx = mesh.Positions.Count;
+                            for (int i = 0; i < 4; i++) { mesh.Positions.Add(quad[i]); mesh.TextureCoordinates.Add(quadUv[i]); mesh.Normals.Add(n); }
+                            foreach (int i in new[] { 0, 1, 2, 0, 2, 3 }) mesh.TriangleIndices.Add(baseIdx + i);
+                        }
+                }
+            }
+            return mesh;
+        }
+        double[] Rect(double rx, double ry, double rw, double rh, double imgH)
+        { return new double[] { rx / 64, ry / imgH, (rx + rw) / 64, (ry + rh) / imgH }; }
+        Point3D P(double x, double y, double z) { return new Point3D(x, y, z); }
+        Point3D Lerp(Point3D a, Point3D b, double t)
+        { return new Point3D(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t, a.Z + (b.Z - a.Z) * t); }
+
+        Model3DGroup Part(Brush brush, double w, double h, double d, double u, double v, double imgH,
+                          double px, double py, double cy)
+        { return Part(brush, w, h, d, u, v, imgH, px, py, cy, null); }
+        Model3DGroup Part(Brush brush, double w, double h, double d, double u, double v, double imgH,
+                          double px, double py, double cy, BitmapSource alphaBmp)
+        {
+            GeometryModel3D geo = new GeometryModel3D();
+            geo.Geometry = BoxMesh(w, h, d, u, v, imgH, alphaBmp, alphaBmp == null ? w : w - 0.5, alphaBmp == null ? h : h - 0.5, alphaBmp == null ? d : d - 0.5);
+            MaterialGroup mat = new MaterialGroup();
+            mat.Children.Add(new DiffuseMaterial(brush));
+            geo.Material = mat; geo.BackMaterial = mat;
+            Model3DGroup inner = new Model3DGroup();
+            inner.Children.Add(geo);
+            inner.Transform = new TranslateTransform3D(0, cy, 0);
+            Model3DGroup pivot = new Model3DGroup();
+            pivot.Children.Add(inner);
+            pivot.Transform = new TranslateTransform3D(px, py, 0);
+            pivot.SetValue(FrameworkElement.TagProperty, new double[] { px, py });
+            return pivot;
+        }
+        void LoadSkin(string file)
+        {
+            if (rootGroup == null) return;
+            string path = Path.Combine(skinDir, file);
+            if (!File.Exists(path)) { F<TextBlock>("SkinMsg").Text = "皮肤文件不存在: " + file; return; }
+            BitmapImage bmp = new BitmapImage();
+            bmp.BeginInit(); bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.UriSource = new Uri(path); bmp.EndInit(); bmp.Freeze();
+            double imgH = bmp.PixelHeight;
+            bool legacy = imgH == 32;
+            bool slim = DetectSlim(bmp);
+            string modelPref = S("skinModel");
+            if (modelPref == "slim") slim = true;
+            else if (modelPref == "classic") slim = false;
+            double armW = slim ? 3 : 4;
+            double armX = slim ? 5.5 : 6;
+            Brush brush;
+            if (Environment.GetCommandLineArgs().ToString().Contains("solid3d") ||
+                string.Join(" ", Environment.GetCommandLineArgs()).Contains("--solid3d"))
+                brush = new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E));
+            else
+            {
+                ImageBrush ib = new ImageBrush(bmp);
+                ib.Stretch = Stretch.Fill;
+                ib.TileMode = TileMode.None;
+                ib.ViewportUnits = BrushMappingMode.Absolute;
+                ib.Viewport = new Rect(0, 0, 1, 1);
+                RenderOptions.SetBitmapScalingMode(ib, BitmapScalingMode.NearestNeighbor);
+                brush = ib;
+            }
+            rootGroup.Children.Clear();
+            // 身体+外层
+            rootGroup.Children.Add(Part(brush, 8, 12, 4, 16, 16, imgH, 0, 12, 6));
+            if (!legacy) rootGroup.Children.Add(Part(brush, 8.5, 12.5, 4.5, 16, 32, imgH, 0, 12, 6, bmp));
+            // 头+帽子
+            headGroup = new Model3DGroup();
+            headGroup.Children.Add(Part(brush, 8, 8, 8, 0, 0, imgH, 0, 0, 4));
+            headGroup.Children.Add(Part(brush, 8.5, 8.5, 8.5, 32, 0, imgH, 0, 0, 4, bmp));
+            headGroup.Transform = new TranslateTransform3D(0, 24, 0);
+            rootGroup.Children.Add(headGroup);
+            // 手臂+袖子
+            armR = Part(brush, armW, 12, 4, 40, 16, imgH, -armX, 22, -4);
+            armL = Part(brush, armW, 12, 4, legacy ? 40 : 32, legacy ? 16 : 48, imgH, armX, 22, -4);
+            rootGroup.Children.Add(armR); rootGroup.Children.Add(armL);
+            if (!legacy)
+            {
+                rootGroup.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 40, 32, imgH, -armX, 22, -4, bmp));
+                rootGroup.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 48, 48, imgH, armX, 22, -4, bmp));
+            }
+            // 腿+裤子
+            legR = Part(brush, 4, 12, 4, 4, 16, imgH, -2, 12, -6);
+            legL = Part(brush, 4, 12, 4, legacy ? 4 : 16, legacy ? 16 : 48, imgH, 2, 12, -6);
+            rootGroup.Children.Add(legR); rootGroup.Children.Add(legL);
+            if (!legacy)
+            {
+                rootGroup.Children.Add(Part(brush, 4.5, 12.5, 4.5, 4, 32, imgH, -2, 12, -6, bmp));
+                rootGroup.Children.Add(Part(brush, 4.5, 12.5, 4.5, 0, 48, imgH, 2, 12, -6, bmp));
+            }
+            F<TextBlock>("SkinMsg").Text = "3D 皮肤已加载: " + file + "（" + (slim ? "纤细手臂" : "经典手臂") + (legacy ? "，旧格式" : "") + "，拖动旋转，滚轮缩放）";
+        }
+        void SetSwing(Model3DGroup part, double angle)
+        {
+            if (part == null) return;
+            double[] t = (double[])part.GetValue(FrameworkElement.TagProperty);
+            Transform3DGroup g = new Transform3DGroup();
+            g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0), angle * 180 / Math.PI)));
+            g.Children.Add(new TranslateTransform3D(t[0], t[1], 0));
+            part.Transform = g;
+        }
+        void Animate3D()
+        {
+            if (rootGroup == null || camera == null) return;
+            double s = DateTime.Now.TimeOfDay.TotalSeconds;
+            bool walk = animMode == "walk";
+            double swing = walk ? Math.Sin(s * 7) * 0.75 : Math.Sin(s * 1.6) * 0.05;
+            double bob = walk ? Math.Abs(Math.Sin(s * 7)) * 0.7 : Math.Sin(s * 1.6) * 0.18;
+            if (F<CheckBox>("ChkAutoRotate").IsChecked == true) yaw += 0.012;
+            if (!double.IsNaN(yawTarget))
+            {
+                double diff = yawTarget - yaw;
+                while (diff > Math.PI) diff -= 2 * Math.PI;
+                while (diff < -Math.PI) diff += 2 * Math.PI;
+                yaw += diff * 0.12;
+                if (Math.Abs(diff) < 0.01) { yaw = yawTarget; yawTarget = double.NaN; }
+            }
+            Transform3DGroup g = new Transform3DGroup();
+            g.Children.Add(new TranslateTransform3D(0, -16 + bob, 0));
+            g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(0, 1, 0), yaw * 180 / Math.PI)));
+            g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0), pitch * 180 / Math.PI)));
+            g.Children.Add(new TranslateTransform3D(0, 16, 0));
+            rootGroup.Transform = g;
+            camera.Position = new Point3D(0, 17, camDist);
+            SetSwing(armR, swing); SetSwing(armL, -swing);
+            SetSwing(legR, -swing); SetSwing(legL, swing);
+            // 外层袖子/裤子跟随 (root 子项顺序固定, 简单同步角度)
+            if (headGroup != null)
+            {
+                Transform3DGroup hg = new Transform3DGroup();
+                hg.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(0, 1, 0),
+                    (walk ? 0 : Math.Sin(s * 0.7) * 0.22) * 180 / Math.PI)));
+                hg.Children.Add(new TranslateTransform3D(0, 24, 0));
+                headGroup.Transform = hg;
+            }
+        }
+        bool DetectSlim(BitmapSource bmp)
+        {
+            // 纤细手臂 UV 只用 3 宽, 右臂展开图最右两列 (54-55,20-31) 为透明
+            try
+            {
+                if (bmp.PixelWidth != 64) return false;
+                int h = bmp.PixelHeight;
+                byte[] px = new byte[64 * h * 4];
+                new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0).CopyPixels(px, 64 * 4, 0);
+                for (int y = 20; y < 32 && y < h; y++)
+                    for (int x = 54; x < 56; x++)
+                        if (px[(y * 64 + x) * 4 + 3] > 10) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+        // 64x32 旧格式 -> 64x64: 左肢镜像右肢, 外层复制基础层
+        BitmapSource ConvertLegacy(BitmapSource src)
+        {
+            int W = 64, H = 64;
+            byte[] px = new byte[W * H * 4];
+            byte[] old = new byte[64 * 32 * 4];
+            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(old, 64 * 4, 0);
+            Array.Copy(old, px, old.Length);
+            // 面矩形: top,bottom,right,front,left,back (u,v,w,d,h)
+            Func<double, double, double, double, double, int[][]> faces =
+                delegate(double u, double v, double w, double d, double h)
+                {
+                    return new int[][] {
+                        new int[]{(int)(u+d),(int)v,(int)w,(int)d},
+                        new int[]{(int)(u+d+w),(int)v,(int)w,(int)d},
+                        new int[]{(int)u,(int)(v+d),(int)d,(int)h},
+                        new int[]{(int)(u+d),(int)(v+d),(int)w,(int)h},
+                        new int[]{(int)(u+d+w),(int)(v+d),(int)d,(int)h},
+                        new int[]{(int)(u+d+w+d),(int)(v+d),(int)w,(int)h} };
+                };
+            Action<int[], int[]> copyFlip = delegate(int[] sr, int[] dr)
+            {
+                for (int y = 0; y < sr[3]; y++)
+                    for (int x = 0; x < sr[2]; x++)
+                    {
+                        int si = ((sr[1] + y) * 64 + sr[0] + x) * 4;
+                        int di = ((dr[1] + y) * 64 + dr[0] + (dr[2] - 1 - x)) * 4;
+                        Array.Copy(px, si, px, di, 4);
+                    }
+            };
+            Action<int[][], int[][]> mirrorLimb = delegate(int[][] sf, int[][] df)
+            {
+                copyFlip(sf[0], df[0]); copyFlip(sf[1], df[1]);
+                copyFlip(sf[2], df[4]); copyFlip(sf[4], df[2]);
+                copyFlip(sf[3], df[3]); copyFlip(sf[5], df[5]);
+            };
+            mirrorLimb(faces(4, 16, 4, 4, 12), faces(16, 48, 4, 4, 12));   // 左腿
+            mirrorLimb(faces(40, 16, 4, 4, 12), faces(32, 48, 4, 4, 12)); // 左臂
+            // 外层: 衣服/袖子/裤子复制对应基础层 (帽子旧格式已有)
+            Action<int, int, int, int> copyRegion = delegate(int sx, int sy, int dx, int dy)
+            {
+                for (int y = 0; y < 16; y++)
+                    Array.Copy(px, ((sy + y) * 64 + sx) * 4, px, ((dy + y) * 64 + dx) * 4, 16 * 4);
+            };
+            copyRegion(16, 16, 16, 32); // 身体->衣服 (宽24, 下行补)
+            for (int y = 0; y < 16; y++)
+                Array.Copy(px, ((16 + y) * 64 + 32) * 4, px, ((32 + y) * 64 + 32) * 4, 8 * 4);
+            copyRegion(40, 16, 40, 32); // 右臂->右袖
+            copyRegion(4, 16, 4, 32);   // 右腿->右裤
+            copyRegion(32, 48, 48, 48); // 左臂->左袖
+            copyRegion(16, 48, 0, 48);  // 左腿->左裤
+            WriteableBitmap wb = new WriteableBitmap(W, H, 96, 96, PixelFormats.Bgra32, null);
+            wb.WritePixels(new Int32Rect(0, 0, W, H), px, W * 4, 0);
+            wb.Freeze();
+            return wb;
+        }
+        void RefreshSkinList()
+        {
+            WrapPanel panel = F<WrapPanel>("SkinList");
+            panel.Children.Clear();
+            foreach (string f in Directory.GetFiles(skinDir, "*.png"))
+            {
+                string name = Path.GetFileName(f);
+                Button btn = new Button();
+                btn.Content = name.Replace(".png", "");
+                btn.Margin = new Thickness(0, 0, 8, 8); btn.Padding = new Thickness(14, 7, 14, 7);
+                btn.Cursor = Cursors.Hand; btn.BorderThickness = new Thickness(0);
+                btn.Background = name == curSkin
+                    ? new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6))
+                    : new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+                btn.Foreground = name == curSkin ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B));
+                string captured = name;
+                btn.Click += delegate { curSkin = captured; LoadSkin(curSkin); RefreshSkinList(); SaveSettings(); };
+                panel.Children.Add(btn);
+            }
+        }
+        void ImportSkin()
+        {
+            OpenFileDialog dlg = new OpenFileDialog();
+            dlg.Filter = "Minecraft 皮肤 PNG|*.png";
+            if (dlg.ShowDialog() != true) return;
+            try
+            {
+                BitmapImage bmp = new BitmapImage(new Uri(dlg.FileName));
+                int w = bmp.PixelWidth, h = bmp.PixelHeight;
+                bool isNew = w % 64 == 0 && h == w;
+                bool isOld = w % 64 == 0 && h == w / 2;
+                if (!isNew && !isOld)
+                {
+                    MessageBox.Show("这不是 Minecraft 皮肤格式: " + w + "x" + h +
+                        "。要 64x64 新格式或 64x32 旧格式（128 等倍放大也可以）。");
+                    return;
+                }
+                string name = Path.GetFileNameWithoutExtension(dlg.FileName) + ".png";
+                string dest = Path.Combine(skinDir, name);
+                BitmapSource src = bmp;
+                if (w != 64)
+                {
+                    // HD 皮肤等比缩小到 64 宽 (最近邻保像素)
+                    TransformedBitmap tb = new TransformedBitmap(bmp, new ScaleTransform(64.0 / w, 64.0 / w));
+                    src = tb;
+                }
+                if (isOld)
+                {
+                    BitmapSource converted = ConvertLegacy(src);
+                    using (FileStream fs = new FileStream(dest, FileMode.Create))
+                    {
+                        PngBitmapEncoder enc = new PngBitmapEncoder();
+                        enc.Frames.Add(BitmapFrame.Create(converted));
+                        enc.Save(fs);
+                    }
+                    MessageBox.Show("旧格式 64x32 皮肤已自动转换成 64x64 新格式，3D 预览已更新。");
+                }
+                else if (w != 64)
+                {
+                    using (FileStream fs = new FileStream(dest, FileMode.Create))
+                    {
+                        PngBitmapEncoder enc = new PngBitmapEncoder();
+                        enc.Frames.Add(BitmapFrame.Create(src));
+                        enc.Save(fs);
+                    }
+                }
+                else File.Copy(dlg.FileName, dest, true);
+                curSkin = name; LoadSkin(curSkin); RefreshSkinList(); SaveSettings();
+                ShowPage("PageHome", "首页启动");
+            }
+            catch (Exception ex) { MessageBox.Show("导入失败: " + ex.Message); }
+        }
+        void ExportSkin()
+        {
+            SaveFileDialog dlg = new SaveFileDialog();
+            dlg.FileName = curSkin; dlg.Filter = "PNG 皮肤|*.png";
+            if (dlg.ShowDialog() == true) File.Copy(Path.Combine(skinDir, curSkin), dlg.FileName, true);
+        }
+
+        // ---------- 启停机器人 ----------
+        bool PortListening(int port)
+        {
+            try { using (TcpClient c = new TcpClient()) { c.Connect("127.0.0.1", port); return true; } }
+            catch { return false; }
+        }
+        void AppendLog(string line)
+        {
+            try { File.AppendAllText(logFile, "[" + DateTime.Now.ToString("s") + "] [app] " + line + "\n"); } catch { }
+        }
+        void StartBot()
+        {
+            if (botProc != null && !botProc.HasExited) { Msg("机器人已经在运行"); return; }
+            if (S("serverHost") == "") { Msg("先填服务器地址再启动"); return; }
+            string core = S("coreDir");
+            if (!File.Exists(Path.Combine(core, "bot.js"))) { Msg("找不到机器人核心: " + core); return; }
+            // 已有旧双击机器人时拒绝重复启动防顶号
+            try
+            {
+                string pidFile = Path.Combine(core, "bot.pid");
+                if (File.Exists(pidFile))
+                {
+                    int pid = ToInt(File.ReadAllText(pidFile), 0);
+                    if (pid > 0) { Process.GetProcessById(pid); Msg("已有机器人在运行（旧双击启动），先停掉它再用软件启动"); return; }
+                }
+            }
+            catch { }
+            Thread th = new Thread(delegate()
+            {
+                try
+                {
+                    int viaPort = ToInt(S("viaProxyPort"), 25568);
+                    if (B("useViaProxy") && !PortListening(viaPort))
+                    {
+                        string jar = Path.Combine(core, @"viaproxy\ViaProxy-3.5.0.jar");
+                        if (!File.Exists(jar)) { Msg("找不到 ViaProxy: " + jar); return; }
+                        ProcessStartInfo vpsi = new ProcessStartInfo("java",
+                            "-Xms128M -Xmx512M -jar \"" + jar + "\" cli --bind-address 127.0.0.1:" + viaPort +
+                            " --backend-address " + S("serverHost") + ":" + S("serverPort") +
+                            " --backend-version \"\\\"" + S("serverVersion") + "\\\"\"" +
+                            " --auth-method NONE --frontend-online-mode false --log-ips false");
+                        vpsi.WorkingDirectory = Path.Combine(core, "viaproxy");
+                        vpsi.UseShellExecute = false; vpsi.CreateNoWindow = true;
+                        viaProc = Process.Start(vpsi);
+                        for (int i = 0; i < 30 && !PortListening(viaPort); i++) Thread.Sleep(1000);
+                        if (!PortListening(viaPort)) { Msg("翻译工具 ViaProxy 没起来，检查服务器地址和 Java"); return; }
+                    }
+                    File.WriteAllText(cmdFile, "");
+                    ProcessStartInfo psi = new ProcessStartInfo("node", "\"" + Path.Combine(core, "bot.js") + "\"");
+                    psi.WorkingDirectory = core; psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+                    psi.EnvironmentVariables["MC_HOST"] = B("useViaProxy") ? "127.0.0.1" : S("serverHost");
+                    psi.EnvironmentVariables["MC_PORT"] = B("useViaProxy") ? viaPort.ToString() : S("serverPort");
+                    psi.EnvironmentVariables["MC_VERSION"] = "26.1";
+                    psi.EnvironmentVariables["MC_USERNAME"] = S("botName") == "" ? "Muse" : S("botName");
+                    psi.EnvironmentVariables["MC_CMD_FILE"] = cmdFile;
+                    psi.EnvironmentVariables["MC_LOG_FILE"] = logFile;
+                    if (S("ownerName") != "") psi.EnvironmentVariables["MC_OWNER"] = S("ownerName");
+                    if (!BB("autoSurvival")) psi.EnvironmentVariables["MC_NO_AUTO"] = "1";
+                    botProc = Process.Start(psi);
+                    botProc.OutputDataReceived += delegate(object s2, DataReceivedEventArgs e)
+                    { if (e.Data != null) try { File.AppendAllText(logFile, e.Data + "\n"); } catch { } };
+                    botProc.ErrorDataReceived += delegate(object s2, DataReceivedEventArgs e)
+                    { if (e.Data != null) try { File.AppendAllText(logFile, "[stderr] " + e.Data + "\n"); } catch { } };
+                    botProc.BeginOutputReadLine(); botProc.BeginErrorReadLine();
+                    AppendLog("软件启动机器人 " + S("botName"));
+                    Msg("机器人启动中，看状态是否进服");
+                }
+                catch (Exception ex) { Msg("启动失败: " + ex.Message); }
+            });
+            th.IsBackground = true; th.Start();
+        }
+        void StopBot()
+        {
+            if (botProc == null || botProc.HasExited) { Msg("机器人没在运行（软件启动的）"); return; }
+            try { File.AppendAllText(cmdFile, "quit\n"); } catch { }
+            Process p = botProc; botProc = null;
+            Thread th = new Thread(delegate()
+            {
+                Thread.Sleep(1500);
+                try { if (!p.HasExited) p.Kill(); } catch { }
+                try { if (viaProc != null && !viaProc.HasExited) viaProc.Kill(); } catch { }
+            });
+            th.IsBackground = true; th.Start();
+            Msg("已停止机器人");
+        }
+        void SendCmd(string cmd)
+        {
+            if (botProc == null || botProc.HasExited) { Msg("机器人没运行，先启动"); return; }
+            File.AppendAllText(cmdFile, cmd + "\n");
+            Msg("指令已发: " + cmd);
+        }
+        void Msg(string text)
+        {
+            win.Dispatcher.BeginInvoke(new Action(delegate { F<TextBlock>("RunMsg").Text = text; }));
+        }
+        void TestAi()
+        {
+            F<TextBlock>("AiMsg").Text = "测试中…";
+            Thread th = new Thread(delegate()
+            {
+                string result;
+                try
+                {
+                    string apiKey = CleanKey(S("aiApiKey"));
+                    if (apiKey == "") throw new Exception("还没填 AI 密钥，现在是本地规则模式");
+                    if (S("aiBaseUrl").Contains("deepseek") && !apiKey.StartsWith("sk-"))
+                        throw new Exception("密钥格式不对：DeepSeek 密钥是 sk- 开头，你填的不是。去 DeepSeek 开放平台复制 API Key 重新填，不要填账号密码。");
+                    string baseUrl = S("aiBaseUrl").TrimEnd('/');
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/chat/completions");
+                    req.Method = "POST"; req.ContentType = "application/json"; req.Timeout = 20000;
+                    req.Headers["Authorization"] = "Bearer " + apiKey;
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> body = new Dictionary<string, object>();
+                    body["model"] = S("aiModel"); body["max_tokens"] = 100;
+                    body["messages"] = new object[] { new Dictionary<string, object> {
+                        { "role", "user" }, { "content", "用一句话介绍你自己，你是 Minecraft 陪玩机器人。" } } };
+                    byte[] data = Encoding.UTF8.GetBytes(js.Serialize(body));
+                    using (Stream st = req.GetRequestStream()) st.Write(data, 0, data.Length);
+                    using (WebResponse resp = req.GetResponse())
+                    using (StreamReader rd = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        Dictionary<string, object> outObj = js.Deserialize<Dictionary<string, object>>(rd.ReadToEnd());
+                        ArrayList choices = (ArrayList)outObj["choices"];
+                        Dictionary<string, object> msg = (Dictionary<string, object>)((Dictionary<string, object>)choices[0])["message"];
+                        result = "AI 通了：" + msg["content"];
+                    }
+                }
+                catch (WebException wex)
+                {
+                    HttpWebResponse hr = wex.Response as HttpWebResponse;
+                    int code = hr != null ? (int)hr.StatusCode : 0;
+                    if (code == 401) result = "密钥不对（401 未经授权）：检查密钥是不是 DeepSeek 开放平台的 API Key（sk- 开头），有没有复制全。";
+                    else if (code == 400) result = "请求不对（400）：多半是模型名不对，DeepSeek 模型填 deepseek-chat，点读取模型选一个。";
+                    else if (code == 404) result = "接口地址不对（404）：检查服务商和接口地址。";
+                    else if (code == 402) result = "账号余额不足（402），去服务商平台充值。";
+                    else result = "AI 接口连不上（" + code + "）: " + wex.Message;
+                }
+                catch (Exception ex) { result = "AI 接口连不上: " + ex.Message; }
+                win.Dispatcher.BeginInvoke(new Action(delegate { F<TextBlock>("AiMsg").Text = result; }));
+            });
+            th.IsBackground = true; th.Start();
+        }
+
+        void ReadModels()
+        {
+            string baseUrl = F<TextBox>("TxtAiUrl").Text.Trim().TrimEnd('/');
+            string key = CleanKey(F<PasswordBox>("TxtAiKey").Password);
+            if (key == "") key = CleanKey(S("aiApiKey"));
+            if (baseUrl == "") { F<TextBlock>("AiMsg").Text = "先选服务商或填接口地址"; return; }
+            if (key == "") { F<TextBlock>("AiMsg").Text = "先填密钥，再点读取模型"; return; }
+            F<TextBlock>("AiMsg").Text = "正在读取模型列表…";
+            string curModel = F<ComboBox>("CmbAiModel").Text.Trim();
+            Thread th = new Thread(delegate()
+            {
+                List<string> models = new List<string>();
+                string error = "";
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/models");
+                    req.Method = "GET"; req.Timeout = 20000;
+                    req.Headers["Authorization"] = "Bearer " + key;
+                    using (WebResponse resp = req.GetResponse())
+                    using (StreamReader rd = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        JavaScriptSerializer js = new JavaScriptSerializer();
+                        Dictionary<string, object> obj = js.Deserialize<Dictionary<string, object>>(rd.ReadToEnd());
+                        ArrayList data = obj.ContainsKey("data") ? obj["data"] as ArrayList : null;
+                        if (data != null)
+                            foreach (object o in data)
+                            {
+                                Dictionary<string, object> m = o as Dictionary<string, object>;
+                                if (m != null && m.ContainsKey("id")) models.Add(m["id"].ToString());
+                            }
+                    }
+                    models.Sort();
+                    if (models.Count == 0) error = "接口没返回模型列表，可以手填模型名";
+                }
+                catch (WebException wex)
+                {
+                    HttpWebResponse hr = wex.Response as HttpWebResponse;
+                    if (hr != null && (int)hr.StatusCode == 401) error = "密钥不对（401），检查密钥填对没有";
+                    else if (hr != null && (int)hr.StatusCode == 404) error = "接口地址不对（404），检查服务商和地址";
+                    else if (hr != null) error = "读取失败，接口返回 " + (int)hr.StatusCode + "，可以手填模型名";
+                    else error = "连不上接口，检查网络和地址，可以手填模型名";
+                }
+                catch (Exception ex) { error = "读取失败: " + ex.Message + "，可以手填模型名"; }
+                win.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (error != "") { F<TextBlock>("AiMsg").Text = error; return; }
+                    ComboBox cmb = F<ComboBox>("CmbAiModel");
+                    cmb.Items.Clear();
+                    foreach (string m in models) cmb.Items.Add(m);
+                    cmb.Text = models.Contains(curModel) ? curModel : models[0];
+                    cmb.IsDropDownOpen = true;
+                    F<TextBlock>("AiMsg").Text = "读到 " + models.Count + " 个模型，点下拉框选一个，保存后生效";
+                }));
+            });
+            th.IsBackground = true; th.Start();
+        }
+
+        // ---------- 状态 ----------
+        string[] Tail(string file, int n)
+        {
+            try
+            {
+                string[] lines = File.ReadAllLines(file, Encoding.UTF8);
+                int start = Math.Max(0, lines.Length - n);
+                string[] outLines = new string[lines.Length - start];
+                Array.Copy(lines, start, outLines, 0, outLines.Length);
+                return outLines;
+            }
+            catch { return new string[0]; }
+        }
+        void RefreshStatus()
+        {
+            bool running = botProc != null && !botProc.HasExited;
+            string[] lines = Tail(logFile, 400);
+            if (lines.Length == 0) lines = Tail(Path.Combine(S("coreDir"), "bot.log"), 200);
+            string pos = "-", hp = "-", food = "-", plan = "";
+            bool spawned = false;
+            List<string> chat = new List<string>();
+            foreach (string l in lines)
+            {
+                Match hb = Regex.Match(l, @"\[heartbeat\]\s*(-?\d+),(-?\d+),(-?\d+)\s+hp\s+([\d.]+)\s+food\s+(\d+)");
+                if (hb.Success)
+                {
+                    pos = hb.Groups[1].Value + ", " + hb.Groups[2].Value + ", " + hb.Groups[3].Value;
+                    hp = hb.Groups[4].Value; food = hb.Groups[5].Value;
+                }
+                if (l.Contains("spawned as")) spawned = true;
+                Match c = Regex.Match(l, @"\[chat\]\s*<([^>]+)>\s*(.*)");
+                if (c.Success) chat.Add("<" + c.Groups[1].Value + "> " + c.Groups[2].Value);
+            }
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> mem = js.Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(Path.Combine(S("coreDir"), "memory.json"), Encoding.UTF8));
+                object dev;
+                if (mem.TryGetValue("development", out dev) && dev is Dictionary<string, object>)
+                {
+                    object stage;
+                    if (((Dictionary<string, object>)dev).TryGetValue("stage", out stage))
+                        plan = "发育阶段 " + stage;
+                }
+            }
+            catch { }
+            string stateText = running ? (spawned ? "已进服" : "启动中") : "没运行";
+            string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "AI 大脑已启用" : "本地规则模式（没填密钥也能玩）";
+            F<TextBlock>("TopStatus").Text = "● " + stateText;
+            F<TextBlock>("SideStatus").Text = "机器人：" + stateText;
+            F<TextBlock>("SidePos").Text = "位置：" + pos;
+            F<TextBlock>("StatText").Text =
+                "在线：" + stateText + "\n大脑：" + aiMode +
+                "\n位置：" + pos + "    血量/饥饿：" + hp + " / " + food +
+                "\n当前计划：" + (plan == "" ? "-" : plan) +
+                "\n背包由机器人核心管理，游戏里问它“你有什么”查看。";
+            List<string> logLines = new List<string>();
+            if (chat.Count > 0) { logLines.AddRange(chat.GetRange(Math.Max(0, chat.Count - 30), Math.Min(30, chat.Count))); logLines.Add(""); }
+            logLines.AddRange(Tail(logFile, 60));
+            F<TextBox>("TxtLog").Text = logLines.Count > 0 ? string.Join("\n", logLines.ToArray()) : "还没聊天记录";
+            F<TextBox>("TxtLog").ScrollToEnd();
+        }
+    }
+}
