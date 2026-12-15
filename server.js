@@ -32,7 +32,7 @@ const DEFAULTS = {
     homeX: '', homeZ: '', markX: 1337, markZ: -1577,
     followDistance: 2, autoSurvival: true
   },
-  skin: 'muse-blue.png'
+  skin: '卫衣少年.png'
 }
 const PERSONALITIES = {
   playful: '活泼调皮: 喜欢开玩笑, 偶尔轻拍玩家吓一跳就跑, 说话带点俏皮, 但保命第一, 不惹祸。',
