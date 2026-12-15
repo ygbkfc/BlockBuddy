@@ -13,6 +13,7 @@ using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -37,6 +38,8 @@ namespace BlockBuddy
         [STAThread]
         public static void Main(string[] args)
         {
+            // 部分显卡驱动下 WPF 硬件加速 3D 会把模型渲染成几条线, 强制软件渲染保 3D 皮肤正常
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             App app = new App();
             MainWin win = new MainWin(args);
             app.Run(win.Win);
@@ -61,13 +64,15 @@ namespace BlockBuddy
 
         T F<T>(string name) where T : class { return win.FindName(name) as T; }
 
-        string startPage = "", shotPath = "";
+        string startPage = "", shotPath = "", skinArg = "";
         public MainWin(string[] args)
         {
             foreach (string a in args)
             {
                 if (a.StartsWith("--page=")) startPage = a.Substring(7);
                 if (a.StartsWith("--shot=")) shotPath = a.Substring(7);
+                if (a.StartsWith("--skin=")) skinArg = a.Substring(7);
+                if (a == "--front") { yaw = 0; pitch = 0.05; }
             }
             appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             // exe 放在软件根目录时 settings/skins/runtime 就在旁边
@@ -116,7 +121,7 @@ namespace BlockBuddy
                 if (shotPath != "")
                 {
                     DispatcherTimer t = new DispatcherTimer();
-                    t.Interval = TimeSpan.FromMilliseconds(1500);
+                    t.Interval = TimeSpan.FromMilliseconds(2500);
                     t.Tick += delegate
                     {
                         t.Stop();
@@ -131,6 +136,17 @@ namespace BlockBuddy
                                 enc.Frames.Add(BitmapFrame.Create(rtb));
                                 enc.Save(fs);
                             }
+                        }
+                        catch (Exception ex)
+                        {
+                            try { File.WriteAllText(shotPath + ".log", ex.ToString()); } catch { }
+                        }
+                        try
+                        {
+                            File.WriteAllText(Path.Combine(appDir, "shot-diag.txt"),
+                                "skin=" + curSkin + " viewport=" + viewport.ActualWidth + "x" + viewport.ActualHeight +
+                                " bounds=" + rootGroup.Bounds + " children=" + rootGroup.Children.Count +
+                                " yaw=" + yaw + " pitch=" + pitch + " camDist=" + camDist);
                         }
                         catch { }
                         Application.Current.Shutdown();
@@ -179,7 +195,8 @@ namespace BlockBuddy
                 }
             }
             catch { }
-            curSkin = S("skin"); if (curSkin == "" || !File.Exists(Path.Combine(skinDir, curSkin))) curSkin = "卫衣少年.png";
+            curSkin = skinArg != "" ? skinArg : S("skin");
+            if (curSkin == "" || !File.Exists(Path.Combine(skinDir, curSkin))) curSkin = "卫衣少年.png";
         }
         string S(string k) { object v; return settings.TryGetValue(k, out v) && v != null ? v.ToString() : ""; }
         bool B(string k) { object v; return settings.TryGetValue(k, out v) && v is bool && (bool)v; }
@@ -383,12 +400,12 @@ namespace BlockBuddy
             {
                 new[]{ P(-x,-y,z),P(x,-y,z),P(x,y,z),P(-x,y,z) },
                 new[]{ P(x,-y,-z),P(-x,-y,-z),P(-x,y,-z),P(x,y,-z) },
-                new[]{ P(-x,-y,z),P(-x,y,z),P(-x,y,-z),P(-x,-y,-z) },
+                new[]{ P(-x,-y,z),P(-x,-y,-z),P(-x,y,-z),P(-x,y,z) },
                 new[]{ P(x,-y,-z),P(x,y,-z),P(x,y,z),P(x,-y,z) },
                 new[]{ P(-x,y,z),P(x,y,z),P(x,y,-z),P(-x,y,-z) },
                 new[]{ P(-x,-y,-z),P(x,-y,-z),P(x,-y,z),P(-x,-y,z) }
             };
-            int[] order = { 3, 4, 2, 5, 0, 1 };
+            int[] order = { 3, 5, 4, 2, 0, 1 };
             MeshGeometry3D mesh = new MeshGeometry3D();
             byte[] alpha = null;
             if (alphaBmp != null)
@@ -486,7 +503,11 @@ namespace BlockBuddy
                 brush = new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E));
             else
             {
-                ImageBrush ib = new ImageBrush(bmp);
+                // 皮肤放大 8 倍最近邻, 避免 3D 贴图双线性糊成一团
+                TransformedBitmap big = new TransformedBitmap(bmp, new ScaleTransform(8, 8));
+                RenderOptions.SetBitmapScalingMode(big, BitmapScalingMode.NearestNeighbor);
+                big.Freeze();
+                ImageBrush ib = new ImageBrush(big);
                 ib.Stretch = Stretch.Fill;
                 ib.TileMode = TileMode.None;
                 ib.ViewportUnits = BrushMappingMode.Absolute;
@@ -504,24 +525,24 @@ namespace BlockBuddy
             headGroup.Children.Add(Part(brush, 8.5, 8.5, 8.5, 32, 0, imgH, 0, 0, 4, bmp));
             headGroup.Transform = new TranslateTransform3D(0, 24, 0);
             rootGroup.Children.Add(headGroup);
-            // 手臂+袖子
+            // 手臂+袖子 (外层挂同一枢轴, 走路一起摆)
             armR = Part(brush, armW, 12, 4, 40, 16, imgH, -armX, 22, -4);
             armL = Part(brush, armW, 12, 4, legacy ? 40 : 32, legacy ? 16 : 48, imgH, armX, 22, -4);
-            rootGroup.Children.Add(armR); rootGroup.Children.Add(armL);
             if (!legacy)
             {
-                rootGroup.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 40, 32, imgH, -armX, 22, -4, bmp));
-                rootGroup.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 48, 48, imgH, armX, 22, -4, bmp));
+                armR.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 40, 32, imgH, 0, 0, -4, bmp));
+                armL.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 48, 48, imgH, 0, 0, -4, bmp));
             }
+            rootGroup.Children.Add(armR); rootGroup.Children.Add(armL);
             // 腿+裤子
             legR = Part(brush, 4, 12, 4, 4, 16, imgH, -2, 12, -6);
             legL = Part(brush, 4, 12, 4, legacy ? 4 : 16, legacy ? 16 : 48, imgH, 2, 12, -6);
-            rootGroup.Children.Add(legR); rootGroup.Children.Add(legL);
             if (!legacy)
             {
-                rootGroup.Children.Add(Part(brush, 4.5, 12.5, 4.5, 4, 32, imgH, -2, 12, -6, bmp));
-                rootGroup.Children.Add(Part(brush, 4.5, 12.5, 4.5, 0, 48, imgH, 2, 12, -6, bmp));
+                legR.Children.Add(Part(brush, 4.5, 12.5, 4.5, 4, 32, imgH, 0, 0, -6, bmp));
+                legL.Children.Add(Part(brush, 4.5, 12.5, 4.5, 0, 48, imgH, 0, 0, -6, bmp));
             }
+            rootGroup.Children.Add(legR); rootGroup.Children.Add(legL);
             F<TextBlock>("SkinMsg").Text = "3D 皮肤已加载: " + file + "（" + (slim ? "纤细手臂" : "经典手臂") + (legacy ? "，旧格式" : "") + "，拖动旋转，滚轮缩放）";
         }
         void SetSwing(Model3DGroup part, double angle)
