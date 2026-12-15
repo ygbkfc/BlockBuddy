@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BlockBuddy 方块伙伴</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:"Microsoft YaHei",system-ui,sans-serif;background:linear-gradient(160deg,#dbeafe,#fce7f3);color:#1e293b}
+header{padding:20px 28px 8px}h1{margin:0;font-size:28px}.sub{color:#64748b;margin-top:4px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px;padding:16px 28px 32px}
+.card{background:rgba(255,255,255,.82);border:1px solid #fff;border-radius:18px;padding:18px;box-shadow:0 8px 30px rgba(100,116,139,.18)}
+.card h2{margin:0 0 12px;font-size:18px}label{display:block;font-size:13px;color:#475569;margin:10px 0 4px}
+input,select,textarea{width:100%;padding:9px 11px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;background:#fff}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.btn{border:0;border-radius:12px;padding:11px 18px;font-size:15px;cursor:pointer;background:#3b82f6;color:#fff}
+.btn.stop{background:#ef4444}.btn.ghost{background:#e2e8f0;color:#1e293b}.btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.stat{display:grid;grid-template-columns:1fr 1fr;gap:8px}.stat div{background:#f1f5f9;border-radius:12px;padding:10px}.stat b{display:block;font-size:20px}
+#chat{height:190px;overflow:auto;background:#0f172a;color:#e2e8f0;border-radius:12px;padding:12px;font-size:13px;line-height:1.7}
+.msg{margin-top:10px;font-size:14px}.ok{color:#16a34a}.err{color:#dc2626}
+input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;margin-top:12px}.switch input{width:auto}
+#skinCanvas{image-rendering:pixelated;background:linear-gradient(#bae6fd,#dcfce7);border-radius:14px;width:160px;height:256px}
+.skins{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.skins button{border:2px solid transparent;border-radius:10px;padding:6px 10px;cursor:pointer;background:#f1f5f9}
+.skins button.cur{border-color:#3b82f6}.note{font-size:13px;color:#64748b;line-height:1.7}
+</style></head><body>
+<header><h1>🧊 BlockBuddy 方块伙伴</h1><div class="sub">Blockbox 方块盒子的伙伴软件：填服务器、选性格、接 AI 大脑，一键让它进服陪你玩。没填 AI 密钥也能用本地规则模式。</div></header>
+<main>
+<section class="card"><h2>状态</h2>
+<div class="stat"><div>在线<b id="stRun">-</b></div><div>大脑<b id="stAi" style="font-size:14px">-</b></div>
+<div>位置<b id="stPos">-</b></div><div>血量 / 饥饿<b id="stHp">-</b></div></div>
+<p class="note">当前计划：<span id="stPlan">-</span><br><span id="stNote"></span></p>
+<div class="btns"><button class="btn" onclick="startBot()">▶ 启动机器人</button><button class="btn stop" onclick="stopBot()">■ 停止</button>
+<button class="btn ghost" onclick="cmd('survival')">自己生存</button><button class="btn ghost" onclick="cmd('stop')">停下</button></div>
+<div class="msg" id="runMsg"></div>
+<label>给机器人发一句话（游戏里说）</label><div class="row"><input id="sayText" placeholder="大家好"><button class="btn ghost" onclick="say()">发送</button></div>
+</section>
+
+<section class="card"><h2>服务器与机器人</h2>
+<label>服务器地址</label><input id="serverHost" placeholder="例如 play.example.com">
+<div class="row"><div><label>端口</label><input id="serverPort" type="number"></div>
+<div><label>服务器版本</label><input id="serverVersion" placeholder="26.4"></div></div>
+<div class="row"><div><label>机器人名字</label><input id="botName"></div>
+<div><label>主人游戏名（可空）</label><input id="ownerName"></div></div>
+<label class="switch"><input type="checkbox" id="useViaProxy"> 用翻译工具进新版本服（26.4 必开）</label>
+<label>机器人核心目录（一般不用改）</label><input id="coreDir">
+</section>
+
+<section class="card"><h2>AI 大脑（OpenAI 兼容接口）</h2>
+<label class="switch"><input type="checkbox" id="aiEnabled"> 启用 AI 大脑（聊天理解、计划理解、需求表达）</label>
+<label>接口地址</label><input id="aiBaseUrl" placeholder="https://api.openai.com/v1">
+<label>密钥（只存你电脑，界面脱敏）</label><input id="aiApiKey" type="password" placeholder="sk-...">
+<label>模型名</label><input id="aiModel" placeholder="gpt-4o-mini">
+<div class="btns"><button class="btn ghost" onclick="testAi()">测试 AI 接口</button></div>
+<div class="msg" id="aiMsg"></div>
+<label>试聊一句</label><div class="row"><input id="aiChatText" value="我们先去 1337,-1577 安家吧"><button class="btn ghost" onclick="chatAi()">问 AI</button></div>
+<div class="msg" id="aiChatMsg"></div>
+<p class="note">动作仍由本地技能执行，AI 只负责理解和说话；AI 连不上会自动退回本地规则，不会崩。</p>
+</section>
+
+<section class="card"><h2>性格</h2>
+<label>预设性格</label><select id="personality">
+<option value="playful">活泼调皮</option><option value="steady">沉稳可靠</option>
+<option value="chatty">话痨陪聊</option><option value="quiet">安静发育</option></select>
+<label>自定义性格描述（可空）</label><textarea id="personalityCustom" rows="3" placeholder="例如：说话像东北老铁，爱叫玩家大哥"></textarea>
+</section>
+
+<section class="card"><h2>行为参数</h2>
+<label class="switch"><input type="checkbox" id="b_survivalFirst"> 保命优先（血低饿了先躲先吃）</label>
+<label class="switch"><input type="checkbox" id="b_autoSurvival"> 进服自动自主生存</label>
+<label class="switch"><input type="checkbox" id="b_buildHouse"> 允许建房（没定家地点前建议关）</label>
+<label>主动聊天频率 <span id="v_chat"></span></label><input type="range" id="b_chatFrequency" min="0" max="10">
+<label>调皮频率 <span id="v_prank"></span></label><input type="range" id="b_prankFrequency" min="0" max="10">
+<label>跟随距离（格）</label><input type="number" id="b_followDistance" min="1" max="8">
+<label>发育阶段（1 生存基础 → 5 药水）</label><input type="number" id="b_developmentStage" min="1" max="5">
+<div class="row"><div><label>家地点 X</label><input id="b_homeX" placeholder="未定"></div>
+<div><label>家地点 Z</label><input id="b_homeZ" placeholder="未定"></div></div>
+<div class="row"><div><label>标记地点 X</label><input id="b_markX" type="number"></div>
+<div><label>标记地点 Z</label><input id="b_markZ" type="number"></div></div>
+</section>
+
+<section class="card"><h2>皮肤</h2>
+<canvas id="skinCanvas" width="160" height="256"></canvas>
+<div class="skins" id="skinList"></div>
+<label>导入自己的皮肤 PNG（64×64）</label><input type="file" id="skinFile" accept="image/png">
+<div class="btns"><a id="skinDownload" class="btn ghost" style="text-decoration:none" download>导出当前皮肤</a></div>
+<p class="note"><b>皮肤限制说清：</b>离线服里机器人皮肤默认是系统默认样子，软件里选的皮肤不会自动让所有人看见。要让所有人看见，选一种：①用正版账号登录并在官网换肤；②服务器装 SkinsRestorer 皮肤插件后在游戏里设置；③把导出的皮肤文件发给服主配置。面板里先预览和导出，接入方式就是这三条。</p>
+</section>
+
+<section class="card"><h2>游戏聊天</h2><div id="chat">还没聊天记录</div></section>
+</main>
+<div style="padding:0 28px 28px"><button class="btn" style="font-size:17px;padding:14px 34px" onclick="save()">💾 保存全部设置</button> <span class="msg" id="saveMsg"></span></div>
+<script>
+const $=id=>document.getElementById(id)
+let curSkin=''
+async function api(p,m,b){const r=await fetch(p,{method:m||'GET',headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});return r.json()}
+async function load(){const s=await api('/api/settings')
+ for(const k of['serverHost','serverPort','serverVersion','botName','ownerName','coreDir','aiBaseUrl','aiApiKey','aiModel','personality','personalityCustom'])$(k).value=s[k]??''
+ $('useViaProxy').checked=s.useViaProxy;$('aiEnabled').checked=s.aiEnabled
+ const b=s.behavior;$('b_survivalFirst').checked=b.survivalFirst;$('b_autoSurvival').checked=b.autoSurvival;$('b_buildHouse').checked=b.buildHouse
+ for(const k of['chatFrequency','prankFrequency','followDistance','developmentStage','homeX','homeZ','markX','markZ'])$('b_'+k).value=b[k]??''
+ syncRange();curSkin=s.skin;loadSkins()}
+function syncRange(){$('v_chat').textContent=$('b_chatFrequency').value;$('v_prank').textContent=$('b_prankFrequency').value}
+$('b_chatFrequency').oninput=syncRange;$('b_prankFrequency').oninput=syncRange
+function collect(){return{serverHost:$('serverHost').value.trim(),serverPort:+$('serverPort').value||25565,serverVersion:$('serverVersion').value.trim()||'26.4',
+ botName:$('botName').value.trim()||'Muse',ownerName:$('ownerName').value.trim(),coreDir:$('coreDir').value.trim(),useViaProxy:$('useViaProxy').checked,
+ aiEnabled:$('aiEnabled').checked,aiBaseUrl:$('aiBaseUrl').value.trim(),aiApiKey:$('aiApiKey').value.trim(),aiModel:$('aiModel').value.trim(),
+ personality:$('personality').value,personalityCustom:$('personalityCustom').value.trim(),skin:curSkin,
+ behavior:{survivalFirst:$('b_survivalFirst').checked,autoSurvival:$('b_autoSurvival').checked,buildHouse:$('b_buildHouse').checked,
+ chatFrequency:+$('b_chatFrequency').value,prankFrequency:+$('b_prankFrequency').value,followDistance:+$('b_followDistance').value||2,
+ developmentStage:+$('b_developmentStage').value||1,homeX:$('b_homeX').value,homeZ:$('b_homeZ').value,markX:+$('b_markX').value||1337,markZ:+$('b_markZ').value||-1577}}}
+async function save(){const r=await api('/api/settings','POST',collect());$('saveMsg').innerHTML=r.ok?'<span class="ok">已保存</span>':'<span class="err">保存失败</span>';if(r.ok)load()}
+async function startBot(){await save();const r=await api('/api/start','POST',{});$('runMsg').innerHTML=r.ok?'<span class="ok">'+r.message+'</span>':'<span class="err">'+r.error+'</span>'}
+async function stopBot(){const r=await api('/api/stop','POST',{});$('runMsg').textContent=r.message}
+async function cmd(c){const r=await api('/api/command','POST',{command:c});$('runMsg').innerHTML=r.ok?'<span class="ok">指令已发</span>':'<span class="err">'+r.error+'</span>'}
+function say(){const t=$('sayText').value.trim();if(t)cmd('say '+t)}
+async function testAi(){await save();$('aiMsg').textContent='测试中…';const r=await api('/api/ai/test','POST',collect());
+ $('aiMsg').innerHTML=r.ok?'<span class="ok">AI 通了：'+r.reply+'</span>':'<span class="err">'+r.error+'</span>'}
+async function chatAi(){const r=await api('/api/ai/chat','POST',{message:$('aiChatText').value});
+ $('aiChatMsg').innerHTML=r.ok?'<span class="ok">'+r.reply+(r.action?'（动作 '+r.action+'）':'')+'</span>':'<span class="err">'+r.error+'</span>'}
+async function loadSkins(){const r=await api('/api/skins');curSkin=r.current
+ $('skinList').innerHTML=r.skins.map(f=>'<button class="'+(f===curSkin?'cur':'')+'" onclick="pickSkin(\''+f+'\')">'+f.replace('.png','')+'</button>').join('')
+ drawSkin(curSkin)}
+function pickSkin(f){curSkin=f;loadSkins();save()}
+function drawSkin(file){const img=new Image();img.onload=()=>{const c=$('skinCanvas'),x=c.getContext('2d');x.imageSmoothingEnabled=false;x.clearRect(0,0,160,256)
+ const S=10;const part=(sx,sy,w,h,dx,dy)=>x.drawImage(img,sx,sy,w,h,dx*S,dy*S,w*S,h*S)
+ part(8,8,8,8,4,0);part(20,20,8,12,4,8);part(44,20,4,12,0,8);part(36,52,4,12,12,8);part(4,20,4,12,4,20);part(20,52,4,12,8,20)
+ $('skinDownload').href='/skins/'+file};img.src='/skins/'+file}
+$('skinFile').onchange=e=>{const f=e.target.files[0];if(!f)return;const rd=new FileReader()
+ rd.onload=async()=>{const r=await api('/api/skins/import','POST',{name:f.name.replace(/\.png$/i,''),dataUrl:rd.result})
+  alert(r.ok?'皮肤已导入：'+r.file:r.error);loadSkins()};rd.readAsDataURL(f)}
+async function status(){try{const s=await api('/api/status')
+ $('stRun').textContent=s.running?(s.spawned?'已进服':'启动中'):'没运行';$('stAi').textContent=s.aiMode
+ $('stPos').textContent=s.pos?s.pos.join(', '):'-';$('stHp').textContent=(s.hp??'-')+' / '+(s.food??'-')
+ $('stPlan').textContent=s.plan||'-';$('stNote').textContent=s.inventoryNote
+ $('chat').innerHTML=s.chat.length?s.chat.map(c=>'&lt;'+c.player+'&gt; '+c.text).join('<br>'):'还没聊天记录'
+ $('chat').scrollTop=1e6}catch(e){}}
+load();status();setInterval(status,3000)
+</script></body></html>
