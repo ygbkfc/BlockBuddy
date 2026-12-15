@@ -14,7 +14,10 @@ input,select,textarea{width:100%;padding:9px 11px;border:1px solid #cbd5e1;borde
 #chat{height:190px;overflow:auto;background:#0f172a;color:#e2e8f0;border-radius:12px;padding:12px;font-size:13px;line-height:1.7}
 .msg{margin-top:10px;font-size:14px}.ok{color:#16a34a}.err{color:#dc2626}
 input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;margin-top:12px}.switch input{width:auto}
-#skinCanvas{image-rendering:pixelated;background:linear-gradient(#bae6fd,#dcfce7);border-radius:14px;width:160px;height:256px}
+#skin3d{background:linear-gradient(#bae6fd,#dcfce7);border-radius:14px;width:100%;max-width:340px;height:400px;display:block;cursor:grab;touch-action:none}
+#skin3d:active{cursor:grabbing}.skinBtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+.skinBtns button{border:0;border-radius:10px;padding:7px 12px;cursor:pointer;background:#e2e8f0;color:#1e293b;font-size:13px}
+.skinBtns button.cur{background:#3b82f6;color:#fff}.skinBtns label{margin:0;display:flex;gap:5px;align-items:center;font-size:13px}
 .skins{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.skins button{border:2px solid transparent;border-radius:10px;padding:6px 10px;cursor:pointer;background:#f1f5f9}
 .skins button.cur{border-color:#3b82f6}.note{font-size:13px;color:#64748b;line-height:1.7}
 </style></head><body>
@@ -73,8 +76,17 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <div><label>标记地点 Z</label><input id="b_markZ" type="number"></div></div>
 </section>
 
-<section class="card"><h2>皮肤</h2>
-<canvas id="skinCanvas" width="160" height="256"></canvas>
+<section class="card"><h2>皮肤 3D 查看</h2>
+<canvas id="skin3d" width="680" height="800"></canvas>
+<div class="skinBtns">
+<button id="animIdle" class="cur" onclick="setAnim('idle')">待机</button>
+<button id="animWalk" onclick="setAnim('walk')">走路</button>
+<button onclick="setView(0)">正面</button>
+<button onclick="setView(Math.PI)">背面</button>
+<label><input type="checkbox" id="autoRotate"> 自动旋转</label>
+</div>
+<p class="note" id="skin3dMsg">3D 加载中…</p>
+<p class="note">拖动旋转，滚轮缩放。头、身体、手臂、腿和外层帽子衣服都按皮肤贴图渲染，正面背面都能看清。</p>
 <div class="skins" id="skinList"></div>
 <label>导入自己的皮肤 PNG（64×64）</label><input type="file" id="skinFile" accept="image/png">
 <div class="btns"><a id="skinDownload" class="btn ghost" style="text-decoration:none" download>导出当前皮肤</a></div>
@@ -116,10 +128,112 @@ async function loadSkins(){const r=await api('/api/skins');curSkin=r.current
  $('skinList').innerHTML=r.skins.map(f=>'<button class="'+(f===curSkin?'cur':'')+'" onclick="pickSkin(\''+f+'\')">'+f.replace('.png','')+'</button>').join('')
  drawSkin(curSkin)}
 function pickSkin(f){curSkin=f;loadSkins();save()}
-function drawSkin(file){const img=new Image();img.onload=()=>{const c=$('skinCanvas'),x=c.getContext('2d');x.imageSmoothingEnabled=false;x.clearRect(0,0,160,256)
- const S=10;const part=(sx,sy,w,h,dx,dy)=>x.drawImage(img,sx,sy,w,h,dx*S,dy*S,w*S,h*S)
- part(8,8,8,8,4,0);part(20,20,8,12,4,8);part(44,20,4,12,0,8);part(36,52,4,12,12,8);part(4,20,4,12,4,20);part(20,52,4,12,8,20)
- $('skinDownload').href='/skins/'+file};img.src='/skins/'+file}
+// ---------- 3D 皮肤查看器 (WebGL, 零依赖) ----------
+// Minecraft 64x64 皮肤 UV: 每部位 box 展开图 top/bottom/右/前/左/后
+let skinTex=null, skinImgH=64, skinSlim=false, animMode='idle', yaw=0.5, pitch=0.12, zoom=58
+function setAnim(m){animMode=m;$('animIdle').classList.toggle('cur',m==='idle');$('animWalk').classList.toggle('cur',m==='walk')}
+function setView(y){yaw=y;pitch=0.12}
+const glc=$('skin3d'), gl=glc.getContext('webgl',{alpha:false,antialias:true,preserveDrawingBuffer:true})
+window.addEventListener('error',e=>{const m=$('skin3dMsg');if(m)m.textContent='3D 出错: '+e.message})
+if(!gl)$('skin3dMsg').textContent='这个浏览器不支持 WebGL 3D'
+let glProg, glBuf, glLoc={}
+if(gl){
+ const vs='attribute vec3 p;attribute vec2 uv;attribute float sh;uniform mat4 m;varying vec2 vUv;varying float vSh;void main(){gl_Position=m*vec4(p,1.0);vUv=uv;vSh=sh;}'
+ const fs='precision mediump float;uniform sampler2D t;varying vec2 vUv;varying float vSh;void main(){vec4 c=texture2D(t,vUv);if(c.a<0.1)discard;gl_FragColor=vec4(c.rgb*vSh,c.a);}'
+ const sh=(ty,src)=>{const s=gl.createShader(ty);gl.shaderSource(s,src);gl.compileShader(s);return s}
+ glProg=gl.createProgram();gl.attachShader(glProg,sh(gl.VERTEX_SHADER,vs));gl.attachShader(glProg,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(glProg);gl.useProgram(glProg)
+ if(!gl.getProgramParameter(glProg,gl.LINK_STATUS))$('skin3dMsg').textContent='3D 着色器出错: '+gl.getProgramInfoLog(glProg)
+ glLoc={p:gl.getAttribLocation(glProg,'p'),uv:gl.getAttribLocation(glProg,'uv'),sh:gl.getAttribLocation(glProg,'sh'),m:gl.getUniformLocation(glProg,'m'),t:gl.getUniformLocation(glProg,'t')}
+ glBuf=gl.createBuffer();gl.enable(gl.DEPTH_TEST)
+ // 拖动旋转 / 滚轮缩放 / 双指缩放
+ let drag=null,pinch=0
+ glc.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY};glc.setPointerCapture(e.pointerId)})
+ glc.addEventListener('pointermove',e=>{if(!drag)return;yaw+=(e.clientX-drag.x)*0.012;pitch=Math.max(-1.2,Math.min(1.2,pitch+(e.clientY-drag.y)*0.012));drag={x:e.clientX,y:e.clientY}})
+ glc.addEventListener('pointerup',()=>drag=null)
+ glc.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(34,Math.min(110,zoom+e.deltaY*0.05))},{passive:false})
+ glc.addEventListener('touchmove',e=>{if(e.touches.length===2){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);if(pinch)zoom=Math.max(34,Math.min(110,zoom-(d-pinch)*0.15));pinch=d}},{passive:true})
+ glc.addEventListener('touchend',()=>pinch=0)
+ requestAnimationFrame(draw3d)
+}
+// 矩阵工具 (列主序)
+function mMul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o}
+function mPersp(f,asp,n,fa){const t=1/Math.tan(f/2);return new Float32Array([t/asp,0,0,0,0,t,0,0,0,0,(fa+n)/(n-fa),-1,0,0,2*fa*n/(n-fa),0])}
+function mTrans(x,y,z){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1])}
+function mRotX(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1])}
+function mRotY(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([c,0,-s,0,0,1,0,0,s,0,c,0,0,0,0,1])}
+function mRotZ(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([c,s,0,0,-s,c,0,0,0,0,1,0,0,0,0,1])}
+function xform(m,v){return[m[0]*v[0]+m[4]*v[1]+m[8]*v[2]+m[12],m[1]*v[0]+m[5]*v[1]+m[9]*v[2]+m[13],m[2]*v[0]+m[6]*v[1]+m[10]*v[2]+m[14]]}
+// 一个 box 部位: 尺寸 w,h,d, UV 原点 u,v, 局部中心 cy (相对枢轴), 变换矩阵 mat
+function pushBox(out,w,h,d,u,v,mat){
+ const x=w/2,y=h/2,z=d/2,H=skinImgH
+ const R=(rx,ry,rw,rh)=>[rx/64,ry/H,(rx+rw)/64,(ry+rh)/H] // u0,vTop,u1,vBottom
+ const top=R(u+d,v,w,d),bot=R(u+d+w,v,w,d),right=R(u,v+d,d,h),front=R(u+d,v+d,w,h),left=R(u+d+w,v+d,d,h),back=R(u+d+w+d,v+d,w,h)
+ // 面: [四角坐标(逆时针朝外), uv矩形, 亮度]
+ const faces=[
+  [[[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z]],front,1.0],
+  [[[x,-y,-z],[-x,-y,-z],[-x,y,-z],[x,y,-z]],back,0.72],
+  [[[-x,-y,z],[-x,y,z],[-x,y,-z],[-x,-y,-z]],right,0.82],
+  [[[x,-y,-z],[x,y,-z],[x,y,z],[x,-y,z]],left,0.82],
+  [[[-x,y,z],[x,y,z],[x,y,-z],[-x,y,-z]],top,1.08],
+  [[[-x,-y,-z],[x,-y,-z],[x,-y,z],[-x,-y,z]],bot,0.55]
+ ]
+ for(const[pts,uv,shade]of faces){
+  const quad=[[pts[0],uv[0],uv[3]],[pts[1],uv[2],uv[3]],[pts[2],uv[2],uv[1]],[pts[3],uv[0],uv[1]]]
+  for(const i of[0,1,2,0,2,3]){const p=xform(mat,quad[i][0]);out.push(p[0],p[1],p[2],quad[i][1],quad[i][2],shade)}
+ }
+}
+function part(out,w,h,d,u,v,pivot,rot,cy,extra){
+ let m=mTrans(pivot[0],pivot[1],pivot[2])
+ if(rot)m=mMul(m,mRotX(rot))
+ if(extra)m=mMul(m,extra)
+ m=mMul(m,mTrans(0,cy,0))
+ pushBox(out,w,h,d,u,v,m)
+}
+function draw3d(t){
+ requestAnimationFrame(draw3d)
+ if(!gl||!skinTex)return
+ if($('autoRotate').checked)yaw+=0.012
+ const s=t/1000, walk=animMode==='walk'
+ const swing=walk?Math.sin(s*7)*0.75:Math.sin(s*1.6)*0.05
+ const bob=walk?Math.abs(Math.sin(s*7))*0.7:Math.sin(s*1.6)*0.18
+ const legacy=skinImgH===32
+ const v=[]
+ // 身体 (枢轴腰部 y=12, 中心 +6) 与外层
+ part(v,8,12,4,16,16,[0,12+bob,0],0,6)
+ if(!legacy)part(v,8.5,12.5,4.5,16,32,[0,12+bob,0],0,6)
+ // 头 (枢轴颈部 y=24) 待机微微转动 + 帽子外层
+ const headM=mMul(mTrans(0,24+bob,0),mMul(mRotY(walk?0:Math.sin(s*0.7)*0.22),mTrans(0,4,0)))
+ pushBox(v,8,8,8,0,0,headM);pushBox(v,8.6,8.6,8.6,32,0,headM)
+ // 手臂 (枢轴肩 y=22, 中心 -4) 走路与同侧腿反相
+ const armW=skinSlim?3:4,armX=skinSlim?5.5:6
+ part(v,armW,12,4,40,16,[-armX,22+bob,0],swing,-4)
+ part(v,armW,12,4,legacy?40:32,legacy?16:48,[armX,22+bob,0],-swing,-4)
+ if(!legacy){part(v,armW+0.5,12.5,4.5,40,32,[-armX,22+bob,0],swing,-4);part(v,armW+0.5,12.5,4.5,48,48,[armX,22+bob,0],-swing,-4)}
+ // 腿 (枢轴胯 y=12, 中心 -6)
+ part(v,4,12,4,4,16,[-2,12+bob,0],-swing,-6)
+ part(v,4,12,4,legacy?4:16,legacy?16:48,[2,12+bob,0],swing,-6)
+ if(!legacy){part(v,4.5,12.5,4.5,4,32,[-2,12+bob,0],-swing,-6);part(v,4.5,12.5,4.5,0,48,[2,12+bob,0],swing,-6)}
+ const data=new Float32Array(v)
+ gl.viewport(0,0,glc.width,glc.height);gl.clearColor(0.72,0.87,0.98,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT)
+ gl.bindBuffer(gl.ARRAY_BUFFER,glBuf);gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW)
+ gl.enableVertexAttribArray(glLoc.p);gl.enableVertexAttribArray(glLoc.uv);gl.enableVertexAttribArray(glLoc.sh)
+ gl.vertexAttribPointer(glLoc.p,3,gl.FLOAT,false,24,0)
+ gl.vertexAttribPointer(glLoc.uv,2,gl.FLOAT,false,24,12)
+ gl.vertexAttribPointer(glLoc.sh,1,gl.FLOAT,false,24,20)
+ const view=mMul(mPersp(0.72,glc.width/glc.height,1,300),mMul(mTrans(0,0,-zoom),mMul(mRotX(pitch),mMul(mRotY(yaw),mTrans(0,-16,0)))))
+ gl.uniformMatrix4fv(glLoc.m,false,view)
+ gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,skinTex);gl.uniform1i(glLoc.t,0)
+ gl.drawArrays(gl.TRIANGLES,0,data.length/6)
+}
+function drawSkin(file){const img=new Image();img.onload=()=>{
+ skinImgH=img.height
+ try{const tc=document.createElement('canvas');tc.width=64;tc.height=img.height;const tx=tc.getContext('2d');tx.drawImage(img,0,0)
+  const px=tx.getImageData(54,20,2,12).data;skinSlim=true;for(let i=3;i<px.length;i+=4)if(px[i]>10)skinSlim=false}catch(e){skinSlim=false}
+ if(gl){if(skinTex)gl.deleteTexture(skinTex);skinTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,skinTex)
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST)
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE)
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img)}
+ $('skinDownload').href='/skins/'+file;$('skin3dMsg').textContent='3D 皮肤已加载: '+file};img.onerror=()=>{$('skin3dMsg').textContent='皮肤图片加载失败: '+file};img.src='/skins/'+file+'?t='+Date.now()}
 $('skinFile').onchange=e=>{const f=e.target.files[0];if(!f)return;const rd=new FileReader()
  rd.onload=async()=>{const r=await api('/api/skins/import','POST',{name:f.name.replace(/\.png$/i,''),dataUrl:rd.result})
   alert(r.ok?'皮肤已导入：'+r.file:r.error);loadSkins()};rd.readAsDataURL(f)}
