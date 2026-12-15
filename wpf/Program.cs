@@ -28,8 +28,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("BlockBuddy 方块伙伴")]
 [assembly: AssemblyCopyright("Copyright © 2026 小乂656 (guibin)")]
 [assembly: AssemblyTrademark("BlockBuddy")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace BlockBuddy
 {
@@ -260,7 +260,9 @@ namespace BlockBuddy
             F<TextBox>("TxtAiUrl").Text = S("aiBaseUrl");
             if (S("aiApiKey") != "")
                 F<TextBlock>("AiMsg").Text = "已保存密钥（长度 " + CleanKey(S("aiApiKey")).Length + "），留空不改，填新密钥会覆盖。";
-            F<ComboBox>("CmbAiModel").Text = S("aiModel");
+            string aiModel = S("aiModel");
+            if (aiModel == "deepseek" || aiModel == "") aiModel = S("aiBaseUrl").Contains("deepseek") ? "deepseek-chat" : aiModel;
+            F<ComboBox>("CmbAiModel").Text = aiModel;
             foreach (ComboBoxItem it in F<ComboBox>("CmbAiProvider").Items)
                 if (it.Tag.ToString() == S("aiBaseUrl") || it.Content.ToString() == S("aiProvider"))
                     F<ComboBox>("CmbAiProvider").SelectedItem = it;
@@ -306,8 +308,9 @@ namespace BlockBuddy
             {
                 Button btn = F<Button>(navs[i]);
                 bool on = pages[i] == page;
-                btn.Background = on ? new SolidColorBrush(Color.FromRgb(0xDB, 0xEA, 0xFE)) : Brushes.Transparent;
-                btn.Foreground = on ? new SolidColorBrush(Color.FromRgb(0x1D, 0x4E, 0xD8)) : new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55));
+                btn.Background = on ? new SolidColorBrush(Color.FromRgb(0x41, 0x48, 0x3E)) : Brushes.Transparent;
+                btn.Foreground = on ? new SolidColorBrush(Color.FromRgb(0xF2, 0xF3, 0xEC)) : new SolidColorBrush(Color.FromRgb(0xC7, 0xCB, 0xC0));
+                btn.Tag = on ? "on" : "";
                 btn.FontWeight = on ? FontWeights.Bold : FontWeights.Normal;
             }
         }
@@ -332,6 +335,7 @@ namespace BlockBuddy
             F<Button>("BtnSave3").Click += delegate { SaveSettings(); };
             F<Button>("BtnLaunch").Click += delegate { SaveSettings(); StartBot(); };
             F<Button>("BtnStop").Click += delegate { StopBot(); };
+            F<Button>("BtnCopyLog").Click += delegate { try { Clipboard.SetText(F<TextBox>("TxtLog").Text); } catch { } };
             F<Button>("BtnSay").Click += delegate { SendCmd("say " + F<TextBox>("TxtSay").Text.Trim()); };
             F<Button>("BtnSurvival").Click += delegate { SendCmd("survival"); };
             F<Button>("BtnStopCmd").Click += delegate { SendCmd("stop"); };
@@ -341,6 +345,17 @@ namespace BlockBuddy
             {
                 ComboBoxItem it = F<ComboBox>("CmbAiProvider").SelectedItem as ComboBoxItem;
                 if (it != null && it.Tag.ToString() != "") F<TextBox>("TxtAiUrl").Text = it.Tag.ToString();
+                if (it != null)
+                {
+                    string[][] defModels = new string[][] {
+                        new string[]{"DeepSeek","deepseek-chat"}, new string[]{"通义千问","qwen-plus"},
+                        new string[]{"智谱","glm-4-flash"}, new string[]{"Kimi","moonshot-v1-8k"},
+                        new string[]{"OpenAI","gpt-4o-mini"}, new string[]{"硅基流动","deepseek-ai/DeepSeek-V3"} };
+                    string cur = F<ComboBox>("CmbAiModel").Text.Trim();
+                    foreach (string[] dm in defModels)
+                        if (dm[0] == it.Content.ToString() && (cur == "" || cur == "deepseek"))
+                            F<ComboBox>("CmbAiModel").Text = dm[1];
+                }
             };
             F<Button>("BtnImportSkin").Click += delegate { ImportSkin(); };
             F<ComboBox>("CmbSkinModel").SelectionChanged += delegate
@@ -543,7 +558,7 @@ namespace BlockBuddy
                 legL.Children.Add(Part(brush, 4.5, 12.5, 4.5, 0, 48, imgH, 0, 0, -6, bmp));
             }
             rootGroup.Children.Add(legR); rootGroup.Children.Add(legL);
-            F<TextBlock>("SkinMsg").Text = "3D 皮肤已加载: " + file + "（" + (slim ? "纤细手臂" : "经典手臂") + (legacy ? "，旧格式" : "") + "，拖动旋转，滚轮缩放）";
+            F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (legacy ? " · 旧格式" : "") + "，拖动旋转，滚轮缩放";
         }
         void SetSwing(Model3DGroup part, double angle)
         {
@@ -661,25 +676,132 @@ namespace BlockBuddy
             wb.Freeze();
             return wb;
         }
+        // 皮肤正面预览: 把头/身体/手臂/腿的正面拼成小人图 (含外层)
+        BitmapSource SkinFrontPreview(string path)
+        {
+            try
+            {
+                BitmapImage bmp = new BitmapImage(new Uri(path));
+                int w = bmp.PixelWidth, h = bmp.PixelHeight;
+                int scale = Math.Max(1, w / 64);
+                bool legacy = h == w / 2;
+                FormatConvertedBitmap fc = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+                byte[] px = new byte[w * h * 4];
+                fc.CopyPixels(px, w * 4, 0);
+                byte[] outPx = new byte[16 * 32 * 4];
+                // 源矩形 (64 坐标系) -> 目标位置; slim 手臂 3 宽靠透明列判断
+                bool slim = false;
+                if (!legacy)
+                {
+                    bool colClear = true;
+                    for (int y = 20; y < 32; y++) if (px[((y * scale) * w + 47 * scale) * 4 + 3] > 10) colClear = false;
+                    slim = colClear;
+                }
+                int armW = slim ? 3 : 4;
+                Action<int,int,int,int,int,int,bool> blit = delegate(int sx, int sy, int sw, int sh, int dx, int dy, bool flip)
+                {
+                    for (int y = 0; y < sh; y++)
+                        for (int x = 0; x < sw; x++)
+                        {
+                            int srcX = (sx + (flip ? sw - 1 - x : x)) * scale;
+                            int srcY = (sy + y) * scale;
+                            if (srcX >= w || srcY >= h) continue;
+                            int si = (srcY * w + srcX) * 4;
+                            byte a = px[si + 3];
+                            if (a < 10) continue;
+                            int di = ((dy + y) * 16 + dx + x) * 4;
+                            if (a > 245) { Array.Copy(px, si, outPx, di, 4); }
+                            else
+                            {
+                                double af = a / 255.0;
+                                for (int c = 0; c < 3; c++)
+                                    outPx[di + c] = (byte)(px[si + c] * af + outPx[di + c] * (1 - af));
+                                outPx[di + 3] = 255;
+                            }
+                        }
+                };
+                blit(8, 8, 8, 8, 4, 0, false);          // 头
+                blit(40, 8, 8, 8, 4, 0, false);         // 帽子层
+                blit(20, 20, 8, 12, 4, 8, false);       // 身体
+                blit(44, 20, armW, 12, 4 - armW, 8, false); // 右臂
+                blit(4, 20, 4, 12, 4, 20, false);       // 右腿
+                if (legacy)
+                {
+                    blit(44, 20, armW, 12, 12, 8, true);
+                    blit(4, 20, 4, 12, 8, 20, true);
+                }
+                else
+                {
+                    blit(20, 32, 8, 12, 4, 8, false);   // 衣服层
+                    blit(44, 32, armW, 12, 4 - armW, 8, false);
+                    blit(36, 52, armW, 12, 12, 8, false); // 左臂
+                    blit(52, 52, armW, 12, 12, 8, false);
+                    blit(4, 32, 4, 12, 4, 20, false);   // 裤子层
+                    blit(20, 52, 4, 12, 8, 20, false);  // 左腿
+                    blit(4, 52, 4, 12, 8, 20, false);
+                }
+                WriteableBitmap wb = new WriteableBitmap(16, 32, 96, 96, PixelFormats.Bgra32, null);
+                wb.WritePixels(new Int32Rect(0, 0, 16, 32), outPx, 16 * 4, 0);
+                wb.Freeze();
+                return wb;
+            }
+            catch { return null; }
+        }
         void RefreshSkinList()
         {
             WrapPanel panel = F<WrapPanel>("SkinList");
             panel.Children.Clear();
-            foreach (string f in Directory.GetFiles(skinDir, "*.png"))
+            string[] files = Directory.GetFiles(skinDir, "*.png");
+            Array.Sort(files);
+            foreach (string f in files)
             {
                 string name = Path.GetFileName(f);
+                bool selected = name == curSkin;
+                StackPanel tile = new StackPanel();
+                Border previewHost = new Border();
+                previewHost.Background = new SolidColorBrush(Color.FromRgb(0xE4, 0xEB, 0xDC));
+                previewHost.CornerRadius = new CornerRadius(3);
+                previewHost.Height = 182;
+                Image img = new Image();
+                img.Source = SkinFrontPreview(f);
+                img.Width = 80; img.Height = 160;
+                img.HorizontalAlignment = HorizontalAlignment.Center;
+                img.VerticalAlignment = VerticalAlignment.Center;
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.NearestNeighbor);
+                previewHost.Child = img;
+                tile.Children.Add(previewHost);
+                TextBlock label = new TextBlock();
+                label.Text = name.Replace(".png", "") + (selected ? "  ·  使用中" : "");
+                label.FontSize = 13;
+                label.Foreground = new SolidColorBrush(selected ? Color.FromRgb(0x3E, 0x75, 0x30) : Color.FromRgb(0x3A, 0x3D, 0x34));
+                label.FontWeight = selected ? FontWeights.Bold : FontWeights.Normal;
+                label.HorizontalAlignment = HorizontalAlignment.Center;
+                label.Margin = new Thickness(0, 9, 0, 2);
+                tile.Children.Add(label);
                 Button btn = new Button();
-                btn.Content = name.Replace(".png", "");
-                btn.Margin = new Thickness(0, 0, 8, 8); btn.Padding = new Thickness(14, 7, 14, 7);
-                btn.Cursor = Cursors.Hand; btn.BorderThickness = new Thickness(0);
-                btn.Background = name == curSkin
-                    ? new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6))
-                    : new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
-                btn.Foreground = name == curSkin ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B));
+                btn.Content = tile;
+                btn.Width = 272; btn.Padding = new Thickness(12, 12, 12, 10);
+                btn.Margin = new Thickness(0, 0, 14, 14);
+                btn.Cursor = Cursors.Hand;
+                btn.Background = Brushes.White;
+                btn.BorderBrush = new SolidColorBrush(selected ? Color.FromRgb(0x4C, 0x8C, 0x3A) : Color.FromRgb(0xD8, 0xD8, 0xCC));
+                btn.BorderThickness = new Thickness(selected ? 2 : 1);
+                btn.Template = SkinTileTemplate();
                 string captured = name;
                 btn.Click += delegate { curSkin = captured; LoadSkin(curSkin); RefreshSkinList(); SaveSettings(); };
                 panel.Children.Add(btn);
             }
+        }
+        ControlTemplate SkinTileTemplate()
+        {
+            string xaml = "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" TargetType=\"Button\">"
+                + "<Border x:Name=\"bd\" CornerRadius=\"4\" Background=\"{TemplateBinding Background}\" "
+                + "BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" "
+                + "Padding=\"{TemplateBinding Padding}\"><ContentPresenter/></Border>"
+                + "<ControlTemplate.Triggers>"
+                + "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#F4F6EE\"/></Trigger>"
+                + "</ControlTemplate.Triggers></ControlTemplate>";
+            return (ControlTemplate)XamlReader.Parse(xaml);
         }
         void ImportSkin()
         {
@@ -990,7 +1112,18 @@ namespace BlockBuddy
             catch { }
             string stateText = running ? (spawned ? "已进服" : "启动中") : "没运行";
             string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "AI 大脑已启用" : "本地规则模式（没填密钥也能玩）";
-            F<TextBlock>("TopStatus").Text = "● " + stateText;
+            F<TextBlock>("TopStatus").Text = stateText;
+            Color dotColor = !running ? Color.FromRgb(0x8A, 0x8D, 0x7E)
+                : spawned ? Color.FromRgb(0x4C, 0x8C, 0x3A) : Color.FromRgb(0xC0, 0x39, 0x2B);
+            // 启动中用琥珀色, 没运行灰色, 已进服绿色
+            if (running && !spawned) dotColor = Color.FromRgb(0xD4, 0x8B, 0x0F);
+            F<System.Windows.Shapes.Ellipse>("StatusDot").Fill = new SolidColorBrush(dotColor);
+            F<System.Windows.Shapes.Ellipse>("SideDot").Fill = new SolidColorBrush(dotColor);
+            F<Button>("BtnStop").IsEnabled = running;
+            F<Button>("BtnLaunch").IsEnabled = !running;
+            string host = S("serverHost");
+            F<TextBlock>("LaunchSub").Text = running ? ("机器人" + stateText + " · " + S("botName"))
+                : host == "" ? "未填服务器地址" : (S("botName") + " → " + host + ":" + S("serverPort"));
             F<TextBlock>("SideStatus").Text = "机器人：" + stateText;
             F<TextBlock>("SidePos").Text = "位置：" + pos;
             F<TextBlock>("StatText").Text =
