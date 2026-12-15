@@ -56,7 +56,7 @@ namespace BlockBuddy
         double yaw = 0.5, pitch = 0.12, camDist = 58, yawTarget = double.NaN;
         string animMode = "idle";
         bool dragging; Point lastMouse;
-        string curSkin = "muse-blue.png";
+        string curSkin = "卫衣少年.png";
         DispatcherTimer statusTimer;
 
         T F<T>(string name) where T : class { return win.FindName(name) as T; }
@@ -155,7 +155,7 @@ namespace BlockBuddy
             d["coreDir"] = @"D:\ygb13\Documents\work\muse-bot";
             d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
             d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["personalityCustom"] = "";
-            d["behavior"] = b; d["skin"] = "muse-blue.png";
+            d["behavior"] = b; d["skin"] = "卫衣少年.png";
             return d;
         }
         void LoadSettings()
@@ -179,7 +179,7 @@ namespace BlockBuddy
                 }
             }
             catch { }
-            curSkin = S("skin"); if (curSkin == "") curSkin = "muse-blue.png";
+            curSkin = S("skin"); if (curSkin == "" || !File.Exists(Path.Combine(skinDir, curSkin))) curSkin = "卫衣少年.png";
         }
         string S(string k) { object v; return settings.TryGetValue(k, out v) && v != null ? v.ToString() : ""; }
         bool B(string k) { object v; return settings.TryGetValue(k, out v) && v is bool && (bool)v; }
