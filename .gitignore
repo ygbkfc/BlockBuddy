@@ -1,0 +1,9 @@
+settings.json
+runtime/
+*.log
+commands.txt
+memory.json
+experience.log
+config.txt
+node_modules/
+*.pid
