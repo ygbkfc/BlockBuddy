@@ -51,7 +51,7 @@ const DROP_OF = { coal_ore: 'coal', deepslate_coal_ore: 'coal', iron_ore: 'raw_i
   deepslate_diamond_ore: 'diamond', emerald_ore: 'emerald', deepslate_emerald_ore: 'emerald',
   lapis_ore: 'lapis_lazuli', deepslate_lapis_ore: 'lapis_lazuli', redstone_ore: 'redstone',
   deepslate_redstone_ore: 'redstone', nether_quartz_ore: 'quartz', stone: 'cobblestone',
-  grass_block: 'dirt', glowstone: 'glowstone_dust' }
+  grass_block: 'dirt', glowstone: 'glowstone_dust', sweet_berry_bush: 'sweet_berries' }
 
 // ---------- 背包整理/箱子记忆的纯逻辑(可单测, 不碰机器人) ----------
 const TOOL_RE = /(pickaxe|_axe|shovel|_hoe|sword|_bow|crossbow|trident|shield|fishing_rod|shears|flint_and_steel|compass|_helmet|_chestplate|_leggings|_boots|elytra)/
@@ -596,10 +596,18 @@ function attach (bot, opts = {}) {
         if (!prey) {
           if (killed) break
           // 附近没猎物: 换个方向探索找, 不原地报错
+          // 先采浆果充饥(不耗体力追猎物), 再短距离探索; 疾跑找吃的越跑越饿
+          const berryId = bot.registry.blocksByName.sweet_berry_bush &&
+            bot.registry.blocksByName.sweet_berry_bush.id
+          if (berryId != null && bot.findBlocks({ matching: berryId, maxDistance: 48, count: 1 }).length) {
+            const r = await impl.collect({ block: 'sweet_berry_bush', count: 8 }, gen)
+            if (r.ok) { await impl.eat({}, gen); return { ok: true, detail: '采浆果充饥: ' + r.detail + ` 饥饿${bot.food}` } }
+          }
+          if (bot.food <= 6) return { ok: false, detail: '饥饿低且附近没猎物/浆果, 原地节能等待不乱跑耗体力' }
           const ang = Math.random() * Math.PI * 2
           const p0 = pos()
-          log('[hunt] 附近没猎物, 探索找吃的')
-          const go = await gotoNear(p0.x + Math.cos(ang) * 24, p0.y, p0.z + Math.sin(ang) * 24, 2, gen, 45000)
+          log('[hunt] 附近没猎物, 短距离探索找吃的')
+          const go = await gotoNear(p0.x + Math.cos(ang) * 16, p0.y, p0.z + Math.sin(ang) * 16, 2, gen, 35000)
           if (!go.ok || round >= 2) return { ok: false, detail: '附近找不到猎物, 换个区域再 hunt' }
           continue
         }
@@ -717,7 +725,7 @@ function attach (bot, opts = {}) {
               const id = bot.registry.blocksByName[lt] && bot.registry.blocksByName[lt].id
               if (id == null) continue
               if (bot.findBlocks({ matching: id, maxDistance: 48, count: 1 }).length) {
-                r = await impl.collect({ block: lt, count: 12 }, gen); break
+                r = await impl.collect({ block: lt, count: 8 }, gen); break
               }
             }
             if (!r.ok) r = await impl.wander({}, gen)
