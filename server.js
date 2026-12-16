@@ -332,9 +332,9 @@ const SKILL_CATALOG = [
   'mine{ore,count}挖矿', 'craft{item,count}合成', 'fight{}打怪', 'flee{}逃跑', 'eat{}吃东西',
   'sleep{}找床睡觉', 'build{blueprint:"shelter"}搭临时小屋',
   'organize{}整理背包(合并分区,满了自动存箱)', 'store{item,count}或{allMaterials:true}把材料存进自己的箱子并记住内容',
-  'retrieve{item,count}按记忆去箱子取物', 'wander{}探索', 'idle{}待机', 'stop{}停下'
+  'retrieve{item,count}按记忆去箱子取物', 'hunt{count}打猎找食物(保命+稳定食物第一)', 'smelt{item,count}熔炉冶炼', 'develop{target,minutes}阶段发育石->铁->钻石(内含保命/食物/夜躲)', 'wander{}探索', 'idle{}待机', 'stop{}停下'
 ].join('; ')
-const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'organize', 'store', 'retrieve', 'wander', 'idle', 'stop'])
+const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'organize', 'store', 'retrieve', 'hunt', 'smelt', 'develop', 'wander', 'idle', 'stop'])
 let lastSkillResults = [] // 执行结果反馈给下一次决策
 function structuredState () {
   // 优先用机器人核心每5秒输出的结构化 [state] {...}; 没有就退回心跳拼凑
