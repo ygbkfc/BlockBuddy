@@ -26,3 +26,8 @@ setInterval(() => { if (bot.entity) console.log('[state] ' + JSON.stringify(skil
 
 面板（server.js）已接好：周期决策循环 + 聊天回复都走技能调度，`skill ...` 在指令白名单内。
 电脑唤醒后同步 core/skills.js 到核心目录并按上面三行接入，再真机验证。
+
+## 阶段发育（保命+稳定食物第一）
+- `hunt` 打猎（羊优先：肉+羊毛做床），血低/附近有怪先保命；`smelt` 熔炉冶炼自动加燃料等出炉。
+- `develop {target:"diamond",minutes:4}` 阶段循环：每轮 `developPlan` 决策——血低吃/躲、饿先打猎、夜里装备不够躲天亮，然后砍树→石镐石剑/熔炉→挖煤火把→挖铁冶炼→铁镐铁剑铁甲→吃饱回血才下探钻石。不去标记地点建房，没人不对空气说话。
+- 生存循环监督 develop，技能执行时生存循环让路（skillRunning 互斥），不抢合成窗口。

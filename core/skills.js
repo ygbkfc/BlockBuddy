@@ -36,6 +36,9 @@ const CATALOG = [
   { name: 'organize', args: '{}', desc: '整理背包: 同类合并, 工具/食物/材料分区排序, 背包满自动存材料进箱子' },
   { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '把材料存进自己的箱子(没箱子用8木板合成并放安全地点), 记住箱子坐标和里面有什么, 工具/食物/火把留随身' },
   { name: 'retrieve', args: '{item,count}', desc: '按记忆找到存了该物品的箱子, 过去取出并更新记忆' },
+  { name: 'hunt', args: '{count}', desc: '打猎找食物(猪牛羊鸡兔), 羊优先给羊毛做床, 打完吃东西回血; 血低/附近有怪先保命' },
+  { name: 'smelt', args: '{item,count}', desc: '熔炉冶炼如 raw_iron->iron_ingot, 没熔炉用8圆石合成放旁边, 自动加燃料等出炉' },
+  { name: 'develop', args: '{target:"stone|iron|diamond",minutes}', desc: '阶段发育: 保命+稳定食物第一, 再砍树->石工具->挖煤铁->熔炉->铁套->下探钻石; 夜里躲, 血低饿先吃/打猎, 不去标记地点建房' },
   { name: 'wander', args: '{}', desc: '附近随便逛逛探索' },
   { name: 'idle', args: '{}', desc: '原地待机' },
   { name: 'stop', args: '{}', desc: '停下当前技能' }
@@ -137,6 +140,71 @@ function findChestsForItem (mem, item, fromPos) {
       const db = (b.x - fromPos.x) ** 2 + (b.y - fromPos.y) ** 2 + (b.z - fromPos.z) ** 2
       return da - db
     })
+}
+
+// ---------- 阶段发育纯逻辑(可单测): 保命+稳定食物第一, 再谈装备 ----------
+// 输入结构化状态, 输出下一步动作; develop 技能照此循环, AI/生存循环也可复用
+function countOf (inv, re) {
+  return Object.entries(inv || {}).filter(([n]) => re.test(n)).reduce((a, [, c]) => a + c, 0)
+}
+function developPlan (st = {}) {
+  const inv = st.inventory || {}
+  const hp = st.hp == null ? 20 : st.hp
+  const food = st.food == null ? 20 : st.food
+  const target = st.target || 'diamond'
+  const foodItems = countOf(inv, /^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|beef|porkchop|chicken|mutton|rabbit|cod|salmon|potato|cookie|pumpkin_pie)/)
+  const has = n => (inv[n] || 0) > 0
+  const tier = n => has('diamond_' + n) ? 4 : has('iron_' + n) ? 3 : has('stone_' + n) ? 2 : has('wooden_' + n) ? 1 : 0
+  const logs = countOf(inv, /(_log|_wood|_stem|_hyphae)$/)
+  const planks = countOf(inv, /_planks$/)
+  const cobble = inv.cobblestone || 0
+  const stage = tier('pickaxe') >= 3 ? 'iron' : tier('pickaxe') >= 2 ? 'stone' : 'wood'
+  // 1 保命: 血低先吃/躲, 饿了先找吃的, 夜里没装备躲着不送
+  if (hp <= 8) return { action: foodItems ? 'eat' : 'hide', stage, reason: `血量${Math.round(hp)}低, 先${foodItems ? '吃东西回血' : '躲起来'}, 不打怪不下探` }
+  if (food <= 10 && foodItems) return { action: 'eat', stage, reason: `饥饿${food}, 先吃东西` }
+  if (food <= 14 && !foodItems) return { action: 'hunt', stage, reason: `饥饿${food}且没食物储备, 先打猎解决稳定食物` }
+  if (st.isNight && tier('sword') < 2) return { action: 'hide', stage, reason: '夜里装备不够, 躲到天亮不送' }
+  if (st.hostileNear && hp < 14) return { action: 'flee', stage, reason: '附近有怪且血不满, 先避开' }
+  // 2 稳定食物储备: 没吃的先打猎一轮再发育(用户原则: 保命+稳定食物第一)
+  if (!foodItems && food < 18) return { action: 'hunt', stage, reason: '没有食物储备, 先打猎' }
+  // 3 木阶段: 原木->木板/木棍/工作台/木镐木剑
+  if (logs + planks < 12) return { action: 'collect_log', stage, reason: '原木木板不够, 先砍树' }
+  if (!has('crafting_table') && !st.tableNear) return { action: 'craft', item: 'crafting_table', stage, reason: '做工作台' }
+  if ((inv.stick || 0) < 4) return { action: 'craft', item: 'stick', count: 8, stage, reason: '补木棍' }
+  if (tier('pickaxe') < 1) return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '做木镐挖石头' }
+  if (tier('sword') < 1) return { action: 'craft', item: 'wooden_sword', stage, reason: '做木剑自保' }
+  // 4 石阶段: 圆石->石镐石剑/熔炉, 煤->火把
+  if (tier('pickaxe') < 2 || tier('sword') < 2 || !has('furnace')) {
+    if (cobble < 16) return { action: 'collect_stone', count: 24, stage, reason: '挖石头做石工具和熔炉' }
+    if (tier('pickaxe') < 2) return { action: 'craft', item: 'stone_pickaxe', stage, reason: '做石镐挖铁' }
+    if (tier('sword') < 2) return { action: 'craft', item: 'stone_sword', stage, reason: '做石剑' }
+    return { action: 'craft', item: 'furnace', stage, reason: '做熔炉冶炼' }
+  }
+  if (target === 'stone') return { action: 'collect_log', stage, reason: '石阶段完成, 继续收集原木材料' }
+  if ((inv.torch || 0) < 16) {
+    if ((inv.coal || 0) + (inv.charcoal || 0) < 4) return { action: 'mine', ore: 'coal_ore', count: 12, stage, reason: '挖煤做火把/燃料' }
+    return { action: 'craft', item: 'torch', count: 16, stage, reason: '做火把下矿照明' }
+  }
+  // 5 铁阶段: 粗铁->冶炼->铁镐/铁剑/铁甲
+  const ironNeed = 3 + 2 + 5 + 8 + 7 + 4 // 镐剑+全套甲
+  const ironHave = (inv.iron_ingot || 0) + (inv.raw_iron || 0)
+  const armorDone = has('iron_helmet') && has('iron_chestplate') && has('iron_leggings') && has('iron_boots')
+  if (tier('pickaxe') < 3 || tier('sword') < 3 || !armorDone) {
+    if ((inv.raw_iron || 0) > 0 && (inv.iron_ingot || 0) < ironNeed) {
+      return { action: 'smelt', item: 'raw_iron', stage, reason: '冶炼粗铁成铁锭' }
+    }
+    if (ironHave < ironNeed) return { action: 'mine', ore: 'iron_ore', count: Math.min(24, ironNeed - ironHave + 4), stage, reason: '挖铁矿做铁套' }
+    if (tier('pickaxe') < 3) return { action: 'craft', item: 'iron_pickaxe', stage, reason: '做铁镐挖钻石' }
+    if (tier('sword') < 3) return { action: 'craft', item: 'iron_sword', stage, reason: '做铁剑' }
+    for (const piece of ['iron_chestplate', 'iron_leggings', 'iron_helmet', 'iron_boots']) {
+      if (!has(piece)) return { action: 'craft', item: piece, stage, reason: '做铁甲 ' + piece }
+    }
+  }
+  if (target === 'iron') return { action: 'hunt', stage, reason: '铁套完成, 补食物储备' }
+  // 6 钻石: 铁镐+铁甲+食物血量都够才下探, 否则先补给
+  if (hp < 16 || food < 14 || !foodItems) return { action: 'hunt', stage, reason: '下探钻石前先吃饱回血补食物' }
+  if ((inv.diamond || 0) >= 3 && tier('pickaxe') < 4) return { action: 'craft', item: 'diamond_pickaxe', stage, reason: '钻石够了做钻石镐' }
+  return { action: 'mine_diamond', stage, reason: '下探挖钻石(保命: 岩浆/怪/血低立刻撤)' }
 }
 
 function attach (bot, opts = {}) {
@@ -506,6 +574,197 @@ function attach (bot, opts = {}) {
         }
       }
       return { ok: placed > 10, detail: `临时小屋放了 ${placed} 块 ${material.name}` }
+    },
+
+    async hunt (a, gen) {
+      // 打猎解决稳定食物: 羊优先(肉+羊毛做床), 血低/附近有怪先保命不打猎
+      const want = Math.min(a.count || 3, 8)
+      let killed = 0; const foodBefore = countOf(Object.fromEntries(
+        aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])),
+        /^(beef|porkchop|chicken|mutton|rabbit|cooked_)/)
+      for (let round = 0; round < want && gen === generation; round++) {
+        if (bot.health <= 8) return { ok: killed > 0, detail: `血量低停打猎保命, 已打${killed}只` }
+        const hostile = nearestHostile(14)
+        if (hostile && bot.health < 16) return { ok: killed > 0, detail: `附近有${hostile.name}先避开, 已打${killed}只` }
+        const wool = invCount('white_wool') + aggregateItems(bot.inventory.items())
+          .filter(i => /_wool$/.test(i.name)).reduce((x, i) => x + i.count, 0)
+        const prey = Object.values(bot.entities || {})
+          .filter(e => e && e.position && ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) &&
+            e.position.distanceTo(pos()) < 48)
+          .sort((x, y) => ((wool < 3 && y.name === 'sheep') - (wool < 3 && x.name === 'sheep')) ||
+            x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
+        if (!prey) {
+          if (killed) break
+          // 附近没猎物: 换个方向探索找, 不原地报错
+          const ang = Math.random() * Math.PI * 2
+          const p0 = pos()
+          log('[hunt] 附近没猎物, 探索找吃的')
+          const go = await gotoNear(p0.x + Math.cos(ang) * 24, p0.y, p0.z + Math.sin(ang) * 24, 2, gen, 45000)
+          if (!go.ok || round >= 2) return { ok: false, detail: '附近找不到猎物, 换个区域再 hunt' }
+          continue
+        }
+        await equipWeapon()
+        const t0 = Date.now()
+        while (gen === generation && Date.now() - t0 < 45000 && bot.entities[prey.id]) {
+          if (bot.health <= 8) break
+          const cur = bot.entities[prey.id]
+          if (!cur || !cur.position) break
+          const d = cur.position.distanceTo(pos())
+          try { await bot.lookAt(cur.position.offset(0, 0.5, 0), true) } catch {}
+          if (d > 2.8) {
+            const go = await gotoNear(cur.position.x, cur.position.y, cur.position.z, 1, gen, 10000)
+            if (!go.ok && cur.position.distanceTo(pos()) > 7) break
+          } else {
+            bot.setControlState('jump', true); await sleep(240); bot.setControlState('jump', false)
+            try { bot.attack(cur) } catch {}
+            await sleep(600)
+          }
+        }
+        bot.clearControlStates()
+        if (!bot.entities[prey.id]) killed++
+        await sleep(700) // 等掉落物吸取
+        const drops = Object.values(bot.entities || {})
+          .filter(e => e && e.name === 'item' && e.position && e.position.distanceTo(pos()) < 12)
+        for (const dr of drops.slice(0, 4)) {
+          if (dr.position.distanceTo(pos()) > 2) await gotoNear(dr.position.x, dr.position.y, dr.position.z, 1, gen, 6000)
+          await sleep(250)
+        }
+      }
+      const foodNow = countOf(Object.fromEntries(
+        aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])),
+        /^(beef|porkchop|chicken|mutton|rabbit|cooked_)/)
+      let ate = ''
+      if (bot.food < 18 || bot.health < 20) {
+        const r = await impl.eat({}, gen)
+        if (r.ok) ate = '; ' + r.detail
+      }
+      return { ok: killed > 0 || foodNow > foodBefore,
+        detail: `打猎${killed}只, 食物+${Math.max(0, foodNow - foodBefore)} 饥饿${bot.food} 血量${Math.round(bot.health)}${ate}` }
+    },
+    async smelt (a, gen) {
+      const inputName = a.item || 'raw_iron'
+      const have = invCount(inputName)
+      if (!have) return { ok: false, detail: `背包里没有 ${inputName} 可冶炼` }
+      const count = Math.min(a.count || have, have, 64)
+      // 没熔炉: 8圆石+工作台合成一个放旁边(临时冶炼点, 不是建房)
+      let furnaceBlock = null
+      const fId = bot.registry.blocksByName.furnace && bot.registry.blocksByName.furnace.id
+      try { furnaceBlock = fId != null ? bot.findBlock({ matching: fId, maxDistance: 16 }) : null } catch {}
+      if (!furnaceBlock) {
+        if (!invCount('furnace')) {
+          if (invCount('cobblestone') < 8) return { ok: false, detail: '没熔炉且圆石不够8个, 先 collect stone' }
+          const made = await impl.craft({ item: 'furnace', count: 1 }, gen)
+          if (!made.ok) return { ok: false, detail: '合成熔炉失败: ' + made.detail }
+        }
+        const spot = await findSafePlaceSpot(gen)
+        if (!spot) return { ok: false, detail: '找不到安全地点放熔炉' }
+        const placed = await placeBlockAt(spot, 'furnace')
+        if (!placed.ok) return { ok: false, detail: '熔炉放不下: ' + placed.detail }
+        furnaceBlock = bot.blockAt(spot)
+        log(`[smelt] 熔炉放在 ${spot.x},${spot.y},${spot.z}`)
+      }
+      await gotoNear(furnaceBlock.position.x, furnaceBlock.position.y, furnaceBlock.position.z, 2, gen, 30000)
+      const fuelItem = bot.inventory.items().find(i => ['coal', 'charcoal'].includes(i.name)) ||
+        bot.inventory.items().find(i => /_planks$/.test(i.name) || /(_log|_wood)$/.test(i.name))
+      if (!fuelItem) return { ok: false, detail: '没燃料(煤/木炭/木板/原木), 先挖煤或砍树' }
+      let win = null
+      try {
+        win = await bot.openFurnace(furnaceBlock)
+        const inputType = bot.registry.itemsByName[inputName].id
+        await win.putInput(inputType, null, count)
+        const fuelCount = Math.min(fuelItem.count, Math.max(1, Math.ceil(count / 8)) + 1)
+        await win.putFuel(fuelItem.type, null, fuelCount)
+        log(`[smelt] 冶炼 ${inputName}x${count}, 燃料 ${fuelItem.name}x${fuelCount}, 等出炉`)
+        const t0 = Date.now()
+        while (gen === generation && Date.now() - t0 < count * 11000 + 20000) {
+          await sleep(3000)
+          const out = win.outputItem && win.outputItem()
+          if (out && out.count >= count) break
+          if (bot.health <= 8) break // 保命先撤, 熔炉里的东西之后回来取
+        }
+        let got = 0
+        try { const taken = await win.takeOutput(); got = taken ? taken.count : 0 } catch {}
+        return { ok: got > 0, detail: `冶炼 ${inputName}x${count} 出炉${got}个, 饥饿${bot.food} 血量${Math.round(bot.health)}` }
+      } catch (e) {
+        return { ok: false, detail: '冶炼失败: ' + e.message }
+      } finally { await closeChestWindow(win) }
+    },
+    async develop (a, gen) {
+      // 阶段发育循环: 每轮按 developPlan 决策一步, 保命+食物永远排在装备前面
+      const target = a.target || 'diamond'
+      const minutes = Math.min(a.minutes || 5, 5.5)
+      const t0 = Date.now(); const steps = []
+      const invMap = () => Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+      while (gen === generation && Date.now() - t0 < minutes * 60000) {
+        const plan = developPlan({
+          inventory: invMap(), hp: bot.health, food: bot.food, target,
+          isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : false,
+          hostileNear: !!nearestHostile(14),
+          tableNear: !!bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 16 })
+        })
+        log(`[develop] 阶段${plan.stage} 下一步 ${plan.action}${plan.item ? ' ' + plan.item : ''}: ${plan.reason}`)
+        steps.push(plan.action)
+        let r = { ok: true, detail: '' }
+        try {
+          if (plan.action === 'eat') r = await impl.eat({}, gen)
+          else if (plan.action === 'hide') { await sleep(15000); r = { ok: true, detail: '躲着等安全/天亮' } }
+          else if (plan.action === 'flee') r = await impl.flee({}, gen)
+          else if (plan.action === 'hunt') r = await impl.hunt({ count: 3 }, gen)
+          else if (plan.action === 'collect_log') {
+            const logTypes = ['birch_log', 'oak_log', 'dark_oak_log', 'spruce_log', 'jungle_log', 'acacia_log', 'cherry_log', 'mangrove_log']
+            r = { ok: false, detail: '附近没树' }
+            for (const lt of logTypes) {
+              const id = bot.registry.blocksByName[lt] && bot.registry.blocksByName[lt].id
+              if (id == null) continue
+              if (bot.findBlocks({ matching: id, maxDistance: 48, count: 1 }).length) {
+                r = await impl.collect({ block: lt, count: 12 }, gen); break
+              }
+            }
+            if (!r.ok) r = await impl.wander({}, gen)
+          } else if (plan.action === 'collect_stone') r = await impl.collect({ block: 'stone', count: plan.count || 24 }, gen)
+          else if (plan.action === 'craft') {
+            r = await impl.craft({ item: plan.item, count: plan.count || 1 }, gen)
+            if (!r.ok && /工作台|材料不够/.test(r.detail)) {
+              // 缺工作台就先做一个放旁边再重试, 不卡死
+              if (!invCount('crafting_table')) {
+                const mk = await impl.craft({ item: 'crafting_table', count: 1 }, gen)
+                if (mk.ok) {
+                  const spot = await findSafePlaceSpot(gen)
+                  if (spot) await placeBlockAt(spot, 'crafting_table')
+                }
+              } else {
+                const spot = await findSafePlaceSpot(gen)
+                if (spot) await placeBlockAt(spot, 'crafting_table')
+              }
+              r = await impl.craft({ item: plan.item, count: plan.count || 1 }, gen)
+            }
+            if (r.ok && /_(helmet|chestplate|leggings|boots)$/.test(plan.item)) {
+              const piece = bot.inventory.items().find(i => i.name === plan.item)
+              const dest = plan.item.endsWith('_helmet') ? 'head' : plan.item.endsWith('_chestplate') ? 'torso'
+                : plan.item.endsWith('_leggings') ? 'legs' : 'feet'
+              if (piece) try { await bot.equip(piece, dest) } catch {}
+            }
+          } else if (plan.action === 'mine') r = await impl.mine({ ore: plan.ore, count: plan.count || 12 }, gen)
+          else if (plan.action === 'smelt') r = await impl.smelt({ item: plan.item }, gen)
+          else if (plan.action === 'mine_diamond') {
+            // 下探: 阶梯向下到深层再找钻石矿, 岩浆/怪/血低立刻停
+            const p = pos().floored()
+            if (p.y > -45) {
+              const go = await gotoNear(p.x + 8, Math.max(p.y - 10, -53), p.z, 1, gen, 90000)
+              r = go.ok ? { ok: true, detail: `下探到 y=${Math.round(pos().y)}` } : { ok: false, detail: '下探受阻: ' + go.detail }
+            } else {
+              r = await impl.mine({ ore: 'deepslate_diamond_ore', count: 4 }, gen)
+              if (!r.ok) r = await impl.mine({ ore: 'diamond_ore', count: 4 }, gen)
+            }
+          }
+        } catch (e) { r = { ok: false, detail: e.message } }
+        log(`[develop] ${plan.action} 结果 ok=${r.ok} ${r.detail}`)
+        if (!r.ok) await sleep(3000) // 失败换下一步决策, 不原地死磕
+        if (bot.health <= 6) { await impl.flee({}, gen); break }
+      }
+      const inv = invMap()
+      return { ok: steps.length > 0,
+        detail: `发育${Math.round((Date.now() - t0) / 1000)}秒 步骤[${steps.join('>')}] 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 血量${Math.round(bot.health)} 饥饿${bot.food} 钻石${inv.diamond || 0} 铁锭${inv.iron_ingot || 0} 背包:${itemsText(inv, 12)}` }
     },
     async wander (a, gen) {
       const p = pos()
@@ -921,4 +1180,4 @@ function attach (bot, opts = {}) {
 
 module.exports = { attach, CATALOG,
   _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
-    recordChestInMemory, findChestsForItem } }
+    recordChestInMemory, findChestsForItem, developPlan } }

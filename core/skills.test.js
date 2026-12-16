@@ -268,3 +268,32 @@ async function main () {
   clearInterval(keepAlive)
 }
 main().catch(e => { console.error(e); process.exit(1) })
+
+// ---- developPlan: 保命+稳定食物第一 ----
+{
+  const { developPlan } = _test
+  assert.strictEqual(developPlan({ hp: 4, food: 20, inventory: {} }).action, 'hide')
+  assert.strictEqual(developPlan({ hp: 4, food: 20, inventory: { cooked_beef: 2 } }).action, 'eat')
+  assert.strictEqual(developPlan({ hp: 20, food: 9, inventory: {} }).action, 'hunt')
+  assert.strictEqual(developPlan({ hp: 20, food: 15, inventory: {} }).action, 'hunt')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: { cooked_beef: 1 } }).action, 'hide')
+  const wood = developPlan({ hp: 20, food: 20, inventory: { cooked_beef: 2 } })
+  assert.strictEqual(wood.action, 'collect_log')
+  const stone = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
+    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, wooden_pickaxe: 1, wooden_sword: 1 } })
+  assert.strictEqual(stone.action, 'collect_stone')
+  const iron = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
+    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    furnace: 1, torch: 16, cobblestone: 20 } })
+  assert.strictEqual(iron.action, 'mine'); assert.strictEqual(iron.ore, 'iron_ore')
+  const smelt = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
+    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    furnace: 1, torch: 16, cobblestone: 20, raw_iron: 10 } })
+  assert.strictEqual(smelt.action, 'smelt')
+  const dia = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
+    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, iron_pickaxe: 1, iron_sword: 1,
+    iron_helmet: 1, iron_chestplate: 1, iron_leggings: 1, iron_boots: 1,
+    furnace: 1, torch: 16, cobblestone: 20 } })
+  assert.strictEqual(dia.action, 'mine_diamond')
+  console.log('developPlan tests ok')
+}
