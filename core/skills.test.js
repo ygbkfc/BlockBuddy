@@ -159,7 +159,7 @@ async function main () {
   _test.recordChestInMemory(mem0, { x: 1, y: 64, z: 2 }, { oak_log: 16 }, null)
   assert.strictEqual(mem0.lessons[0], '别丢')
   assert.strictEqual(mem0.chests[0].items.oak_log, 16)
-  assert.strictEqual(mem0.places[0].name, '临时储物箱')
+  assert.strictEqual(mem0.places[0].name, '木材建筑箱')
   assert(mem0.places[0].note.includes('oak_logx16'))
   assert.strictEqual(_test.findChestsForItem(mem0, 'oak_log', { x: 0, y: 64, z: 0 }).length, 1)
   assert.strictEqual(_test.findChestsForItem(mem0, 'diamond', null).length, 0)
@@ -195,18 +195,18 @@ async function main () {
     })
     const r = await skills.run('store', { allMaterials: true })
     assert(r.ok, r.detail)
-    assert.strictEqual(memory.chests.length, 1)
-    assert.strictEqual(memory.chests[0].items.oak_log, 16)
-    assert.strictEqual(memory.chests[0].items.torch, 4)
+    assert.strictEqual(memory.chests.length, 2) // 分类: 木材建筑箱 + 杂物箱(火把)
+    assert.strictEqual(memory.chests.find(c => c.category === 'wood').items.oak_log, 16)
+    assert.strictEqual(memory.chests.find(c => c.category === 'misc').items.torch, 4)
     assert(memory.chests[0].updatedAt)
-    assert.strictEqual(memory.places[0].name, '临时储物箱')
-    assert(memory.places[0].note.includes('oak_logx16'), memory.places[0].note)
+    assert(memory.places.some(p2 => p2.name === '木材建筑箱'))
+    assert(memory.places.some(p2 => p2.note.includes('oak_logx16')))
     assert.strictEqual(memory.lessons[0], '保命第一')
     assert(saves >= 1)
     const inv = invMap(bot)
     assert.strictEqual(inv.wooden_axe, 1); assert.strictEqual(inv.bread, 3)
-    assert.strictEqual(inv.oak_planks, 8); assert.strictEqual(inv.oak_log, 4); assert.strictEqual(inv.torch, 16)
-    assert.strictEqual(skills.state().chests[0].items.oak_log, 16)
+    assert(!inv.oak_planks); // 两只分类箱子+工作台用掉木板 assert.strictEqual(inv.oak_log, 4); assert.strictEqual(inv.torch, 16)
+    assert.strictEqual(skills.state().chests.find(c => c.category === 'wood').items.oak_log, 16)
     console.log('ok store 合成放置存入写记忆:', r.detail)
 
     bot.entity.position = new Vec3(30, 64, 30) // 走远了再按记忆找回去取
@@ -259,7 +259,7 @@ async function main () {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.strictEqual(saved.otherField, '保留')
     assert.strictEqual(saved.chests[0].items.iron_ingot, 5)
-    assert.strictEqual(saved.places[0].name, '临时储物箱')
+    assert.strictEqual(saved.places[0].name, '矿石材料箱')
     assert.strictEqual(skills.state().chests[0].items.iron_ingot, 5)
     console.log('ok memory.json 文件读写保留其他字段')
   }
@@ -277,23 +277,52 @@ main().catch(e => { console.error(e); process.exit(1) })
   assert.strictEqual(developPlan({ hp: 20, food: 9, inventory: {} }).action, 'hunt')
   assert.strictEqual(developPlan({ hp: 20, food: 15, inventory: {} }).action, 'hunt')
   assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: { cooked_beef: 1 } }).action, 'hide')
-  const wood = developPlan({ hp: 20, food: 20, inventory: { cooked_beef: 2 } })
+  const wood = developPlan({ hp: 20, food: 20, chestFood: 32, inventory: { cooked_beef: 16 } })
   assert.strictEqual(wood.action, 'collect_log')
-  const stone = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
-    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, wooden_pickaxe: 1, wooden_sword: 1 } })
+  const stone = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, wooden_pickaxe: 1, wooden_sword: 1 } })
   assert.strictEqual(stone.action, 'collect_stone')
-  const iron = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
-    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+  const iron = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(iron.action, 'mine'); assert.strictEqual(iron.ore, 'iron_ore')
-  const smelt = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
-    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+  const smelt = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
     furnace: 1, torch: 16, cobblestone: 20, raw_iron: 10 } })
   assert.strictEqual(smelt.action, 'smelt')
-  const dia = developPlan({ hp: 20, food: 20, tableNear: true, inventory: {
-    cooked_beef: 2, birch_log: 8, birch_planks: 16, stick: 8, iron_pickaxe: 1, iron_sword: 1,
+  const dia = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, iron_pickaxe: 1, iron_sword: 1,
     iron_helmet: 1, iron_chestplate: 1, iron_leggings: 1, iron_boots: 1,
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(dia.action, 'mine_diamond')
   console.log('developPlan tests ok')
+}
+
+// ---- 箱子分类 + 食物储备 ----
+{
+  const { chestCategory, recordChestInMemory, findChestsForItem, developPlan } = _test
+  assert.strictEqual(chestCategory('cooked_beef'), 'food')
+  assert.strictEqual(chestCategory('bread'), 'food')
+  assert.strictEqual(chestCategory('diamond'), 'ore')
+  assert.strictEqual(chestCategory('raw_iron'), 'ore')
+  assert.strictEqual(chestCategory('iron_pickaxe'), 'tool')
+  assert.strictEqual(chestCategory('birch_log'), 'wood')
+  assert.strictEqual(chestCategory('lead'), 'misc')
+  const mem = {}
+  recordChestInMemory(mem, { x: 1, y: 64, z: 2 }, { cooked_beef: 32 }, null, 'food')
+  recordChestInMemory(mem, { x: 3, y: 64, z: 2 }, { diamond: 5 }, null, 'ore')
+  assert.strictEqual(mem.chests[0].category, 'food')
+  assert.strictEqual(mem.places[0].name, '食物箱')
+  assert.strictEqual(findChestsForItem(mem, 'diamond', { x: 0, y: 64, z: 0 })[0].category, 'ore')
+  const reserve = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 0, inventory: {
+    cooked_beef: 20, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    furnace: 1, torch: 16, cobblestone: 20 } })
+  assert.strictEqual(reserve.action, 'store_food')
+  const smeltRaw = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 0, inventory: {
+    cooked_beef: 4, beef: 8, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    furnace: 1, torch: 16, cobblestone: 20 } })
+  assert.strictEqual(smeltRaw.action, 'smelt')
+  assert.strictEqual(developPlan({ hp: 20, food: 12, inventory: {} }).action, 'hunt')
+  assert.strictEqual(developPlan({ hp: 20, food: 6, inventory: {} }).action, 'hunt')
+  console.log('chest category + reserve tests ok')
 }
