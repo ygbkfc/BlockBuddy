@@ -362,7 +362,7 @@ function memoryMutate (action, cat, entry, title, body) {
 const SKILL_CATALOG = [
   'follow{player}跟随', 'come{player}走到玩家身边', 'goto{x,y,z}寻路', 'collect{block,count}收集方块',
   'mine{ore,count}挖矿', 'craft{item,count}合成', 'fight{}打怪', 'flee{}逃跑', 'eat{}吃东西',
-  'sleep{}找床睡觉', 'build{blueprint:"shelter|house",confirmedByUser} shelter临时遮挡不算家/house固定家(已有家不建第二个,没家先聊天确认)',
+  'sleep{}夜里放床睡觉跳夜设重生点(全员睡才跳夜,有玩家先聊天确认,没床才躲夜;白天优先集羊毛做床)', 'build{blueprint:"shelter|house",confirmedByUser} shelter临时遮挡不算家/house固定家(已有家不建第二个,没家先聊天确认)',
   'organize{}整理背包(合并分区,满了自动存箱)', 'store{item,count}或{allMaterials:true}把材料存进自己的箱子并记住内容',
   'retrieve{item,count}按记忆去箱子取物', 'hunt{count}打猎找食物(保命+稳定食物第一)', 'smelt{item,count}熔炉冶炼', 'develop{target,minutes}阶段发育石->铁->钻石(保命/食物储备16+32/夜躲)', 'farm{}农场收作物补种+动物繁殖', 'travel{x,z,minutes}边发育边赶路(身上熟食<16禁止远行先储备,遇水坐船,夜躲)', 'sneak{seconds,forward}潜行防边缘掉落', 'bridge{distance,dx,dz}搭路垫脚过沟', 'pillar{height}垫脚上高', 'mark{name,category,note}标记多基地地点', 'places{query}查地点问路', 'route_record{name,action}记录路线路径点', 'route{name}按记忆路线复走地狱交通', 'wander{}探索', 'idle{}待机', 'stop{}停下'
 ].join('; ')
