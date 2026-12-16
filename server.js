@@ -183,10 +183,17 @@ function memoryEntries () {
   const rev = (k, titleOf) => arr(k).map((e, i) => ({ e, i })).reverse()
     .map(({ e, i }) => ({ source: k, index: i, title: titleOf(e), body: e.text || '', meta: ((e.from && k === 'lessons') ? e.from + ' · ' : '') + (e.at || '').slice(0, 10) }))
   const knowledge = [
-    ...Object.keys(know).sort().map(k => ({ source: 'knowledge', index: -1, refKey: k, title: k, body: String(know[k]), meta: '知识库' })),
+    ...Object.keys(know).sort().map(k => { const v = know[k]; const o = v && typeof v === 'object' ? v : { text: String(v) }; return { source: 'knowledge', index: -1, refKey: k, title: k, body: String(o.text || ''), meta: o.source === 'official' ? '官方知识' : o.source === 'community' ? '社区技巧' : '知识库' } }),
     ...rev('taught', () => '玩家教的')
   ]
   return { players, places, lessons: rev('lessons', () => ''), plans: rev('plans', e => e.from || ''), knowledge }
+}
+function knowledgeSummary () {
+  try {
+    const know = readJsonDoc(knowFile())
+    const pick = ['饥饿','第一天流程','工具等级','光照','挖矿层','鱼骨矿道','床','盾牌']
+    return pick.filter(k => know[k]).map(k => { const v = know[k]; return k + ': ' + String(v && typeof v === 'object' ? v.text : v).slice(0, 70) }).join('；')
+  } catch { return '' }
 }
 function memorySummary () {
   try {
@@ -266,7 +273,7 @@ function memoryMutate (action, cat, entry, title, body) {
       arr(cat).push({ at: now, from: title, text: body })
     } else if (cat === 'knowledge') {
       if (!title || !body) throw new Error('知识点和内容都要填')
-      know[title] = body; writeJsonDoc(knowFile(), know); return
+      know[title] = { text: body, source: 'community', url: '' }; writeJsonDoc(knowFile(), know); return
     } else throw new Error('未知记忆分类')
   } else if (action === 'update' || action === 'delete') {
     if (!entry || !entry.source) throw new Error('先选一条记忆')
@@ -275,8 +282,9 @@ function memoryMutate (action, cat, entry, title, body) {
       if (action === 'delete') delete know[entry.refKey]
       else {
         if (!title || !body) throw new Error('知识点和内容都要填')
+        const prev = know[entry.refKey]
         if (title !== entry.refKey) delete know[entry.refKey]
-        know[title] = body
+        know[title] = prev && typeof prev === 'object' ? { ...prev, text: body } : { text: body, source: 'community', url: '' }
       }
       writeJsonDoc(knowFile(), know); return
     }
@@ -371,7 +379,7 @@ function decisionSystemPrompt () {
 规矩: 保命第一(血低/夜晚怪多先 flee/eat/sleep); 没定固定家地点不建房(build 只搭临时遮挡); 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。
 你只做高层决策: 从技能库选一个技能, 本地会连续执行, 你不用管走路细节。技能库: ${SKILL_CATALOG}。
 只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","args":{}}。标记地点 ${settings.behavior.markX},${settings.behavior.markZ} 先不去。
-你的长期记忆: ${memorySummary() || '（暂无）'}。按记忆里的玩家规矩和教训做事，学习默默进行不要汇报。`
+你的长期记忆: ${memorySummary() || '（暂无）'}。按记忆里的玩家规矩和教训做事，学习默默进行不要汇报。\n知识库(官方规则为准, 社区技巧为辅): ${knowledgeSummary()}`
 }
 async function aiReply (player, message) {
   const sys = decisionSystemPrompt() +
