@@ -1628,8 +1628,14 @@ namespace BlockBuddy
                 List<string> keys = new List<string>(knowDoc.Keys);
                 keys.Sort();
                 foreach (string k in keys)
+                {
+                    Dictionary<string, object> kv = knowDoc[k] as Dictionary<string, object>;
+                    string kbody = kv != null ? DStr(kv, "text") : (knowDoc[k] == null ? "" : knowDoc[k].ToString());
+                    string ksrc = kv != null ? DStr(kv, "source") : "";
                     list.Add(new MemEntry { Cat = cat, Source = "knowledge", Index = -1, RefKey = k,
-                        Title = k, Body = knowDoc[k] == null ? "" : knowDoc[k].ToString(), Meta = "知识库" });
+                        Title = k, Body = kbody,
+                        Meta = ksrc == "official" ? "官方知识" : ksrc == "community" ? "社区技巧" : "知识库" });
+                }
                 ArrayList taught = DocArr(memDoc, "taught");
                 for (int i = taught.Count - 1; i >= 0; i--)
                 {
@@ -1774,7 +1780,7 @@ namespace BlockBuddy
             else if (memCat == "knowledge")
             {
                 if (title == "" || body == "") { MemSay("知识点和内容都要填"); return; }
-                knowDoc[title] = body;
+                knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "community" }, { "url", "" } };
                 WriteJsonDoc(KnowFile(), knowDoc);
                 RefreshMemory(); MemSay("已记住");
                 return;
@@ -1838,8 +1844,10 @@ namespace BlockBuddy
             else if (e.Source == "knowledge")
             {
                 if (title == "" || body == "") { MemSay("知识点和内容都要填"); return; }
+                Dictionary<string, object> prev = knowDoc.ContainsKey(e.RefKey) ? knowDoc[e.RefKey] as Dictionary<string, object> : null;
                 if (title != e.RefKey) knowDoc.Remove(e.RefKey);
-                knowDoc[title] = body;
+                if (prev != null) { prev["text"] = body; knowDoc[title] = prev; }
+                else knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "community" }, { "url", "" } };
                 WriteJsonDoc(KnowFile(), knowDoc);
                 RefreshMemory(); MemSay("已保存");
                 return;
