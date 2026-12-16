@@ -4,6 +4,8 @@ $dir=Split-Path -Parent $MyInvocation.MyCommand.Path
 $root=Split-Path -Parent $dir
 $csc='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $wpf='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF'
+# 先按选定图标 F 方块对话重新生成 blockbuddy.ico/png, 保证 exe 图标与侧栏 Logo 都是新图标
+& "$dir\make-icon.ps1"
 & $csc /nologo /target:winexe /out:"$root\BlockBuddy.exe" /win32icon:"$root\blockbuddy.ico" `
   /resource:"$dir\MainWindow.xaml",MainWindow.xaml /resource:"$root\blockbuddy.png",blockbuddy.png `
   /reference:"$wpf\PresentationFramework.dll" /reference:"$wpf\PresentationCore.dll" `
