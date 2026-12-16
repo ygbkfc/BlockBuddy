@@ -351,7 +351,7 @@
     "url": "https://minecraft.wiki/w/Tutorials/Enchanting"
   },
   "房子": {
-    "text": "小屋要有墙屋顶和门，插火把照明防刷怪，有床睡觉跳夜；没定固定家前只做临时遮挡不建房。",
+    "text": "小屋要有墙屋顶和门，插火把照明防刷怪，有床睡觉跳夜；没定固定家前只做临时遮挡不建房。 建房前查 home, 已有家不建第二个。",
     "source": "community",
     "url": "https://minecraft.wiki/w/Tutorials/Shelter"
   },
@@ -391,7 +391,7 @@
     "url": "https://minecraft.wiki/w/Tutorials/Inventory"
   },
   "第一天流程": {
-    "text": "社区第一天：砍树→木镐→挖石→石工具熔炉→烤肉→天黑前临时遮挡或床→第二天找铁和稳定食物。首要保命和食物。",
+    "text": "社区第一天：砍树→木镐→挖石→石工具熔炉→烤肉→天黑前临时遮挡或床→第二天找铁和稳定食物。首要保命和食物。 工具走快速发育: 先木镐->完整石套件, 其他木工具非必要不做有必要可做。",
     "source": "community",
     "url": "https://minecraft.wiki/w/Tutorials/Beginner's_guide"
   },
@@ -513,7 +513,7 @@
     "note": "社区生存技巧+Wiki规则"
   },
   "食物储备": {
-    "text": "食物储备规则：身上常备至少16个熟食/面包，食物箱储备至少32个，低于就补（打猎/农场/钓鱼）；多余生肉先烤熟再存食物箱并记记忆清单；下矿/远行前检查储备。",
+    "text": "食物储备硬规则：身上常备至少16个熟食/面包，食物箱储备至少32个；身上熟食<16禁止赶路远行/下探，先在附近采食（打猎/浆果/苹果/作物/钓鱼/种地）烤熟储备；多余生肉烤熟存食物箱并记记忆清单。",
     "source": "community",
     "url": "https://minecraft.wiki/w/Food",
     "note": "用户规则+社区技巧"
@@ -529,5 +529,70 @@
     "source": "official",
     "url": "https://minecraft.wiki/w/Farming",
     "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "坐船赶路": {
+    "text": "陆地太远/遇大片水域河流海洋就坐船: 船用5块同种木板合成(新版不用木锹, 以游戏内配方为准), 放水面右键上船, 船速比游泳快且几乎不耗饥饿; 上岸把船打掉收回带走, 别丢水里。夜里水面相对安全但防溺尸和三叉戟。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Boat"
+  },
+  "分段赶路": {
+    "text": "长途赶路分段路标: 每100-200格一个路标点, 边走边砍树找食物挖矿发育, 吃饱血满才走下一段; 夜里躲不赶夜路, 不直线翻山下崖送死, 绕平原河谷走; 到目标附近先汇报不擅自建房。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Tutorials/Beginner%27s_guide"
+  },
+  "矿车铁轨": {
+    "text": "矿车+铁轨: 铁轨6铁锭+1木棍做16, 动力铁轨需金锭+红石, 矿车5铁锭; 长距离固定路线快且省饥饿, 但铺轨成本高, 适合家到矿洞/村庄专线, 不适合探索赶路。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Minecart"
+  },
+  "骑马": {
+    "text": "骑马: 空手反复右键驯服马(出现爱心), 装鞍才能控制方向, 马铠护甲; 马速快跳高, 跨平原赶路好, 过水要下马牵/绕桥, 拴绳防跑丢。鞍不能合成, 地牢/村庄/交易找。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Horse"
+  },
+  "鞘翅烟花": {
+    "text": "鞘翅+烟花火箭后期飞行: 鞘翅末地船拿, 烟花用火药+纸(不加星), 空中右键加速; 速度最快但撞墙摔死风险大, 血满带食物和备用鞘翅才飞长途。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Elytra"
+  },
+  "地狱交通": {
+    "text": "地狱交通: 地狱1格=主世界8格, 长途挖冰道/走地狱顶层快8倍; 但岩浆恶魂猪灵危险, 必须铁套以上+食物储备+火抗才用, 门坐标要算准防迷路。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Nether"
+  },
+  "潜行防掉落": {
+    "text": "潜行（蹲下）在方块边缘移动不会掉下去，搭桥/高处作业全程潜行；潜行速度慢但保命，边缘探身放方块靠它。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Tutorials/Movement"
+  },
+  "搭路过沟": {
+    "text": "搭路过沟：潜行挪到边缘，看向脚下支撑方块侧面，逐格放泥土/圆石/木板，再潜行走上新方块；不用沙子砂砾等重力方块，不在岩浆上方无保护搭路。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Tutorials/Movement"
+  },
+  "垫脚上高": {
+    "text": "垫脚上高：看脚下跳起瞬间放方块，逐格升高；下高处挖台阶或贴柱子潜行下滑，别直接跳崖，落水桶只在熟练时用。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Tutorials/Movement"
+  },
+  "家规则": {
+    "text": "已有家标记就不再建第二个家；建房前先查记忆 home，有家就回现有家，维护/扩建需用户同意；没家才选址且先聊天确认，用户同意后建并标记 home。临时遮挡/挖洞躲夜不算家，不写 home 标记。",
+    "source": "community",
+    "note": "用户规则"
+  },
+  "多基地标记": {
+    "text": "places 支持多地点分类标记：家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门，每条名称+坐标+类别+备注；玩家说标记就记，问路查 places，赶路选目标；记忆页可增删改。",
+    "source": "community",
+    "note": "用户规则"
+  },
+  "地狱路线记忆": {
+    "text": "带玩家走地狱交通时记录 routes：主世界入口传送门坐标、地狱内路径点、出口传送门、基地坐标、维度切换；下次按路线复走。地狱保命：防火、不惹猪灵、避岩浆，装备/食物储备不够不单独走地狱。先记录验证再报会。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Nether"
+  },
+  "快速发育": {
+    "text": "快速发育：砍树先做木镐，挖石头做完整石套件（石镐、石斧、石剑、石锹）；木剑/木斧/木锹等木头其他工具非必要可以不做，省木头省时间，但有必要时可以做，如没石材前要防身做木剑、大量砍树效率需要做木斧。不是绝对只做木镐。",
+    "source": "community",
+    "note": "玩家教学"
   }
 }

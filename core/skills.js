@@ -32,14 +32,22 @@ const CATALOG = [
   { name: 'flee', args: '{}', desc: '逃离最近的威胁' },
   { name: 'eat', args: '{}', desc: '吃背包里的食物' },
   { name: 'sleep', args: '{}', desc: '找附近的床睡觉(夜晚)' },
-  { name: 'build', args: '{blueprint:"shelter"}', desc: '用背包方块搭临时小屋' },
+  { name: 'build', args: '{blueprint:"shelter|house",confirmedByUser}', desc: 'shelter=临时遮挡不算家; house=固定家, 已有家标记绝不建第二个, 没家先聊天确认选址' },
   { name: 'organize', args: '{}', desc: '整理背包: 同类合并, 工具/食物/材料分区排序, 背包满自动存材料进箱子' },
   { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存箱子: 食物/矿石材料/工具装备/木材建筑/杂物各进各箱, 没有新建并记category+坐标+清单; 身上熟食常备16多余才存' },
   { name: 'retrieve', args: '{item,count}', desc: '按记忆找到存了该物品的箱子, 过去取出并更新记忆' },
-  { name: 'hunt', args: '{count}', desc: '打猎找食物(猪牛羊鸡兔), 羊优先给羊毛做床, 打完吃东西回血; 血低/附近有怪先保命' },
+  { name: 'hunt', args: '{count}', desc: '采食补储备: 打猎/浆果/苹果/作物/钓鱼/农场, 烤熟到身上熟食>=16才停; 血低/附近有怪先保命' },
   { name: 'smelt', args: '{item,count}', desc: '熔炉冶炼如 raw_iron->iron_ingot, 没熔炉用8圆石合成放旁边, 自动加燃料等出炉' },
   { name: 'develop', args: '{target:"stone|iron|diamond",minutes}', desc: '阶段发育: 保命+稳定食物第一, 再砍树->石工具->挖煤铁->熔炉->铁套->下探钻石; 夜里躲, 血低饿先吃/打猎, 不去标记地点建房' },
   { name: 'farm', args: '{}', desc: '农场长期食物: 收成熟作物补种, 种种子/胡萝卜/土豆, 给动物喂食繁殖' },
+  { name: 'travel', args: '{x,z,minutes}', desc: '边发育边赶路到指定地点: 身上熟食<16硬拦截不远行先采食储备, 分段路标100-200格, 遇大片水域做船坐船, 夜躲保命, 到附近停下汇报不建房' },
+  { name: 'sneak', args: '{seconds,forward}', desc: '潜行身法: 按住潜行防边缘掉落, 可缓慢前移' },
+  { name: 'bridge', args: '{distance,dx,dz}', desc: '搭路垫脚: 潜行在边缘向指定方向逐格放方块过沟' },
+  { name: 'pillar', args: '{height}', desc: '垫脚上高: 跳起在脚下放方块逐格升高' },
+  { name: 'mark', args: '{name,category,note}', desc: '标记多基地地点: 家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门, 记名称坐标类别备注' },
+  { name: 'places', args: '{query}', desc: '查记住的地点/基地, 问路时报名称类别坐标' },
+  { name: 'route_record', args: '{name,action:"start|point|stop"}', desc: '记录路线: 跟随玩家时记路径点/传送门/维度切换, 存 routes 记忆' },
+  { name: 'route', args: '{name}', desc: '按记住的路线复走(含地狱交通), 装备/储备不够不单独走地狱' },
   { name: 'wander', args: '{}', desc: '附近随便逛逛探索' },
   { name: 'idle', args: '{}', desc: '原地待机' },
   { name: 'stop', args: '{}', desc: '停下当前技能' }
@@ -165,6 +173,20 @@ function findChestsForItem (mem, item, fromPos) {
 function countOf (inv, re) {
   return Object.entries(inv || {}).filter(([n]) => re.test(n)).reduce((a, [, c]) => a + c, 0)
 }
+const COOKED_RE = /^(cooked_|bread|baked_potato)/
+function cookedFoodCount (inv) { return countOf(inv || {}, COOKED_RE) }
+function foodReserveStatus (inv, chestFood = 0) {
+  const cooked = cookedFoodCount(inv)
+  return { cooked, chestFood, carryOk: cooked >= 16, chestOk: chestFood >= 32,
+    ok: cooked >= 16 && chestFood >= 32 }
+}
+// 硬规则: 食物储备没补起来(身上熟食>=16)不许赶路远行
+function travelGate (inv) {
+  const cooked = cookedFoodCount(inv)
+  return cooked >= 16
+    ? { ok: true, cooked, reason: `身上熟食${cooked}>=16, 可以赶路` }
+    : { ok: false, cooked, reason: `身上熟食${cooked}/16储备不足, 禁止赶路远行, 先在附近采食烤熟储备` }
+}
 function developPlan (st = {}) {
   const inv = st.inventory || {}
   const hp = st.hp == null ? 20 : st.hp
@@ -184,7 +206,7 @@ function developPlan (st = {}) {
   if (st.isNight && tier('sword') < 2) return { action: 'hide', stage, reason: '夜里装备不够, 躲到天亮不送' }
   if (st.hostileNear && hp < 14) return { action: 'flee', stage, reason: '附近有怪且血不满, 先避开' }
   // 2 食物储备规则: 身上常备>=16熟食/面包, 箱子储备>=32, 低于就补; 多余生肉烤熟存食物箱
-  const cooked = countOf(inv, /^(cooked_|bread|baked_potato)/)
+  const cooked = cookedFoodCount(inv)
   const rawMeat = countOf(inv, /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/)
   const chestFood = st.chestFood || 0
   if (rawMeat > 0 && (cooked < 16 || chestFood < 32)) {
@@ -192,23 +214,40 @@ function developPlan (st = {}) {
     return { action: 'smelt', item: rawName, stage, reason: `生肉${rawName}烤熟补储备(身上熟食${cooked}/16 箱子${chestFood}/32)` }
   }
   if (cooked > 16 && chestFood < 32) return { action: 'store_food', stage, reason: `身上熟食${cooked}多余, 存食物箱补储备(${chestFood}/32)` }
-  if ((cooked < 16 || chestFood < 32) && food >= 14 && tier('sword') >= 1) {
-    return { action: 'hunt', stage, reason: `食物储备不足(身上熟食${cooked}/16 箱子${chestFood}/32), 打猎/农场补` }
+  if (cooked < 16 && (tier('sword') >= 2 || food <= 16)) {
+    // 快速发育: 没石剑且不饿时先走木镐->石套件, 不做木剑浪费木头; 饿了先采食
+    return { action: 'hunt', stage, reason: `食物储备不足(身上熟食${cooked}/16 箱子${chestFood}/32), 附近采食/打猎/钓鱼/种地烤熟储备, 不远行` }
   }
-  if (!foodItems && food < 18) return { action: 'hunt', stage, reason: '没有食物储备, 先打猎' }
-  // 3 木阶段: 原木->木板/木棍/工作台/木镐木剑
-  if (logs + planks < 12) return { action: 'collect_log', stage, reason: '原木木板不够, 先砍树' }
-  if (!has('crafting_table') && !st.tableNear) return { action: 'craft', item: 'crafting_table', stage, reason: '做工作台' }
-  if ((inv.stick || 0) < 4) return { action: 'craft', item: 'stick', count: 8, stage, reason: '补木棍' }
-  if (tier('pickaxe') < 1) return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '做木镐挖石头' }
-  if (tier('sword') < 1) return { action: 'craft', item: 'wooden_sword', stage, reason: '做木剑自保' }
-  // 4 石阶段: 圆石->石镐石剑/熔炉, 煤->火把
-  if (tier('pickaxe') < 2 || tier('sword') < 2 || !has('furnace')) {
-    if (cobble < 16) return { action: 'collect_stone', count: 24, stage, reason: '挖石头做石工具和熔炉' }
+  if (cooked >= 16 && chestFood < 32 && food >= 14) {
+    return { action: 'hunt', stage, reason: `食物箱储备不足(${chestFood}/32), 继续采食烤熟存食物箱` }
+  }
+  if (!foodItems && food < 18) return { action: 'hunt', stage, reason: '没有食物储备, 先采食' }
+  // 3 快速发育木阶段: 默认只做木镐直奔石套件; 木剑/木斧非必要不做, 有必要(防身/砍树效率)可以做
+  if (tier('pickaxe') < 1) {
+    if (logs + planks < 8) return { action: 'collect_log', stage, reason: '砍少量原木先做木镐' }
+    if (!has('crafting_table') && !st.tableNear) return { action: 'craft', item: 'crafting_table', stage, reason: '做工作台做木镐' }
+    if ((inv.stick || 0) < 2) return { action: 'craft', item: 'stick', count: 4, stage, reason: '补木棍做木镐' }
+    return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '先做木镐挖石头, 其他木工具非必要不做' }
+  }
+  // 必要时可以做木工具: 没石材前有怪防身做木剑, 大量砍树效率需要做木斧; 默认跳过省木头
+  if (tier('sword') < 1 && st.hostileNear && planks >= 2 && (inv.stick || 0) >= 1) {
+    return { action: 'craft', item: 'wooden_sword', stage, reason: '附近有怪且还没石剑, 有必要做木剑防身' }
+  }
+  if (tier('axe') < 1 && st.needWoodAxe && planks >= 3 && (inv.stick || 0) >= 2) {
+    return { action: 'craft', item: 'wooden_axe', stage, reason: '大量砍树效率需要, 有必要做木斧' }
+  }
+  // 4 石阶段完整套件: 石镐/石斧/石剑/石锹 + 熔炉, 煤->火把
+  const stoneKit = tier('pickaxe') >= 2 && tier('axe') >= 2 && tier('sword') >= 2 && tier('shovel') >= 2
+  if (!stoneKit || !has('furnace')) {
+    if (cobble < 20) return { action: 'collect_stone', count: 24, stage, reason: '挖石头做完整石套件和熔炉' }
+    if ((inv.stick || 0) < 6) return { action: 'craft', item: 'stick', count: 8, stage, reason: '补木棍做石套件' }
     if (tier('pickaxe') < 2) return { action: 'craft', item: 'stone_pickaxe', stage, reason: '做石镐挖铁' }
-    if (tier('sword') < 2) return { action: 'craft', item: 'stone_sword', stage, reason: '做石剑' }
-    return { action: 'craft', item: 'furnace', stage, reason: '做熔炉冶炼' }
+    if (tier('axe') < 2) return { action: 'craft', item: 'stone_axe', stage, reason: '做石斧砍树打猎' }
+    if (tier('sword') < 2) return { action: 'craft', item: 'stone_sword', stage, reason: '做石剑自保打猎' }
+    if (tier('shovel') < 2) return { action: 'craft', item: 'stone_shovel', stage, reason: '做石锹挖土沙砾' }
+    return { action: 'craft', item: 'furnace', stage, reason: '做熔炉冶炼烤肉' }
   }
+  if (cooked < 16) return { action: 'hunt', stage, reason: `石套件完成, 采食补储备(身上熟食${cooked}/16)` }
   if (target === 'stone') return { action: 'collect_log', stage, reason: '石阶段完成, 继续收集原木材料' }
   if ((inv.torch || 0) < 16) {
     if ((inv.coal || 0) + (inv.charcoal || 0) < 4) return { action: 'mine', ore: 'coal_ore', count: 12, stage, reason: '挖煤做火把/燃料' }
@@ -236,6 +275,104 @@ function developPlan (st = {}) {
   return { action: 'mine_diamond', stage, reason: '下探挖钻石(保命: 岩浆/怪/血低立刻撤)' }
 }
 
+function homeStatus (mem = {}) {
+  const places = Array.isArray(mem.places) ? mem.places : []
+  const place = places.find(x => x && /^(家|固定家|home)$/i.test(String(x.name || '')))
+  const home = mem.home && typeof mem.home === 'object' ? mem.home : null
+  const confirmed = !!(mem.homeConfirmed || home || place)
+  const x = home && home.x != null ? home.x : place ? place.x : mem.homeX
+  const z = home && home.z != null ? home.z : place ? place.z : mem.homeZ
+  return { hasHome: confirmed && x != null && z != null, confirmed, x, z,
+    y: home && home.y != null ? home.y : place ? place.y : mem.homeY }
+}
+function buildGate (mem, args = {}) {
+  const blueprint = String(args.blueprint || 'shelter')
+  const home = homeStatus(mem)
+  if (blueprint === 'shelter' || blueprint === 'temporary') {
+    return { ok: true, temporary: true, home, reason: '临时遮挡不算家, 不写 home 标记' }
+  }
+  if (home.hasHome) {
+    return { ok: false, home, reason: `已有家标记在 ${home.x},${home.z}, 不再建第二个家; 回现有家, 维护/扩建需用户同意` }
+  }
+  if (!args.confirmedByUser) {
+    return { ok: false, home, reason: '还没有家: 先选址并聊天确认, 用户同意后 confirmedByUser=true 才能建固定家' }
+  }
+  return { ok: true, temporary: false, home, reason: '无家且用户已确认选址, 可以建固定家并标记 home' }
+}
+
+const PLACE_CATEGORIES = { home: '家', survival_base: '生存基地', tech_base: '生电基地', farm: '农场',
+  mob_farm: '刷怪塔', mine: '矿洞', village: '村庄', portal: '传送门', marked: '标记地点', base: '基地', other: '地点' }
+function placeCategoryOf (name, category) {
+  if (category && PLACE_CATEGORIES[category]) return category
+  const t = String(name || '') + ' ' + String(category || '')
+  if (/生电|红石|机器/.test(t)) return 'tech_base'
+  if (/生存基地/.test(t)) return 'survival_base'
+  if (/刷怪塔|刷怪/.test(t)) return 'mob_farm'
+  if (/农场|种植/.test(t)) return 'farm'
+  if (/矿洞|矿道|挖矿/.test(t)) return 'mine'
+  if (/村庄/.test(t)) return 'village'
+  if (/传送门|地狱门/.test(t)) return 'portal'
+  if (/^(家|固定家|home)$/i.test(String(name || '').trim())) return 'home'
+  if (/基地/.test(t)) return 'base'
+  if (/标记/.test(t)) return 'marked'
+  return 'other'
+}
+function recordPlace (mem, place) {
+  if (!mem || typeof mem !== 'object') mem = {}
+  if (!Array.isArray(mem.places)) mem.places = []
+  const name = String(place.name || PLACE_CATEGORIES[placeCategoryOf(place.name, place.category)] || '地点')
+  const category = placeCategoryOf(name, place.category)
+  const entry = { name, category, x: Math.round(place.x), z: Math.round(place.z),
+    note: place.note || '', at: new Date().toISOString() }
+  if (place.y != null) entry.y = Math.round(place.y)
+  if (place.dimension) entry.dimension = place.dimension
+  const old = mem.places.find(x => x && x.name === name && x.category === category)
+  if (old) Object.assign(old, entry)
+  else mem.places.push(entry)
+  if (category === 'home') { mem.home = { x: entry.x, y: entry.y, z: entry.z }; mem.homeConfirmed = true }
+  return old || entry
+}
+function findPlaces (mem, query) {
+  const places = (mem && Array.isArray(mem.places)) ? mem.places : []
+  const q = String(query || '').trim()
+  const all = places.map(x => ({ ...x, category: x.category || placeCategoryOf(x.name) }))
+  if (!q) return all
+  const cat = placeCategoryOf(q)
+  return all.filter(x => x.name.includes(q) || x.category === cat ||
+    PLACE_CATEGORIES[x.category].includes(q) || String(x.note || '').includes(q))
+}
+function recordRoute (mem, route) {
+  if (!mem || typeof mem !== 'object') mem = {}
+  if (!Array.isArray(mem.routes)) mem.routes = []
+  const entry = { name: String(route.name || '路线'), waypoints: route.waypoints || [],
+    note: route.note || '', at: new Date().toISOString() }
+  const old = mem.routes.find(x => x && x.name === entry.name)
+  if (old) Object.assign(old, entry)
+  else mem.routes.push(entry)
+  return old || entry
+}
+function findRoute (mem, name) {
+  const routes = (mem && Array.isArray(mem.routes)) ? mem.routes : []
+  if (!name) return routes[routes.length - 1] || null
+  return routes.find(x => x && x.name === name) ||
+    routes.find(x => x && String(x.name).includes(name)) || null
+}
+function routeGate (route, inv, hp, food) {
+  const wps = (route && route.waypoints) || []
+  const hasNether = wps.some(w => w.dimension === 'the_nether' || w.type === 'portal')
+  if (!hasNether) return { ok: true, reason: '主世界路线' }
+  const cooked = cookedFoodCount(inv || {})
+  const armor = ['iron_helmet', 'iron_chestplate', 'iron_leggings', 'iron_boots']
+    .filter(n => (inv || {})[n] > 0).length
+  const diamondArmor = ['diamond_helmet', 'diamond_chestplate', 'diamond_leggings', 'diamond_boots']
+    .filter(n => (inv || {})[n] > 0).length
+  if (cooked < 16) return { ok: false, reason: `地狱路线储备不足: 身上熟食${cooked}/16, 不单独走地狱` }
+  if (armor + diamondArmor < 3) return { ok: false, reason: '地狱路线装备不够: 至少3件铁甲/钻石甲, 不单独走地狱' }
+  if ((hp == null ? 20 : hp) < 14 || (food == null ? 20 : food) < 14) {
+    return { ok: false, reason: '血量/饥饿不满, 先吃饱回血再走地狱' }
+  }
+  return { ok: true, reason: '地狱路线装备储备达标, 防火/不惹猪灵/避岩浆' }
+}
 function attach (bot, opts = {}) {
   const log = opts.log || console.log
   // 流畅度关键: 疾跑+跑酷跳跃的寻路参数, 不设默认走路慢吞吞还容易卡
@@ -257,6 +394,7 @@ function attach (bot, opts = {}) {
   let lastPath = { status: null, at: 0 }
   try { bot.on('path_update', r => { lastPath = { status: r.status, at: Date.now() } }) } catch {}
   let current = null // {name, args, startedAt, aborted}
+  let recordingRoute = null // {name, waypoints:[], lastAt, lastPos, lastDimension}
   let generation = 0 // 新技能顶掉旧技能, 旧的自动退出
 
   const pos = () => bot.entity ? bot.entity.position : new Vec3(0, 0, 0)
@@ -344,7 +482,7 @@ function attach (bot, opts = {}) {
       timeOfDay: bot.time ? bot.time.timeOfDay : null,
       isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : null,
       dimension: bot.game ? bot.game.dimension : null,
-      inventory: inv, chests: chestSummary(), players, hostiles, animals: animals.slice(0, 6),
+      inventory: inv, places: findPlaces(loadMemory()).slice(0, 20), routes: (loadMemory().routes || []).map(r => ({ name: r.name, waypoints: (r.waypoints || []).length })), foodReserve: foodReserveStatus(inv, chestSummary().filter(c => c.category === 'food').reduce((sum, c) => sum + Object.entries(c.items || {}).filter(([n]) => COOKED_RE.test(n)).reduce((x, [, v]) => x + v, 0), 0)), chests: chestSummary(), players, hostiles, animals: animals.slice(0, 6),
       nearbyBlocks: topBlocks,
       currentSkill: current ? { name: current.name, args: current.args, seconds: Math.round((Date.now() - current.startedAt) / 1000) } : null
     }
@@ -417,13 +555,36 @@ function attach (bot, opts = {}) {
     await hopAside()
   }
 
+  function dimensionNow () { return bot.game ? bot.game.dimension : null }
+  function recordWaypoint (forceType) {
+    if (!recordingRoute || !bot.entity) return null
+    const p = pos()
+    const dim = dimensionNow()
+    const portalId = bot.registry.blocksByName.nether_portal && bot.registry.blocksByName.nether_portal.id
+    const nearPortal = portalId != null &&
+      bot.findBlocks({ matching: portalId, maxDistance: 6, count: 1 }).length > 0
+    const last = recordingRoute.waypoints[recordingRoute.waypoints.length - 1]
+    const moved = !last || Math.hypot(p.x - last.x, p.z - last.z) >= 8
+    const dimChanged = last && last.dimension !== dim
+    if (!forceType && !moved && !dimChanged && !nearPortal) return null
+    if (!forceType && nearPortal && last && last.type === 'portal' && last.dimension === dim &&
+        Math.hypot(p.x - last.x, p.z - last.z) < 4) return null
+    const wp = { x: Math.round(p.x), y: Math.round(p.y), z: Math.round(p.z), dimension: dim,
+      type: forceType || (nearPortal || dimChanged ? 'portal' : 'path'), at: new Date().toISOString() }
+    recordingRoute.waypoints.push(wp)
+    log(`[route] 记录路径点 ${recordingRoute.name} #${recordingRoute.waypoints.length} ${wp.x},${wp.y},${wp.z} ${wp.dimension} ${wp.type}`)
+    return wp
+  }
   // ---------- 技能实现: 每个都返回 {ok, detail}, 绝不抛到外面 ----------
   const impl = {
     async follow (a, gen) {
       const e = bot.players[a.player] && bot.players[a.player].entity
       if (!e) return { ok: false, detail: `看不到玩家 ${a.player}, 太远了` }
       bot.pathfinder.setGoal(new (goals().GoalFollow)(e, a.distance || 2), true)
-      while (gen === generation) await sleep(1000) // 持续跟随直到新技能
+      while (gen === generation) {
+        await sleep(1000) // 持续跟随直到新技能
+        if (recordingRoute) recordWaypoint()
+      }
       return { ok: true, detail: '跟随结束' }
     },
     async come (a, gen) {
@@ -565,7 +726,9 @@ function attach (bot, opts = {}) {
       return { ok: r.ok, detail: r.ok ? '已逃到安全距离' : '逃跑受阻: ' + r.detail }
     },
     async eat () {
-      const food = bot.inventory.items().find(i => FOODS.includes(i.name))
+      const items = bot.inventory.items().filter(i => FOODS.includes(i.name))
+      // 储备优先: 先吃浆果/苹果/胡萝卜/生食等非熟食储备, 熟食留作远行储备; 紧急才吃熟食
+      const food = items.find(i => !COOKED_RE.test(i.name)) || items[0]
       if (!food) return { ok: false, detail: '背包里没吃的' }
       try { await bot.equip(food, 'hand'); await bot.consume(); return { ok: true, detail: `吃了 ${food.name}, 饥饿 ${bot.food}` } }
       catch (e) { return { ok: false, detail: '吃东西失败: ' + e.message } }
@@ -579,7 +742,10 @@ function attach (bot, opts = {}) {
       catch (e) { return { ok: false, detail: '睡不了: ' + e.message + '(白天/附近有怪)' } }
     },
     async build (a, gen) {
-      // 临时小屋蓝图: 5x3x5 空心盒+屋顶, 用背包里最多的方块; 没定固定家只搭临时遮挡
+      // 家规则写死: 已有家标记不再建第二个; 没家先聊天确认; 临时遮挡不算家
+      const gate = buildGate(loadMemory(), a || {})
+      if (!gate.ok) return { ok: false, detail: gate.reason }
+      // 临时小屋/固定家基础蓝图: 5x3x5 空心盒+屋顶, 用背包里最多的方块
       const blocks = bot.inventory.items().filter(i => bot.registry.blocksByName[i.name] && !i.name.includes('bed'))
       if (!blocks.length) return { ok: false, detail: '背包里没方块, 先 collect 收集' }
       blocks.sort((x, y) => y.count - x.count)
@@ -602,95 +768,161 @@ function attach (bot, opts = {}) {
           } catch { /* 放不上跳过这一格 */ }
         }
       }
-      return { ok: placed > 10, detail: `临时小屋放了 ${placed} 块 ${material.name}` }
+      if (!gate.temporary && placed > 10) {
+        const mem = loadMemory()
+        mem.home = { x: base.x, y: base.y, z: base.z, note: '用户确认选址的固定家' }
+        mem.homeConfirmed = true
+        if (!Array.isArray(mem.places)) mem.places = []
+        if (!mem.places.some(x => x && x.name === '家')) {
+          mem.places.push({ name: '家', x: base.x, z: base.z, note: `y=${base.y}; 固定家, 不再建第二个`, at: new Date().toISOString() })
+        }
+        saveMemory(mem)
+        return { ok: true, detail: `固定家建在 ${base.x},${base.y},${base.z} 放了 ${placed} 块 ${material.name}, 已标记 home` }
+      }
+      return { ok: placed > 10, detail: `临时遮挡放了 ${placed} 块 ${material.name} (不算家, 未标记 home)` }
     },
 
     async hunt (a, gen) {
-      // 打猎解决稳定食物: 羊优先(肉+羊毛做床), 血低/附近有怪先保命不打猎
-      const want = Math.min(a.count || 3, 8)
-      let killed = 0; const foodBefore = countOf(Object.fromEntries(
-        aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])),
-        /^(beef|porkchop|chicken|mutton|rabbit|cooked_)/)
-      for (let round = 0; round < want && gen === generation; round++) {
-        if (bot.health <= 8) return { ok: killed > 0, detail: `血量低停打猎保命, 已打${killed}只` }
-        const hostile = nearestHostile(14)
-        if (hostile && bot.health < 16) return { ok: killed > 0, detail: `附近有${hostile.name}先避开, 已打${killed}只` }
-        const wool = invCount('white_wool') + aggregateItems(bot.inventory.items())
-          .filter(i => /_wool$/.test(i.name)).reduce((x, i) => x + i.count, 0)
-        const prey = Object.values(bot.entities || {})
-          .filter(e => e && e.position && ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) &&
-            e.position.distanceTo(pos()) < 48)
-          .sort((x, y) => ((wool < 3 && y.name === 'sheep') - (wool < 3 && x.name === 'sheep')) ||
-            x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
-        if (!prey) {
-          if (killed) break
-          // 附近没猎物: 换个方向探索找, 不原地报错
-          // 先采浆果充饥(不耗体力追猎物), 再短距离探索; 疾跑找吃的越跑越饿
-          const berryId = bot.registry.blocksByName.sweet_berry_bush &&
-            bot.registry.blocksByName.sweet_berry_bush.id
-          if (berryId != null && bot.findBlocks({ matching: berryId, maxDistance: 48, count: 1 }).length) {
-            const r = await impl.collect({ block: 'sweet_berry_bush', count: 8 }, gen)
-            if (r.ok) { await impl.eat({}, gen); return { ok: true, detail: '采浆果充饥: ' + r.detail + ` 饥饿${bot.food}` } }
-          }
-          // 采食: 作物(胡萝卜/土豆/小麦/甜菜, 村庄农田收后补种)/橡树叶苹果/蘑菇/海带
-          for (const crop of ['carrots', 'potatoes', 'wheat', 'beetroots', 'oak_leaves', 'brown_mushroom', 'red_mushroom', 'kelp']) {
-            const cid = bot.registry.blocksByName[crop] && bot.registry.blocksByName[crop].id
-            if (cid == null) continue
-            if (!bot.findBlocks({ matching: cid, maxDistance: 40, count: 1 }).length) continue
-            const r = await impl.collect({ block: crop, count: crop === 'oak_leaves' ? 24 : 8 }, gen)
-            const gotFood = bot.inventory.items().find(i => FOODS.includes(i.name))
-            if (gotFood) { await impl.eat({}, gen); return { ok: true, detail: `采食${crop}充饥: ${r.detail} 饥饿${bot.food}` } }
-            if (crop === 'wheat' && invCount('wheat') >= 3) {
-              await impl.craft({ item: 'bread', count: 1 }, gen)
-              const e = await impl.eat({}, gen)
-              if (e.ok) return { ok: true, detail: '收小麦做面包吃: ' + e.detail }
+      // 采食补储备: 打猎/浆果/苹果/作物/钓鱼/农场, 烤熟到身上熟食>=16才算达标。
+      // 只在锚点附近系统搜索, 不为找吃的远行耗死; 血低/附近有怪先保命。
+      const targetCooked = Math.min(Math.max(a.targetCooked || 16, 1), 64)
+      const anchor = pos().clone()
+      const invMap = () => Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+      const cookedNow = () => cookedFoodCount(invMap())
+      const rawNames = ['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon', 'potato']
+      let killed = 0; let foraged = 0; const notes = []
+      const deadline = Date.now() + Math.min(a.minutes || 4, 5.5) * 60000
+      async function cookRaw () {
+        for (const raw of rawNames) {
+          if (cookedNow() >= targetCooked || gen !== generation) break
+          if (!invCount(raw)) continue
+          // 没熔炉且没圆石时先挖8圆石; 没燃料时 smelt 会明确报错, 不死磕
+          if (!invCount('furnace') && invCount('cobblestone') < 8) {
+            const stoneId = bot.registry.blocksByName.stone && bot.registry.blocksByName.stone.id
+            if (stoneId != null && bot.findBlocks({ matching: stoneId, maxDistance: 32, count: 1 }).length) {
+              await impl.collect({ block: 'stone', count: 12 }, gen)
             }
           }
-          if (bot.food <= 6 && round >= 2) return { ok: false, detail: '饥饿紧急但附近没猎物/浆果/作物, 节能等待并换方向慢走找' }
-          const ang = Math.random() * Math.PI * 2
-          const p0 = pos()
-          log('[hunt] 附近没猎物, 短距离探索找吃的')
-          const go = await gotoNear(p0.x + Math.cos(ang) * 16, p0.y, p0.z + Math.sin(ang) * 16, 2, gen, 35000)
-          if (!go.ok || round >= 2) return { ok: false, detail: '附近找不到猎物, 换个区域再 hunt' }
+          const r = await impl.smelt({ item: raw }, gen)
+          notes.push(`烤${raw}:${r.ok ? 'ok' : r.detail}`)
+          if (!r.ok) break
+        }
+      }
+      async function foragePlants () {
+        // 浆果/作物/苹果: 采到先充饥或做面包/烤土豆, 不采一口就收工
+        let gained = false
+        for (const crop of ['sweet_berry_bush', 'carrots', 'potatoes', 'wheat', 'beetroots', 'oak_leaves', 'kelp']) {
+          if (gen !== generation || cookedNow() >= targetCooked) break
+          const cid = bot.registry.blocksByName[crop] && bot.registry.blocksByName[crop].id
+          if (cid == null) continue
+          if (!bot.findBlocks({ matching: cid, maxDistance: 48, count: 1 }).length) continue
+          const before = invMap()
+          const r = await impl.collect({ block: crop, count: crop === 'oak_leaves' ? 32 : 16 }, gen)
+          const after = invMap()
+          const gainedFood = FOODS.some(n => (after[n] || 0) > (before[n] || 0)) ||
+            (after.wheat || 0) > (before.wheat || 0)
+          if (gainedFood) { gained = true; foraged++; notes.push(`采${crop}:${r.detail}`) }
+          if (invCount('wheat') >= 3) {
+            const breads = Math.floor(invCount('wheat') / 3)
+            const r2 = await impl.craft({ item: 'bread', count: breads }, gen)
+            if (r2.ok) notes.push('小麦做面包:' + r2.detail)
+          }
+          if (invCount('potato')) await cookRaw()
+          if (bot.food <= 12 && bot.inventory.items().some(i => FOODS.includes(i.name))) await impl.eat({}, gen)
+        }
+        return gained
+      }
+      async function fishOnce () {
+        const rod = bot.inventory.items().find(i => i.name === 'fishing_rod')
+        if (!rod || typeof bot.fish !== 'function') return false
+        const waterId = bot.registry.blocksByName.water && bot.registry.blocksByName.water.id
+        const waters = waterId != null ? bot.findBlocks({ matching: waterId, maxDistance: 24, count: 8 }) : []
+        if (!waters.length) return false
+        try {
+          await gotoNear(waters[0].x, waters[0].y + 1, waters[0].z, 2, gen, 30000)
+          await bot.equip(rod, 'hand')
+          await bot.lookAt(waters[0].offset(0.5, 0.5, 0.5), true)
+          await Promise.race([bot.fish(), sleep(45000).then(() => { throw new Error('钓鱼超时') })])
+          notes.push('钓鱼有收获'); await cookRaw(); return true
+        } catch (e) { notes.push('钓鱼失败:' + e.message); return false }
+      }
+      // 系统搜索圈: 锚点周围 24/48/72 格八方向, 白天慢走省饥饿, 夜里不探索
+      const searchOffsets = []
+      for (const r of [24, 48, 72]) {
+        for (let i = 0; i < 8; i++) {
+          const ang = i * Math.PI / 4 + r / 100
+          searchOffsets.push([Math.cos(ang) * r, Math.sin(ang) * r])
+        }
+      }
+      let searchIdx = 0
+      while (gen === generation && Date.now() < deadline && cookedNow() < targetCooked) {
+        const night = bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000
+        if (night) { notes.push('夜里停采食躲着'); break }
+        if (bot.health <= 8 && nearestHostile(16)) return { ok: false, detail: `血量低且有怪停采食保命, 熟食${cookedNow()}/${targetCooked}` }
+        const hostile = nearestHostile(14)
+        if (hostile && bot.health < 16) { await impl.flee({}, gen); continue }
+        if (bot.food <= 12 && bot.inventory.items().some(i => FOODS.includes(i.name))) await impl.eat({}, gen)
+        await cookRaw()
+        if (cookedNow() >= targetCooked) break
+        const wool = aggregateItems(bot.inventory.items()).filter(i => /_wool$/.test(i.name))
+          .reduce((x, i) => x + i.count, 0)
+        const prey = Object.values(bot.entities || {})
+          .filter(e => e && e.position && ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) &&
+            e.position.distanceTo(pos()) < 56)
+          .sort((x, y) => ((wool < 3 && y.name === 'sheep') - (wool < 3 && x.name === 'sheep')) ||
+            x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
+        if (prey) {
+          await equipWeapon()
+          const t0 = Date.now()
+          while (gen === generation && Date.now() - t0 < 45000 && bot.entities[prey.id]) {
+            if (bot.health <= 8) break
+            const cur = bot.entities[prey.id]
+            if (!cur || !cur.position) break
+            const d = cur.position.distanceTo(pos())
+            try { await bot.lookAt(cur.position.offset(0, 0.5, 0), true) } catch {}
+            if (d > 2.8) {
+              const go = await gotoNear(cur.position.x, cur.position.y, cur.position.z, 1, gen, 10000)
+              if (!go.ok && cur.position.distanceTo(pos()) > 7) break
+            } else {
+              bot.setControlState('jump', true); await sleep(240); bot.setControlState('jump', false)
+              try { bot.attack(cur) } catch {}
+              await sleep(600)
+            }
+          }
+          bot.clearControlStates()
+          if (!bot.entities[prey.id]) killed++
+          await sleep(700)
+          const drops = Object.values(bot.entities || {})
+            .filter(e => e && e.name === 'item' && e.position && e.position.distanceTo(pos()) < 12)
+          for (const dr of drops.slice(0, 4)) {
+            if (dr.position.distanceTo(pos()) > 2) await gotoNear(dr.position.x, dr.position.y, dr.position.z, 1, gen, 6000)
+            await sleep(250)
+          }
+          await cookRaw()
           continue
         }
-        await equipWeapon()
-        const t0 = Date.now()
-        while (gen === generation && Date.now() - t0 < 45000 && bot.entities[prey.id]) {
-          if (bot.health <= 8) break
-          const cur = bot.entities[prey.id]
-          if (!cur || !cur.position) break
-          const d = cur.position.distanceTo(pos())
-          try { await bot.lookAt(cur.position.offset(0, 0.5, 0), true) } catch {}
-          if (d > 2.8) {
-            const go = await gotoNear(cur.position.x, cur.position.y, cur.position.z, 1, gen, 10000)
-            if (!go.ok && cur.position.distanceTo(pos()) > 7) break
-          } else {
-            bot.setControlState('jump', true); await sleep(240); bot.setControlState('jump', false)
-            try { bot.attack(cur) } catch {}
-            await sleep(600)
-          }
+        if (await foragePlants()) continue
+        // 农场: 收成熟作物补种+繁殖, 有收获就继续
+        const farmR = await impl.farm({}, gen).catch(e => ({ ok: false, detail: e.message }))
+        if (farmR.ok) { notes.push('农场:' + farmR.detail); await cookRaw(); continue }
+        if (await fishOnce()) continue
+        if (bot.food <= 6) {
+          // 饿到紧急没吃的: 停下节能, 不乱跑加速饿死
+          notes.push('饥饿紧急且附近无食物, 停下节能等待/换区域需人工确认')
+          break
         }
-        bot.clearControlStates()
-        if (!bot.entities[prey.id]) killed++
-        await sleep(700) // 等掉落物吸取
-        const drops = Object.values(bot.entities || {})
-          .filter(e => e && e.name === 'item' && e.position && e.position.distanceTo(pos()) < 12)
-        for (const dr of drops.slice(0, 4)) {
-          if (dr.position.distanceTo(pos()) > 2) await gotoNear(dr.position.x, dr.position.y, dr.position.z, 1, gen, 6000)
-          await sleep(250)
-        }
+        if (searchIdx >= searchOffsets.length) break
+        const [ox, oz] = searchOffsets[searchIdx++]
+        log(`[hunt] 锚点附近系统搜索第${searchIdx}点 熟食${cookedNow()}/${targetCooked}`)
+        await gotoNear(anchor.x + ox, anchor.y, anchor.z + oz, 2, gen, 60000)
       }
-      const foodNow = countOf(Object.fromEntries(
-        aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])),
-        /^(beef|porkchop|chicken|mutton|rabbit|cooked_)/)
-      let ate = ''
-      if (bot.food < 18 || bot.health < 20) {
-        const r = await impl.eat({}, gen)
-        if (r.ok) ate = '; ' + r.detail
+      await cookRaw()
+      if ((bot.food < 14 || bot.health < 16) && bot.inventory.items().some(i => FOODS.includes(i.name))) {
+        await impl.eat({}, gen)
       }
-      return { ok: killed > 0 || foodNow > foodBefore,
-        detail: `打猎${killed}只, 食物+${Math.max(0, foodNow - foodBefore)} 饥饿${bot.food} 血量${Math.round(bot.health)}${ate}` }
+      const cooked = cookedNow()
+      return { ok: cooked >= targetCooked,
+        detail: `采食储备 熟食${cooked}/${targetCooked} 打猎${killed}只 采植物${foraged}次 饥饿${bot.food} 血量${Math.round(bot.health)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}${notes.length ? '; ' + notes.slice(-5).join('; ') : ''}` }
     },
     async smelt (a, gen) {
       const inputName = a.item || 'raw_iron'
@@ -801,9 +1033,12 @@ function attach (bot, opts = {}) {
           } else if (plan.action === 'mine') r = await impl.mine({ ore: plan.ore, count: plan.count || 12 }, gen)
           else if (plan.action === 'smelt') r = await impl.smelt({ item: plan.item }, gen)
           else if (plan.action === 'store_food') {
-            const cookedName = bot.inventory.items().find(i => /^(cooked_|bread|baked_potato)/.test(i.name))
-            r = cookedName ? await impl.store({ item: cookedName.name, count: 64 }, gen)
-              : { ok: false, detail: '没熟食可存' }
+            const cookedItems = aggregateItems(bot.inventory.items()).filter(i => COOKED_RE.test(i.name))
+              .sort((x, y) => y.count - x.count)
+            const excess = cookedItems.reduce((sum, i) => sum + i.count, 0) - 16
+            r = cookedItems.length && excess > 0
+              ? await impl.store({ item: cookedItems[0].name, count: Math.min(excess, cookedItems[0].count) }, gen)
+              : { ok: false, detail: '熟食没有超出随身16的余量可存' }
           }
           else if (plan.action === 'mine_diamond') {
             // 下探: 阶梯向下到深层再找钻石矿, 岩浆/怪/血低立刻停
@@ -866,6 +1101,268 @@ function attach (bot, opts = {}) {
       }
       return { ok: harvested + planted + bred > 0,
         detail: `农场: 收获${harvested} 补种${planted} 喂食繁殖${bred} 背包食物:${itemsText(Object.fromEntries(aggregateItems(bot.inventory.items()).filter(i => FOODS.includes(i.name)).map(i => [i.name, i.count])))}` }
+    },
+
+    async travel (a, gen) {
+      // 边发育边赶路: 分段路标, 每段前查保命/食物, 遇水坐船, 夜躲
+      const tx = +a.x, tz = +a.z
+      const minutes = Math.min(a.minutes || 5.5, 5.5)
+      const t0 = Date.now(); const notes = []
+      const distTo = () => Math.hypot(tx - pos().x, tz - pos().z)
+      while (gen === generation && Date.now() - t0 < minutes * 60000) {
+        const d = distTo()
+        log(`[travel] 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 距目标${Math.round(d)}格 血${Math.round(bot.health)} 饿${bot.food}`)
+        // 硬规则: 身上熟食<16 不许赶路远行, 先在附近采食储备; 储备达标才走路标
+        const gateInv = Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+        const gate = travelGate(gateInv)
+        if (!gate.ok && d >= 24) {
+          notes.push('储备门槛拦截:' + gate.reason)
+          const r = await impl.develop({ target: 'stone', minutes: 3 }, gen)
+          notes.push('先储备:' + r.detail)
+          const gate2 = travelGate(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])))
+          if (!gate2.ok) {
+            return { ok: false, detail: `储备不足禁止远行: ${gate2.reason}; 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 距目标${Math.round(d)}格; ${notes.slice(-4).join('; ')}` }
+          }
+          continue
+        }
+        if (d < 24) return { ok: true, detail: `已到目标附近(${Math.round(pos().x)},${Math.round(pos().z)}距${Math.round(d)}格), 停下等确认家地点不建房; ${notes.join('; ')}` }
+        const night = bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000
+        if (night) { notes.push('夜躲'); await sleep(20000); continue }
+        if (bot.health <= 10 || bot.food <= 12) {
+          const r = await impl.hunt({ count: 3 }, gen); notes.push('补给:' + r.detail)
+          if (bot.food <= 6) { const r2 = await impl.develop({ target: 'stone', minutes: 2 }, gen); notes.push(r2.detail) }
+          continue
+        }
+        // 路标: 朝目标走最多160格
+        const step = Math.min(160, d)
+        const wx = pos().x + (tx - pos().x) / d * step
+        const wz = pos().z + (tz - pos().z) / d * step
+        // 遇水判定: 前方16格内水方块多 -> 做船坐船
+        const waterId = bot.registry.blocksByName.water && bot.registry.blocksByName.water.id
+        const waters = waterId != null ? bot.findBlocks({ matching: waterId, maxDistance: 20, count: 24 }) : []
+        const inWater = bot.blockAt(pos().floored()) && bot.blockAt(pos().floored()).name === 'water'
+        if (waters.length >= 12 || inWater) {
+          const boat = bot.inventory.items().find(i => /_boat$|_raft$/.test(i.name))
+          if (!boat) {
+            // 5木板做船(新版配方), 没木板先砍树合成
+            let planks = bot.inventory.items().find(i => /_planks$/.test(i.name) && i.count >= 5)
+            if (!planks) {
+              const logItem = bot.inventory.items().find(i => /_log$/.test(i.name))
+              if (logItem) await impl.craft({ item: logItem.name.replace('_log', '_planks'), count: 8 }, gen)
+              planks = bot.inventory.items().find(i => /_planks$/.test(i.name) && i.count >= 5)
+            }
+            if (planks) {
+              const r = await impl.craft({ item: planks.name.replace('_planks', '_boat'), count: 1 }, gen)
+              notes.push('做船:' + r.detail)
+            }
+          }
+          const boat2 = bot.inventory.items().find(i => /_boat$|_raft$/.test(i.name))
+          if (boat2 && waters.length) {
+            try {
+              await bot.equip(boat2, 'hand')
+              const wb = bot.blockAt(waters[0])
+              await bot.lookAt(wb.position.offset(0.5, 0.5, 0.5), true)
+              // 船是右键水面放实体, 不是普通方块放置; activateBlock 失败再退回 placeBlock
+              try { await bot.activateBlock(wb) } catch { await bot.placeBlock(wb, new Vec3(0, 1, 0)) }
+              await sleep(600)
+              const boatEnt = Object.values(bot.entities).find(e => e && /boat|raft/.test(e.name || '') && e.position.distanceTo(pos()) < 6)
+              if (boatEnt) {
+                await bot.mount(boatEnt); await sleep(500)
+                notes.push('上船走水路')
+                const sailT0 = Date.now()
+                while (gen === generation && Date.now() - sailT0 < 90000 && distTo() > 24) {
+                  await bot.lookAt(new Vec3(wx, pos().y, wz), true)
+                  bot.setControlState('forward', true)
+                  await sleep(1000)
+                  const blk = bot.blockAt(pos().floored().offset(0, -1, 0))
+                  if (blk && blk.name !== 'water' && blk.name !== 'air') break // 上岸
+                }
+                bot.clearControlStates()
+                try { await bot.dismount() } catch {}
+                await sleep(500)
+                // 收船带走: 打掉掉落捡回
+                const be = Object.values(bot.entities).find(e => e && /boat|raft/.test(e.name || '') && e.position.distanceTo(pos()) < 5)
+                if (be) { try { await equipWeapon(); await bot.lookAt(be.position, true); bot.attack(be); await sleep(800) } catch {} }
+                notes.push(`水路后距目标${Math.round(distTo())}格`)
+                continue
+              }
+            } catch (e) { notes.push('坐船失败改陆路:' + e.message) }
+          }
+        }
+        const go = await gotoNear(wx, pos().y, wz, 3, gen, 240000)
+        notes.push(go.ok ? `到路标${Math.round(wx)},${Math.round(wz)}` : '路标受阻:' + go.detail)
+        if (!go.ok) {
+          // 受阻先发育补给再换角度, 不直线送死
+          const r = await impl.develop({ target: 'stone', minutes: 2 }, gen); notes.push(r.detail)
+        } else if (Math.random() < 0.7) {
+          const r = await impl.develop({ target: 'iron', minutes: 2 }, gen); notes.push('沿途发育:' + r.detail)
+        }
+      }
+      return { ok: distTo() < 400, detail: `赶路${Math.round((Date.now() - t0) / 1000)}秒 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 距目标${Math.round(distTo())}格 血${Math.round(bot.health)} 饿${bot.food}; ${notes.slice(-4).join('; ')}` }
+    },
+    async sneak (a, gen) {
+      // 潜行身法: 按住 sneak 防边缘掉落; forward 时缓慢前移, 边缘会被游戏机制挡住不掉
+      const seconds = Math.min(Math.max(a.seconds || 3, 0.5), 30)
+      const start = pos().clone()
+      bot.setControlState('sneak', true)
+      if (a.forward) bot.setControlState('forward', true)
+      const t0 = Date.now()
+      while (gen === generation && Date.now() - t0 < seconds * 1000) await sleep(200)
+      bot.clearControlStates()
+      return { ok: true, detail: `潜行${seconds}秒${a.forward ? '缓慢前移' : ''} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 移动${pos().distanceTo(start).toFixed(1)}格 血量${Math.round(bot.health)}` }
+    },
+    async bridge (a, gen) {
+      // 搭路垫脚过沟: 潜行到边缘, 朝指定方向逐格在脚下同层放方块, 再潜行走上去
+      const distance = Math.min(Math.max(a.distance || 4, 1), 32)
+      let dx = Math.sign(+a.dx || 0), dz = Math.sign(+a.dz || 0)
+      if (!dx && !dz) {
+        // 没给方向就朝当前朝向的最近主方向
+        const yaw = bot.entity.yaw
+        if (Math.abs(Math.sin(yaw)) > Math.abs(Math.cos(yaw))) dx = -Math.sign(Math.sin(yaw))
+        else dz = -Math.sign(Math.cos(yaw))
+      }
+      if (dx && dz) dz = 0 // 只搭主方向, 斜搭容易掉
+      const dir = new Vec3(dx, 0, dz)
+      let placed = 0
+      for (let step = 0; step < distance && gen === generation; step++) {
+        const feet = pos().floored()
+        const supportPos = feet.offset(0, -1, 0)
+        const targetPos = supportPos.plus(dir)
+        const existing = bot.blockAt(targetPos)
+        if (!existing || existing.name === 'air' || existing.name === 'water') {
+          const blockItem = bot.inventory.items().find(i =>
+            /^(dirt|cobblestone|stone|grass_block|netherrack)$/.test(i.name) || /_planks$/.test(i.name))
+          if (!blockItem) { bot.clearControlStates(); return { ok: placed > 0, detail: `搭路没方块了, 已搭${placed}格` } }
+          const ref = bot.blockAt(supportPos)
+          if (!ref || ref.name === 'air') { bot.clearControlStates(); return { ok: false, detail: '脚下没支撑方块, 不能搭路' } }
+          bot.setControlState('sneak', true)
+          // 潜行挪到边缘: 朝搭路方向慢移, 游戏机制防掉落
+          try { await bot.lookAt(targetPos.offset(0.5, 0.5, 0.5), true) } catch {}
+          bot.setControlState('forward', true); await sleep(450); bot.setControlState('forward', false)
+          try {
+            await bot.equip(blockItem, 'hand')
+            try { await bot.lookAt(supportPos.offset(0.5 + dx * 0.5, 0.5, 0.5 + dz * 0.5), true) } catch {}
+            await bot.placeBlock(ref, dir)
+            placed++
+          } catch (e) {
+            bot.clearControlStates()
+            return { ok: placed > 0, detail: `搭路第${step + 1}格失败: ${e.message}, 已搭${placed}格` }
+          }
+          await sleep(250)
+        }
+        // 潜行走上新方块
+        bot.setControlState('sneak', true)
+        const dest = targetPos.offset(0.5, 1, 0.5)
+        try { await bot.lookAt(dest.offset(dx, 0, dz), true) } catch {}
+        bot.setControlState('forward', true)
+        const t0 = Date.now()
+        while (gen === generation && Date.now() - t0 < 2500) {
+          const p = pos()
+          if (Math.floor(p.x) === targetPos.x && Math.floor(p.z) === targetPos.z) break
+          await sleep(120)
+        }
+        bot.setControlState('forward', false)
+        await sleep(200)
+      }
+      bot.clearControlStates()
+      return { ok: placed >= Math.min(distance, 1), detail: `搭路${placed}格 方向${dx},${dz} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 血量${Math.round(bot.health)}` }
+    },
+    async pillar (a, gen) {
+      // 垫脚上高: 看脚下, 跳起瞬间在脚下放方块, 逐格升高
+      const height = Math.min(Math.max(a.height || 3, 1), 16)
+      const startY = Math.floor(pos().y)
+      let placed = 0
+      for (let i = 0; i < height && gen === generation; i++) {
+        const blockItem = bot.inventory.items().find(x =>
+          /^(dirt|cobblestone|stone|grass_block|netherrack)$/.test(x.name) || /_planks$/.test(x.name))
+        if (!blockItem) return { ok: placed > 0, detail: `垫脚没方块了, 已升${placed}格` }
+        const supportPos = pos().floored().offset(0, -1, 0)
+        const ref = bot.blockAt(supportPos)
+        if (!ref || ref.name === 'air') return { ok: false, detail: '脚下没支撑, 不能垫脚' }
+        try {
+          await bot.equip(blockItem, 'hand')
+          try { await bot.lookAt(supportPos.offset(0.5, 1, 0.5), true) } catch {}
+          bot.setControlState('jump', true)
+          await sleep(280)
+          await bot.placeBlock(ref, new Vec3(0, 1, 0))
+          bot.setControlState('jump', false)
+          placed++
+          await sleep(450)
+        } catch (e) {
+          bot.clearControlStates()
+          return { ok: placed > 0, detail: `垫脚第${i + 1}格失败: ${e.message}, 已升${placed}格` }
+        }
+      }
+      bot.clearControlStates()
+      return { ok: Math.floor(pos().y) > startY, detail: `垫脚升${placed}格 y ${startY}->${Math.floor(pos().y)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` }
+    },
+    async mark (a, gen) {
+      const p = pos()
+      const mem = loadMemory()
+      const entry = recordPlace(mem, { name: a.name, category: a.category, note: a.note,
+        x: a.x != null ? +a.x : p.x, y: a.y != null ? +a.y : p.y, z: a.z != null ? +a.z : p.z,
+        dimension: dimensionNow() })
+      saveMemory(mem)
+      return { ok: true, detail: `已标记${PLACE_CATEGORIES[entry.category]}「${entry.name}」在 ${entry.x},${entry.y},${entry.z}${entry.note ? ' ' + entry.note : ''}` }
+    },
+    async places (a, gen) {
+      const list = findPlaces(loadMemory(), a.query)
+      if (!list.length) return { ok: false, detail: a.query ? `记忆里没有「${a.query}」地点` : '还没标记任何地点' }
+      return { ok: true, detail: list.map(x =>
+        `${PLACE_CATEGORIES[x.category] || x.category}「${x.name}」${x.x},${x.y != null ? x.y + ',' : ''}${x.z}${x.note ? ' ' + x.note : ''}`).join('; ') }
+    },
+    async route_record (a, gen) {
+      const action = a.action || (recordingRoute ? 'stop' : 'start')
+      if (action === 'start') {
+        recordingRoute = { name: a.name || '路线', waypoints: [] }
+        recordWaypoint('start')
+        return { ok: true, detail: `开始记录路线「${recordingRoute.name}」, 跟随玩家时自动记路径点/传送门/维度切换` }
+      }
+      if (!recordingRoute) return { ok: false, detail: '没在记录路线, 先 route_record start' }
+      if (action === 'point') {
+        const wp = recordWaypoint(a.type || 'path')
+        return { ok: !!wp, detail: wp ? `已记路径点 ${wp.x},${wp.y},${wp.z} ${wp.dimension}` : '路径点太近没记' }
+      }
+      recordWaypoint('end')
+      const mem = loadMemory()
+      const entry = recordRoute(mem, recordingRoute)
+      saveMemory(mem)
+      const n = entry.waypoints.length; const name = entry.name
+      recordingRoute = null
+      return { ok: n >= 2, detail: `路线「${name}」已存记忆, ${n}个路径点(含传送门/维度切换), 下次 route 可复走` }
+    },
+    async route (a, gen) {
+      const mem = loadMemory()
+      const entry = findRoute(mem, a.name)
+      if (!entry || !(entry.waypoints || []).length) {
+        return { ok: false, detail: a.name ? `记忆里没有路线「${a.name}」` : '还没记录任何路线, 先跟随玩家 route_record 记录' }
+      }
+      const inv = Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+      const gate = routeGate(entry, inv, bot.health, bot.food)
+      if (!gate.ok) return { ok: false, detail: gate.reason }
+      let done = 0
+      for (const wp of entry.waypoints) {
+        if (gen !== generation) break
+        if (bot.health <= 8 || bot.food <= 6) return { ok: false, detail: `路线「${entry.name}」中途保命停下: 血${Math.round(bot.health)} 饿${bot.food}, 已走${done}/${entry.waypoints.length}点` }
+        if (wp.type === 'portal' || wp.dimension !== dimensionNow()) {
+          const go = await gotoNear(wp.x, wp.y, wp.z, 1, gen, 120000)
+          if (!go.ok) return { ok: false, detail: `路线「${entry.name}」走不到传送门 ${wp.x},${wp.y},${wp.z}: ${go.detail}` }
+          const before = dimensionNow(); const t0 = Date.now()
+          while (gen === generation && Date.now() - t0 < 20000 && dimensionNow() === before) {
+            bot.setControlState('forward', true); await sleep(500)
+          }
+          bot.clearControlStates()
+          if (dimensionNow() === before && wp.dimension !== before) {
+            return { ok: false, detail: `路线「${entry.name}」传送门没切维度, 停在 ${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` }
+          }
+          done++; continue
+        }
+        const go = await gotoNear(wp.x, wp.y, wp.z, 2, gen, 180000)
+        if (!go.ok) return { ok: false, detail: `路线「${entry.name}」路径点${done + 1}受阻: ${go.detail}` }
+        done++
+      }
+      return { ok: done === entry.waypoints.length,
+        detail: `路线「${entry.name}」复走${done}/${entry.waypoints.length}点 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} ${dimensionNow()} 血量${Math.round(bot.health)} 饥饿${bot.food}` }
     },
     async wander (a, gen) {
       const p = pos()
@@ -1289,4 +1786,4 @@ function attach (bot, opts = {}) {
 
 module.exports = { attach, CATALOG,
   _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
-    recordChestInMemory, findChestsForItem, developPlan, chestCategory, CHEST_CATEGORIES } }
+    recordChestInMemory, findChestsForItem, developPlan, chestCategory, CHEST_CATEGORIES, cookedFoodCount, foodReserveStatus, travelGate, homeStatus, buildGate, PLACE_CATEGORIES, placeCategoryOf, recordPlace, findPlaces, recordRoute, findRoute, routeGate } }
