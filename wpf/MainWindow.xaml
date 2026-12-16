@@ -5,42 +5,46 @@
         FontFamily="Microsoft YaHei UI" FontSize="13.5" Foreground="#2B2D26"
         WindowStartupLocation="CenterScreen">
   <Window.Resources>
-    <!-- BlockBuddy 视觉: 深灰绿侧栏 + 暖灰底 + 草绿点缀, 桌面启动器式层级, 不堆卡片 -->
-    <SolidColorBrush x:Key="Ink" Color="#2B2D26"/>
-    <SolidColorBrush x:Key="Muted" Color="#767A6E"/>
-    <SolidColorBrush x:Key="Line" Color="#D8D8CC"/>
-    <SolidColorBrush x:Key="FieldLine" Color="#C4C4B6"/>
-    <SolidColorBrush x:Key="Accent" Color="#4C8C3A"/>
-    <SolidColorBrush x:Key="AccentDark" Color="#3E7530"/>
+    <!-- BlockBuddy 视觉 v1.3: 深灰绿侧栏 + 暖纸底 + 草方块绿, 克制的方块场景感, 不堆卡片不用光斑 -->
+    <SolidColorBrush x:Key="Ink" Color="#272A21"/>
+    <SolidColorBrush x:Key="Muted" Color="#7B7E70"/>
+    <SolidColorBrush x:Key="Line" Color="#DFDECf"/>
+    <SolidColorBrush x:Key="FieldLine" Color="#C8C8B6"/>
+    <SolidColorBrush x:Key="Accent" Color="#4E8F3C"/>
+    <SolidColorBrush x:Key="AccentDark" Color="#3B6E2D"/>
+    <SolidColorBrush x:Key="AccentSoft" Color="#E6EFE0"/>
 
     <Style x:Key="NavBtn" TargetType="Button">
-      <Setter Property="Height" Value="40"/><Setter Property="Margin" Value="0,1"/>
+      <Setter Property="Height" Value="42"/><Setter Property="Margin" Value="10,1.5"/>
       <Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#C7CBC0"/>
       <Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="13.5"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
         <Grid>
-          <Border x:Name="bd" Background="{TemplateBinding Background}"/>
-          <Rectangle x:Name="bar" Width="3" HorizontalAlignment="Left" Fill="#7FB069" Visibility="Collapsed"/>
-          <ContentPresenter VerticalAlignment="Center" Margin="20,0,0,0"/>
+          <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6"/>
+          <Rectangle x:Name="bar" Width="3" Height="18" RadiusX="1.5" RadiusY="1.5"
+                     HorizontalAlignment="Left" VerticalAlignment="Center" Margin="6,0,0,0"
+                     Fill="#8FC47A" Visibility="Collapsed"/>
+          <ContentPresenter VerticalAlignment="Center" Margin="18,0,0,0"/>
         </Grid>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#383E35"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#394036"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Background" Value="#2A2F27"/></Trigger>
           <Trigger Property="Tag" Value="on"><Setter TargetName="bar" Property="Visibility" Value="Visible"/></Trigger>
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
 
     <Style x:Key="SecHead" TargetType="TextBlock">
-      <Setter Property="FontSize" Value="13.5"/><Setter Property="FontWeight" Value="Bold"/>
-      <Setter Property="Foreground" Value="#3A3D34"/>
+      <Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Foreground" Value="#2F332A"/>
     </Style>
     <Style x:Key="RowLbl" TargetType="TextBlock">
-      <Setter Property="Foreground" Value="#55584E"/><Setter Property="FontSize" Value="13"/>
+      <Setter Property="Foreground" Value="#5B5E53"/><Setter Property="FontSize" Value="13"/>
       <Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
     <Style x:Key="Note" TargetType="TextBlock">
       <Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontSize" Value="12.5"/>
-      <Setter Property="LineHeight" Value="20"/><Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="LineHeight" Value="21"/><Setter Property="TextWrapping" Value="Wrap"/>
     </Style>
 
     <Style x:Key="Inp" TargetType="TextBox">
@@ -48,15 +52,20 @@
       <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="FontSize" Value="13.5"/><Setter Property="Foreground" Value="{StaticResource Ink}"/>
       <Setter Property="BorderBrush" Value="{StaticResource FieldLine}"/><Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Background" Value="White"/>
+      <Setter Property="Background" Value="#FDFDF9"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
-        <Border x:Name="bd" CornerRadius="3" Background="{TemplateBinding Background}"
+        <Border x:Name="bd" CornerRadius="5" Background="{TemplateBinding Background}"
                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
           <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"
                         HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True">
+            <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
+            <Setter TargetName="bd" Property="Effect"><Setter.Value>
+              <DropShadowEffect Color="#4E8F3C" BlurRadius="6" ShadowDepth="0" Opacity="0.28"/>
+            </Setter.Value></Setter>
+          </Trigger>
           <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="#A9AB9C"/></Trigger>
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
@@ -66,15 +75,20 @@
       <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="FontSize" Value="13.5"/><Setter Property="Foreground" Value="{StaticResource Ink}"/>
       <Setter Property="BorderBrush" Value="{StaticResource FieldLine}"/><Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Background" Value="White"/>
+      <Setter Property="Background" Value="#FDFDF9"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="PasswordBox">
-        <Border x:Name="bd" CornerRadius="3" Background="{TemplateBinding Background}"
+        <Border x:Name="bd" CornerRadius="5" Background="{TemplateBinding Background}"
                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
           <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"
                         HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True">
+            <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
+            <Setter TargetName="bd" Property="Effect"><Setter.Value>
+              <DropShadowEffect Color="#4E8F3C" BlurRadius="6" ShadowDepth="0" Opacity="0.28"/>
+            </Setter.Value></Setter>
+          </Trigger>
           <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="#A9AB9C"/></Trigger>
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
@@ -87,8 +101,8 @@
         <Border x:Name="bd" Background="Transparent" Padding="{TemplateBinding Padding}">
           <ContentPresenter/></Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="#E7EFE2"/></Trigger>
-          <Trigger Property="IsSelected" Value="True"><Setter TargetName="bd" Property="Background" Value="#DCE9D4"/></Trigger>
+          <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="#EAF2E3"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter TargetName="bd" Property="Background" Value="#DDEBD2"/></Trigger>
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style TargetType="ComboBox">
@@ -96,7 +110,7 @@
       <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
         <Grid>
-          <Border x:Name="bd" CornerRadius="3" Background="White" BorderBrush="{StaticResource FieldLine}" BorderThickness="1"/>
+          <Border x:Name="bd" CornerRadius="5" Background="#FDFDF9" BorderBrush="{StaticResource FieldLine}" BorderThickness="1"/>
           <ToggleButton Focusable="False" ClickMode="Press"
                         IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
             <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
@@ -115,7 +129,7 @@
                    IsReadOnly="{TemplateBinding IsReadOnly}"/>
           <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
                  AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
-            <Border Background="White" BorderBrush="{StaticResource FieldLine}" BorderThickness="1" CornerRadius="3"
+            <Border Background="White" BorderBrush="{StaticResource FieldLine}" BorderThickness="1" CornerRadius="5"
                     MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="260">
               <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
             </Border>
@@ -127,7 +141,12 @@
           </Trigger>
           <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="#A9AB9C"/></Trigger>
           <Trigger Property="IsDropDownOpen" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
-          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True">
+            <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
+            <Setter TargetName="bd" Property="Effect"><Setter.Value>
+              <DropShadowEffect Color="#4E8F3C" BlurRadius="6" ShadowDepth="0" Opacity="0.28"/>
+            </Setter.Value></Setter>
+          </Trigger>
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
 
@@ -159,12 +178,17 @@
       <Setter Property="BorderBrush" Value="{StaticResource FieldLine}"/><Setter Property="BorderThickness" Value="1"/>
       <Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="bd" CornerRadius="3" Background="{TemplateBinding Background}"
-                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+        <Border x:Name="bd" CornerRadius="5" Background="{TemplateBinding Background}"
+                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                RenderTransformOrigin="0.5,0.5">
           <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center" Margin="{TemplateBinding Padding}"/></Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#EEEEE4"/></Trigger>
-          <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Background" Value="#E2E2D4"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#F0F1E5"/></Trigger>
+          <Trigger Property="IsPressed" Value="True">
+            <Setter TargetName="bd" Property="Background" Value="#E3E5D5"/>
+            <Setter TargetName="bd" Property="RenderTransform"><Setter.Value>
+              <ScaleTransform ScaleX="0.975" ScaleY="0.96"/></Setter.Value></Setter>
+          </Trigger>
           <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
@@ -189,31 +213,41 @@
     </Style>
   </Window.Resources>
 
-  <Border CornerRadius="10" BorderBrush="#B4B6A8" BorderThickness="1" Background="#F3F3EE">
+  <Border CornerRadius="12" BorderBrush="#B7B9A7" BorderThickness="1" Background="#F5F4ED">
+    <Border.Effect><DropShadowEffect Color="#20241C" BlurRadius="22" ShadowDepth="3" Opacity="0.32"/></Border.Effect>
     <Grid>
-      <Grid.ColumnDefinitions><ColumnDefinition Width="202"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="212"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
 
       <!-- 侧栏 -->
-      <Border Grid.Column="0" Background="#2E332C" CornerRadius="10,0,0,10">
+      <Border Grid.Column="0" CornerRadius="12,0,0,12">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#30362E" Offset="0"/><GradientStop Color="#272C25" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
         <DockPanel>
           <StackPanel DockPanel.Dock="Top" Margin="20,20,16,6">
             <StackPanel Orientation="Horizontal">
-              <Image x:Name="LogoImg" Width="38" Height="38" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-              <StackPanel Margin="11,1,0,0">
+              <Border Width="44" Height="44" CornerRadius="8" Background="#3A4136"
+                      BorderBrush="#4A5244" BorderThickness="1">
+                <Image x:Name="LogoImg" Width="34" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
+                       RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+              </Border>
+              <StackPanel Margin="12,3,0,0">
                 <TextBlock Text="BlockBuddy" FontSize="16.5" FontWeight="Bold" Foreground="#F2F3EC"/>
-                <TextBlock Text="方块伙伴" FontSize="12" Foreground="#9AA08F" Margin="0,2,0,0"/>
+                <TextBlock Text="方块伙伴" FontSize="12" Foreground="#9AA08F" Margin="0,3,0,0"/>
               </StackPanel>
             </StackPanel>
           </StackPanel>
-          <StackPanel DockPanel.Dock="Bottom" Margin="20,0,16,18">
-            <Border BorderBrush="#454B41" BorderThickness="0,1,0,0" Padding="0,12,0,0">
+          <StackPanel DockPanel.Dock="Bottom" Margin="14,0,14,16">
+            <Border Background="#333A31" BorderBrush="#434B3F" BorderThickness="1" CornerRadius="8" Padding="14,12">
               <StackPanel>
                 <StackPanel Orientation="Horizontal">
                   <Ellipse x:Name="SideDot" Width="8" Height="8" Fill="#8A8D7E" VerticalAlignment="Center"/>
                   <TextBlock x:Name="SideStatus" Text="机器人：没运行" FontSize="12.5" Foreground="#D8DBCE" Margin="7,0,0,0"/>
                 </StackPanel>
                 <TextBlock x:Name="SidePos" Text="位置：-" FontSize="12" Foreground="#9AA08F" Margin="15,5,0,0"/>
-                <TextBlock Text="v1.2 · Blockbox 家族" FontSize="11.5" Foreground="#7C8172" Margin="15,10,0,0"/>
+                <TextBlock Text="v1.3 · Blockbox 家族" FontSize="11.5" Foreground="#7C8172" Margin="15,10,0,0"/>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -282,17 +316,23 @@
 
       <!-- 主区 -->
       <Grid Grid.Column="1">
-        <Grid.RowDefinitions><RowDefinition Height="50"/><RowDefinition Height="*"/><RowDefinition Height="72"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="58"/><RowDefinition Height="*"/><RowDefinition Height="76"/></Grid.RowDefinitions>
         <Grid Grid.Row="0" x:Name="TitleBar" Background="Transparent">
-          <TextBlock x:Name="PageTitle" Text="首页启动" FontSize="15" FontWeight="Bold" Foreground="#2B2D26"
-                     VerticalAlignment="Center" Margin="24,0,0,0"/>
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0">
-            <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#8A8D7E" VerticalAlignment="Center"/>
-            <TextBlock x:Name="TopStatus" Text="没运行" Foreground="#6B6E62" FontSize="12.5"
-                       VerticalAlignment="Center" Margin="7,0,18,0"/>
-            <Button x:Name="BtnMin" Content="—" Width="40" Height="32" Background="Transparent" BorderThickness="0"
+          <StackPanel VerticalAlignment="Center" Margin="26,0,0,0">
+            <TextBlock x:Name="PageTitle" Text="首页启动" FontSize="16.5" FontWeight="Bold" Foreground="#272A21"/>
+            <TextBlock x:Name="PageSub" Text="选好服务器，点启动就能进服陪玩" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,3,0,0"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0">
+            <Border Background="#ECEBE0" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="11" Padding="11,4" Margin="0,0,12,0">
+              <StackPanel Orientation="Horizontal">
+                <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#8A8D7E" VerticalAlignment="Center"/>
+                <TextBlock x:Name="TopStatus" Text="没运行" Foreground="#6B6E62" FontSize="12.5"
+                           VerticalAlignment="Center" Margin="7,0,0,0"/>
+              </StackPanel>
+            </Border>
+            <Button x:Name="BtnMin" Content="—" Width="42" Height="34" Background="Transparent" BorderThickness="0"
                     FontSize="13" Foreground="#55584E" Cursor="Hand"/>
-            <Button x:Name="BtnClose" Content="✕" Width="40" Height="32" Background="Transparent" BorderThickness="0"
+            <Button x:Name="BtnClose" Content="✕" Width="42" Height="34" Background="Transparent" BorderThickness="0"
                     FontSize="13" Foreground="#55584E" Cursor="Hand"/>
           </StackPanel>
         </Grid>
@@ -300,7 +340,8 @@
         <!-- 首页 -->
         <Grid Grid.Row="1" x:Name="PageHome" Margin="24,2,24,14">
           <Grid.ColumnDefinitions><ColumnDefinition Width="352"/><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-          <Border Grid.Column="0" Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="4">
+          <Border Grid.Column="0" Background="#FCFCF7" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7">
+            <Border.Effect><DropShadowEffect Color="#3A3D34" BlurRadius="10" ShadowDepth="2" Opacity="0.10"/></Border.Effect>
             <DockPanel Margin="14">
               <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
                 <TextBlock x:Name="SkinMsg" Foreground="#55584E" FontSize="12.5" TextWrapping="Wrap"
@@ -313,8 +354,40 @@
                   <CheckBox x:Name="ChkAutoRotate" Content="自动旋转" VerticalAlignment="Center" FontSize="13"/>
                 </WrapPanel>
               </StackPanel>
-              <Border x:Name="ViewportHost" CornerRadius="3" ClipToBounds="True" Cursor="Hand" Background="#E4EBDC">
-                <Viewport3D x:Name="SkinViewport"/>
+              <Border x:Name="ViewportHost" CornerRadius="6" ClipToBounds="True" Cursor="Hand"
+                      BorderBrush="#CBD8BC" BorderThickness="1" Background="#DCE9CE">
+                <Grid ClipToBounds="True">
+                  <!-- 克制的方块场景: 远山 / 像素树 / 云 / 草地泥土, 不用渐变光斑 -->
+                  <Canvas>
+                    <Rectangle Canvas.Left="34" Canvas.Top="30" Width="52" Height="12" Fill="White" Opacity="0.55"/>
+                    <Rectangle Canvas.Left="48" Canvas.Top="20" Width="30" Height="10" Fill="White" Opacity="0.45"/>
+                    <Rectangle Canvas.Left="238" Canvas.Top="52" Width="44" Height="11" Fill="White" Opacity="0.5"/>
+                    <Polygon Points="0,300 46,300 46,272 92,272 92,246 138,246 138,300" Fill="#BCD2A4"/>
+                    <Polygon Points="196,300 196,258 238,258 238,280 282,280 282,300 324,300 324,300" Fill="#AAC795"/>
+                    <Rectangle Canvas.Left="22" Canvas.Top="238" Width="10" Height="52" Fill="#7A5A3E"/>
+                    <Rectangle Canvas.Left="8" Canvas.Top="204" Width="38" Height="38" Fill="#5E8F4C"/>
+                    <Rectangle Canvas.Left="16" Canvas.Top="192" Width="24" Height="16" Fill="#6FA653"/>
+                    <Rectangle Canvas.Left="12" Canvas.Top="212" Width="8" Height="8" Fill="#7FB069"/>
+                    <Rectangle Canvas.Left="292" Canvas.Top="252" Width="8" Height="38" Fill="#7A5A3E"/>
+                    <Rectangle Canvas.Left="280" Canvas.Top="226" Width="32" Height="30" Fill="#679A52"/>
+                    <Rectangle Canvas.Left="288" Canvas.Top="216" Width="18" Height="12" Fill="#7FB069"/>
+                  </Canvas>
+                  <Grid VerticalAlignment="Bottom">
+                    <Grid.RowDefinitions><RowDefinition Height="13"/><RowDefinition Height="34"/></Grid.RowDefinitions>
+                    <Border Grid.Row="0" Background="#6FA653" BorderBrush="#5E8F4C" BorderThickness="0,2,0,0"/>
+                    <Border Grid.Row="1" Background="#8A6A4B"/>
+                    <Canvas Grid.Row="1">
+                      <Rectangle Canvas.Left="26" Canvas.Top="8" Width="9" Height="6" Fill="#77573B"/>
+                      <Rectangle Canvas.Left="88" Canvas.Top="20" Width="11" Height="6" Fill="#9A7A56"/>
+                      <Rectangle Canvas.Left="170" Canvas.Top="10" Width="8" Height="6" Fill="#77573B"/>
+                      <Rectangle Canvas.Left="248" Canvas.Top="22" Width="11" Height="6" Fill="#9A7A56"/>
+                      <Rectangle Canvas.Left="300" Canvas.Top="7" Width="8" Height="6" Fill="#77573B"/>
+                    </Canvas>
+                  </Grid>
+                  <Ellipse Width="128" Height="20" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                           Margin="0,0,0,40" Fill="#2E4023" Opacity="0.20"/>
+                  <Viewport3D x:Name="SkinViewport"/>
+                </Grid>
               </Border>
             </DockPanel>
           </Border>
@@ -498,7 +571,7 @@
               <Button x:Name="BtnTestAi" Style="{StaticResource SmallBtn}" Content="测试 AI 接口"/>
               <Button x:Name="BtnSave3" Style="{StaticResource PrimaryBtn}" Content="保存设置"/>
             </WrapPanel>
-            <Border Background="#EDEDE2" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="3"
+            <Border Background="#F0EFE2" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="6"
                     Padding="12,10" Margin="104,16,0,0" MinHeight="44">
               <TextBlock x:Name="AiMsg" FontSize="13" Foreground="#55584E" TextWrapping="Wrap" LineHeight="20"
                          Text="密钥只存在这台电脑的 settings.json 里，不上传。"/>
@@ -530,7 +603,7 @@
             <Button x:Name="BtnCopyLog" Style="{StaticResource SmallBtn}" Content="复制日志"
                     HorizontalAlignment="Right" Margin="0"/>
           </Grid>
-          <Border Grid.Row="1" Background="#22241F" CornerRadius="4">
+          <Border Grid.Row="1" Background="#22241F" CornerRadius="7">
             <TextBox x:Name="TxtLog" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                      Background="Transparent" Foreground="#D8DBCE" FontFamily="Consolas" FontSize="13"
                      Padding="14,12" BorderThickness="0"/>
@@ -538,32 +611,43 @@
         </Grid>
 
         <!-- 底部启动栏 -->
-        <Border Grid.Row="2" Background="#ECECE2" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"
-                CornerRadius="0,0,10,0">
+        <Border Grid.Row="2" Background="#EFEFE3" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"
+                CornerRadius="0,0,12,0">
           <Grid Margin="24,0,24,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="10"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel VerticalAlignment="Center">
               <TextBlock x:Name="LaunchSub" Text="未填服务器地址" FontSize="13" Foreground="#3A3D34"/>
               <TextBlock Text="启动前自动保存设置" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="0,3,0,0"/>
             </StackPanel>
-            <Button x:Name="BtnLaunch" Grid.Column="1" Width="248" Height="48" Cursor="Hand" BorderThickness="0">
+            <Button x:Name="BtnLaunch" Grid.Column="1" Width="256" Height="52" Cursor="Hand" BorderThickness="0">
               <Button.Template><ControlTemplate TargetType="Button">
-                <Border x:Name="bd" CornerRadius="4" Background="{StaticResource Accent}"
-                        BorderBrush="{StaticResource AccentDark}" BorderThickness="1">
-                  <TextBlock Text="启动机器人" Foreground="White" FontSize="16.5" FontWeight="Bold"
-                             VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                <Border x:Name="bd" CornerRadius="7" Background="{StaticResource Accent}"
+                        BorderBrush="{StaticResource AccentDark}" BorderThickness="1,1,1,3"
+                        RenderTransformOrigin="0.5,0.5">
+                  <Border.Effect><DropShadowEffect Color="#3B6E2D" BlurRadius="9" ShadowDepth="2" Opacity="0.30"/></Border.Effect>
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Polygon Points="0,0 11,7 0,14" Fill="White" VerticalAlignment="Center"/>
+                    <StackPanel Margin="11,0,0,0">
+                      <TextBlock Text="启动机器人" Foreground="White" FontSize="16.5" FontWeight="Bold"/>
+                      <TextBlock Text="进服陪你玩 · 保命第一" Foreground="#D9EAD2" FontSize="11" Margin="0,1,0,0"/>
+                    </StackPanel>
+                  </StackPanel>
                 </Border>
                 <ControlTemplate.Triggers>
-                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#578F45"/></Trigger>
-                  <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource AccentDark}"/></Trigger>
+                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#579A45"/></Trigger>
+                  <Trigger Property="IsPressed" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="{StaticResource AccentDark}"/>
+                    <Setter TargetName="bd" Property="RenderTransform"><Setter.Value>
+                      <ScaleTransform ScaleX="0.985" ScaleY="0.96"/></Setter.Value></Setter>
+                  </Trigger>
                   <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
                 </ControlTemplate.Triggers>
               </ControlTemplate></Button.Template>
             </Button>
-            <Button x:Name="BtnStop" Grid.Column="3" Width="92" Height="48" Cursor="Hand">
+            <Button x:Name="BtnStop" Grid.Column="3" Width="92" Height="52" Cursor="Hand">
               <Button.Template><ControlTemplate TargetType="Button">
-                <Border x:Name="bd" CornerRadius="4" Background="White"
-                        BorderBrush="{StaticResource FieldLine}" BorderThickness="1">
+                <Border x:Name="bd" CornerRadius="7" Background="White"
+                        BorderBrush="{StaticResource FieldLine}" BorderThickness="1,1,1,3">
                   <TextBlock x:Name="tx" Text="停止" Foreground="#B03A2E" FontSize="14.5" FontWeight="Bold"
                              VerticalAlignment="Center" HorizontalAlignment="Center"/>
                 </Border>

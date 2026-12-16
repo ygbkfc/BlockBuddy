@@ -28,8 +28,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("BlockBuddy 方块伙伴")]
 [assembly: AssemblyCopyright("Copyright © 2026 小乂656 (guibin)")]
 [assembly: AssemblyTrademark("BlockBuddy")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace BlockBuddy
 {
@@ -297,18 +297,28 @@ namespace BlockBuddy
                     el.Opacity = 0;
                     TranslateTransform tt = new TranslateTransform(0, 14);
                     el.RenderTransform = tt;
-                    el.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260)));
-                    tt.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14, 0, TimeSpan.FromMilliseconds(260)));
+                    DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320));
+                    fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                    DoubleAnimation rise = new DoubleAnimation(14, 0, TimeSpan.FromMilliseconds(320));
+                    rise.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                    el.BeginAnimation(UIElement.OpacityProperty, fade);
+                    tt.BeginAnimation(TranslateTransform.YProperty, rise);
                 }
                 else if (!on) el.Visibility = Visibility.Collapsed;
             }
             F<TextBlock>("PageTitle").Text = title;
+            string sub = page == "PageHome" ? "选好服务器，点启动就能进服陪玩"
+                : page == "PageSkin" ? "选一款皮肤，或导入你自己的 MC 皮肤"
+                : page == "PageSettings" ? "性格和行为都在这里调，改完保存"
+                : page == "PageAi" ? "填密钥后读取模型，不填也能本地陪玩"
+                : "游戏聊天和机器人日志都在这里";
+            try { F<TextBlock>("PageSub").Text = sub; } catch { }
             string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavLog" };
             for (int i = 0; i < navs.Length; i++)
             {
                 Button btn = F<Button>(navs[i]);
                 bool on = pages[i] == page;
-                btn.Background = on ? new SolidColorBrush(Color.FromRgb(0x41, 0x48, 0x3E)) : Brushes.Transparent;
+                btn.Background = on ? new SolidColorBrush(Color.FromRgb(0x45, 0x4E, 0x40)) : Brushes.Transparent;
                 btn.Foreground = on ? new SolidColorBrush(Color.FromRgb(0xF2, 0xF3, 0xEC)) : new SolidColorBrush(Color.FromRgb(0xC7, 0xCB, 0xC0));
                 btn.Tag = on ? "on" : "";
                 btn.FontWeight = on ? FontWeights.Bold : FontWeights.Normal;
@@ -759,16 +769,33 @@ namespace BlockBuddy
                 bool selected = name == curSkin;
                 StackPanel tile = new StackPanel();
                 Border previewHost = new Border();
-                previewHost.Background = new SolidColorBrush(Color.FromRgb(0xE4, 0xEB, 0xDC));
-                previewHost.CornerRadius = new CornerRadius(3);
-                previewHost.Height = 182;
+                previewHost.Background = new SolidColorBrush(Color.FromRgb(0xDE, 0xEA, 0xD0));
+                previewHost.CornerRadius = new CornerRadius(6);
+                previewHost.Height = 152;
+                previewHost.ClipToBounds = true;
+                Grid scene = new Grid();
+                Border ground = new Border();
+                ground.Height = 26; ground.VerticalAlignment = VerticalAlignment.Bottom;
+                ground.Background = new SolidColorBrush(Color.FromRgb(0x8A, 0x6A, 0x4B));
+                ground.BorderBrush = new SolidColorBrush(Color.FromRgb(0x6F, 0xA6, 0x53));
+                ground.BorderThickness = new Thickness(0, 9, 0, 0);
+                scene.Children.Add(ground);
+                System.Windows.Shapes.Ellipse shadow = new System.Windows.Shapes.Ellipse();
+                shadow.Width = 72; shadow.Height = 13;
+                shadow.Fill = new SolidColorBrush(Color.FromArgb(46, 0x2E, 0x40, 0x23));
+                shadow.HorizontalAlignment = HorizontalAlignment.Center;
+                shadow.VerticalAlignment = VerticalAlignment.Bottom;
+                shadow.Margin = new Thickness(0, 0, 0, 20);
+                scene.Children.Add(shadow);
                 Image img = new Image();
                 img.Source = SkinFrontPreview(f);
-                img.Width = 80; img.Height = 160;
+                img.Width = 66; img.Height = 132;
                 img.HorizontalAlignment = HorizontalAlignment.Center;
-                img.VerticalAlignment = VerticalAlignment.Center;
+                img.VerticalAlignment = VerticalAlignment.Bottom;
+                img.Margin = new Thickness(0, 0, 0, 22);
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.NearestNeighbor);
-                previewHost.Child = img;
+                scene.Children.Add(img);
+                previewHost.Child = scene;
                 tile.Children.Add(previewHost);
                 TextBlock label = new TextBlock();
                 label.Text = name.Replace(".png", "") + (selected ? "  ·  使用中" : "");
@@ -783,8 +810,8 @@ namespace BlockBuddy
                 btn.Width = 272; btn.Padding = new Thickness(12, 12, 12, 10);
                 btn.Margin = new Thickness(0, 0, 14, 14);
                 btn.Cursor = Cursors.Hand;
-                btn.Background = Brushes.White;
-                btn.BorderBrush = new SolidColorBrush(selected ? Color.FromRgb(0x4C, 0x8C, 0x3A) : Color.FromRgb(0xD8, 0xD8, 0xCC));
+                btn.Background = new SolidColorBrush(Color.FromRgb(0xFC, 0xFC, 0xF7));
+                btn.BorderBrush = new SolidColorBrush(selected ? Color.FromRgb(0x4E, 0x8F, 0x3C) : Color.FromRgb(0xDF, 0xDE, 0xCF));
                 btn.BorderThickness = new Thickness(selected ? 2 : 1);
                 btn.Template = SkinTileTemplate();
                 string captured = name;
@@ -795,11 +822,15 @@ namespace BlockBuddy
         ControlTemplate SkinTileTemplate()
         {
             string xaml = "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" TargetType=\"Button\">"
-                + "<Border x:Name=\"bd\" CornerRadius=\"4\" Background=\"{TemplateBinding Background}\" "
+                + "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"{TemplateBinding Background}\" "
                 + "BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" "
-                + "Padding=\"{TemplateBinding Padding}\"><ContentPresenter/></Border>"
+                + "Padding=\"{TemplateBinding Padding}\" RenderTransformOrigin=\"0.5,0.5\">"
+                + "<Border.Effect><DropShadowEffect Color=\"#3A3D34\" BlurRadius=\"8\" ShadowDepth=\"1\" Opacity=\"0.10\"/></Border.Effect>"
+                + "<ContentPresenter/></Border>"
                 + "<ControlTemplate.Triggers>"
                 + "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#F4F6EE\"/></Trigger>"
+                + "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"RenderTransform\">"
+                + "<Setter.Value><ScaleTransform ScaleX=\"0.99\" ScaleY=\"0.985\"/></Setter.Value></Setter></Trigger>"
                 + "</ControlTemplate.Triggers></ControlTemplate>";
             return (ControlTemplate)XamlReader.Parse(xaml);
         }
