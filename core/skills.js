@@ -495,7 +495,8 @@ function developPlan (st = {}) {
   // P1-1 回家闭环触发(紧急食物/熔炉之后): 夜临近/背包满/贵重/补给低回家, 不野外散落箱子床
   const homeLoop = homeLoopDecision({ hasHome: st.hasHome, homeDist: st.homeDist, packedForTravel: st.packedForTravel,
     timeOfDay: st.timeOfDay, isNight: st.isNight, emptySlots: st.emptySlots, valuable: st.valuable,
-    cooked: cookedFoodCount(inv), chestFood: st.chestFood, taskDone: st.taskDone })
+    cooked: cookedFoodCount(inv), chestFood: st.chestFood, taskDone: st.taskDone,
+    goHomeFail: st.goHomeFail, now: st.now })
   if (homeLoop && hp > 8 && food > 6) return { action: 'go_home', stage, reason: homeLoop.reason }
   // 地下储备不够: 回地面优先于残血打猎/hide(洞里没动物, hunt 只会饿死)
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16 && food > 6) {
@@ -686,6 +687,43 @@ function homeStatus (mem = {}) {
   return { hasHome: home.confirmed, confirmed: home.confirmed, x: home.x, y: home.y, z: home.z,
     dimension: home.dimension, door: home.door, bed: home.bed, home }
 }
+// go_home失败冷却: 同原因5分钟不重试(防develop/打断收尾反复派回家空转), 失败计数记记忆(mem.goHomeFail), 成功清零
+const GO_HOME_COOLDOWN_MS = 300000
+const VALUABLE_HOME_MIN = 4 // 贵重>=4件才专程回家; 1~3件只在背包/补给吃紧时顺路入库, 不为1颗钻石来回跑
+function goHomeReasonKey (reason) {
+  const s = String(reason || '回家')
+  if (/贵重/.test(s)) return 'valuable'
+  if (/背包/.test(s)) return 'backpack_full'
+  if (/补给|食物箱/.test(s)) return 'supply_low'
+  if (/夜|睡/.test(s)) return 'night'
+  if (/任务完成/.test(s)) return 'task_done'
+  if (/存仓/.test(s)) return 'store'
+  return s.replace(/\d+/g, '#').trim() || '回家' // 其它原因去数字归一: 空位1/空位2算同原因
+}
+function goHomeCooldown (state, reason, now = Date.now()) {
+  if (!state || state.key !== goHomeReasonKey(reason)) return null
+  const remainMs = (state.cooldownUntil || 0) - now
+  return remainMs > 0 ? { key: state.key, count: state.count || 1, remainMs, detail: state.detail || '' } : null
+}
+function recordGoHomeFailure (mem, reason, detail, now = Date.now()) {
+  const key = goHomeReasonKey(reason)
+  const prev = mem.goHomeFail
+  const count = prev && prev.key === key ? (prev.count || 0) + 1 : 1 // 同原因连败累加, 换原因重新计数
+  mem.goHomeFail = { key, reason: String(reason || '回家'), count, lastAt: now,
+    cooldownUntil: now + GO_HOME_COOLDOWN_MS, detail: String(detail || '') }
+  return mem.goHomeFail
+}
+function clearGoHomeFailure (mem) { if (mem) mem.goHomeFail = null }
+// 贵重回家理由: >=4件专程回; 1~3件须背包快满(空位<=2)或补给吃紧(熟食<4)才回, 与homeLoop既有阈值一致
+function valuableHomeReason (st = {}) {
+  const v = st.valuable || 0
+  if (v >= VALUABLE_HOME_MIN) return `携带贵重物品${v}件(>=${VALUABLE_HOME_MIN}), 回家入库防死亡掉落`
+  const tight = (st.emptySlots != null && st.emptySlots <= 2) || (st.cooked != null && st.cooked < 4)
+  if (v > 0 && tight) return `携带贵重物品${v}件且背包/补给吃紧(空位${st.emptySlots == null ? '?' : st.emptySlots} 熟食${st.cooked == null ? '?' : st.cooked}), 回家入库补给`
+  return null
+}
+// collect搜索半径: 矿石只找近处暴露面16, 非矿石32(原48太远, 为一块木头/石头跑太远)
+function collectSearchRadius (block) { return /_ore$/.test(String(block || '')) ? 16 : 32 }
 // P1-1 回家触发: 夜晚临近/背包满/带贵重/补给低/任务完成 -> 回家存仓睡觉; 赶路打包状态不回头
 function homeLoopDecision (st = {}) {
   if (!st.hasHome || st.packedForTravel) return null
@@ -693,13 +731,20 @@ function homeLoopDecision (st = {}) {
   if (dist <= 8) return null // 已在家
   if (dist > 384) return null // 太远不放弃当前任务横穿地图, 等任务段落再回
   const tod = st.timeOfDay
-  if (st.taskDone) return { action: 'go_home', reason: '任务完成, 回家存仓休整' }
-  if ((st.emptySlots != null && st.emptySlots <= 2)) return { action: 'go_home', reason: `背包快满(空位${st.emptySlots}), 回家存仓不沿途乱放箱子` }
-  if ((st.valuable || 0) > 0) return { action: 'go_home', reason: `携带贵重物品${st.valuable}件, 回家入库防死亡掉落` }
-  if (tod != null && tod >= 11500 && tod < 23500) return { action: 'go_home', reason: '夜晚临近, 回家睡觉不野外放床覆盖重生点' }
-  if (st.isNight) return { action: 'go_home', reason: '夜里回家睡觉存仓' }
-  if ((st.cooked != null && st.cooked < 4) && (st.chestFood || 0) >= 16) return { action: 'go_home', reason: '身上补给低, 回家食物箱补给' }
-  return null
+  // 非夜触发只取最高优先一个(任务>贵重>背包>补给): 同一趟回家不许换个理由绕过冷却轮流重试; 夜晚是异原因单独保留
+  const vr = valuableHomeReason(st)
+  const primary = st.taskDone ? '任务完成, 回家存仓休整'
+    : vr ? vr
+    : (st.emptySlots != null && st.emptySlots <= 2) ? `背包快满(空位${st.emptySlots}), 回家存仓不沿途乱放箱子`
+    : (st.cooked != null && st.cooked < 4) && (st.chestFood || 0) >= 16 ? '身上补给低, 回家食物箱补给' : null
+  const candidates = []
+  if (primary) candidates.push(primary)
+  if (tod != null && tod >= 11500 && tod < 23500) candidates.push('夜晚临近, 回家睡觉不野外放床覆盖重生点')
+  if (st.isNight) candidates.push('夜里回家睡觉存仓')
+  // 同原因冷却中跳过该触发, 异原因(如贵重失败后入夜)仍可回家; 全在冷却则不派go_home, develop改干别的
+  const now = st.now == null ? Date.now() : st.now
+  const reason = candidates.find(r => !goHomeCooldown(st.goHomeFail, r, now))
+  return reason ? { action: 'go_home', reason } : null
 }
 // P1-2 建房材料白名单+数量门禁: 泥土/沙子/沙砾不算建材, 材料不够不半成品标记
 const HOUSE_NEEDS = { foundation: 35, pillar: 12, wall: 40, glass: 6, roof: 40, door: 1, torch: 6, bed: 1, crafting_table: 1, furnace: 1, chest: 1 }
@@ -766,14 +811,17 @@ function skillTimeoutMs (name) {
   if (['build', 'camp', 'smelt', 'craft'].includes(name)) return 300000
   return 180000
 }
-// 打断收尾: 带贵重/夜晚时新技能顶掉旧技能前先回家存仓(保命技能除外)
+// 打断收尾: 带贵重(>=4或背包/补给吃紧)/夜晚时新技能顶掉旧技能前先回家存仓(保命技能除外); 同原因冷却中不收尾直接切换
 function interruptWrapDecision (st = {}, nextSkill) {
   if (['flee', 'eat', 'stop', 'go_home', 'store', 'sleep'].includes(nextSkill)) return null
   if (!st.hasHome || st.packedForTravel) return null
   if ((st.homeDist == null ? 999 : st.homeDist) <= 8) return null
-  if ((st.valuable || 0) > 0) return { action: 'go_home', reason: `切换技能前先回家入库贵重物品${st.valuable}件` }
-  if (st.isNight) return { action: 'go_home', reason: '夜里切换技能前先回家存仓睡觉' }
-  return null
+  const candidates = []
+  const vr = valuableHomeReason(st); if (vr) candidates.push('切换技能前先回家入库: ' + vr)
+  if (st.isNight) candidates.push('夜里切换技能前先回家存仓睡觉')
+  const now = st.now == null ? Date.now() : st.now
+  const reason = candidates.find(r => !goHomeCooldown(st.goHomeFail, r, now))
+  return reason ? { action: 'go_home', reason } : null
 }
 function buildGate (mem, args = {}) {
   const blueprint = String(args.blueprint || 'shelter')
@@ -1663,7 +1711,7 @@ function attach (bot, opts = {}) {
           const b = bot.blockAt(new Vec3(p.x + dx, p.y + dy, p.z + dz))
           return !b || b.boundingBox !== 'block'
         })
-        const found = bot.findBlocks({ matching: id, maxDistance: /_ore$/.test(a.block) ? 16 : 48, count: 64 }) // 矿石只找近处暴露面, 不透视埋藏矿
+        const found = bot.findBlocks({ matching: id, maxDistance: collectSearchRadius(a.block), count: 64 }) // 矿石16只找近处暴露面不透视埋藏矿, 非矿石32不跑太远
           .filter(p => !blacklist.has(p.toString()))
           .filter(p => !(p.x === feet.x && p.z === feet.z && p.y >= feet.y - 1 && p.y <= feet.y + 1))
           .filter(p => p.y <= feet.y + 2)
@@ -2840,13 +2888,25 @@ function attach (bot, opts = {}) {
     },
     async go_home (a, gen) {
       // P1-1 回家闭环: 门外->开门进屋->床/箱子区; 默认存仓, 夜里睡家床; 回不去报告+就地shelter
+      const reason = a.reason || '回家'
+      const cd = goHomeCooldown(loadMemory().goHomeFail, reason)
+      if (cd) { // 同原因5分钟内不重试: 直接报告不赶路, 也不重复计数(被拦下不算新失败)
+        const detail = `回家冷却中: 同原因(${reason})5分钟内不重试, 已失败${cd.count}次, 还剩${Math.ceil(cd.remainMs / 1000)}秒; 上次失败: ${cd.detail}`
+        log('[go_home] ' + detail)
+        return { ok: false, detail, cooldown: true }
+      }
+      const fail = detail => {
+        const mem = loadMemory(); const rec = recordGoHomeFailure(mem, reason, detail); saveMemory(mem)
+        log(`[go_home] 回家失败第${rec.count}次(${reason}), 同原因冷却5分钟: ${detail}`)
+        return { ok: false, detail: `${detail}(回家失败第${rec.count}次, 同原因5分钟内不重试)`, goHomeFailRecorded: true }
+      }
       const home = homeStatus(loadMemory())
-      if (!home.hasHome) return { ok: false, detail: '还没有家标记, 回不了家; 先选址聊天确认再建房/营地' }
+      if (!home.hasHome) return fail('还没有家标记, 回不了家; 先选址聊天确认再建房/营地')
       const dim = (bot.game && bot.game.dimension) || 'overworld'
       if (home.dimension && dim !== home.dimension) {
         const route = findRoute(loadMemory(), a.route)
-        if (route) { const rr = await impl.route({ name: route.name }, gen); if (!rr.ok) return { ok: false, detail: `跨维度回家路线失败: ${rr.detail}` } }
-        else return { ok: false, detail: `家在${home.dimension}当前在${dim}, 没记住传送门路线回不去, 先跟玩家走一遍记录路线` }
+        if (route) { const rr = await impl.route({ name: route.name }, gen); if (!rr.ok) return fail(`跨维度回家路线失败: ${rr.detail}`) }
+        else return fail(`家在${home.dimension}当前在${dim}, 没记住传送门路线回不去, 先跟玩家走一遍记录路线`)
       }
       const door = home.door || { x: home.x, y: home.y == null ? Math.round(pos().y) : home.y, z: home.z + 3 }
       const dist0 = Math.hypot(door.x - pos().x, door.z - pos().z)
@@ -2865,7 +2925,7 @@ function attach (bot, opts = {}) {
           const night = bot.time && bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500
           let shelterNote = ''
           if (night) { const sr = await impl.build({ blueprint: 'shelter' }, gen); shelterNote = '; 夜里就地临时遮挡: ' + sr.detail }
-          return { ok: false, detail: `回家路断/走不到(距门${Math.round(d)}格): ${go.detail}${shelterNote}` }
+          return fail(`回家路断/走不到(距门${Math.round(d)}格): ${go.detail}${shelterNote}`)
         }
         if (bot.health <= 8 && nearestHostile(12)) { await impl.flee({}, gen) }
       }
@@ -2881,7 +2941,7 @@ function attach (bot, opts = {}) {
         try { await bot.lookAt(doorBlock2.position.offset(0.5, 0.5, 0.5), true); await bot.activateBlock(doorBlock2) } catch {}
       }
       const notes = [`已回家 ${home.x},${home.y},${home.z} 血${Math.round(bot.health)} 饥饿${bot.food}`]
-      const mem = loadMemory(); mem.lastHomeAt = new Date().toISOString(); saveMemory(mem)
+      const mem = loadMemory(); mem.lastHomeAt = new Date().toISOString(); clearGoHomeFailure(mem); saveMemory(mem) // 到家成功, 失败计数清零
       if (a.store !== false) {
         const sr = await impl.store({ allMaterials: true, local: true }, gen)
         notes.push('存仓:' + sr.detail)
@@ -2914,6 +2974,7 @@ function attach (bot, opts = {}) {
           timeOfDay: bot.time ? bot.time.timeOfDay : null,
           emptySlots: typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 99,
           valuable: Object.entries(invMap()).filter(([n]) => /^(diamond|netherite_ingot|emerald|ancient_debris)$/.test(n)).reduce((x, [, c]) => x + c, 0),
+          goHomeFail: loadMemory().goHomeFail,
           hasCamp: findPlaces(loadMemory()).some(x => ['survival_base','base','home'].includes(x.category) && /建成/.test(x.note || '')),
           furnaceDue: furnaceDue(loadMemory()),
           furnaceDist: (() => { const f = furnaceDue(loadMemory()); return f ? Math.hypot(f.x - pos().x, f.z - pos().z) : null })(),
@@ -3018,7 +3079,7 @@ function attach (bot, opts = {}) {
           else if (plan.action === 'collect_log') {
             r = { ok: false, detail: '附近没树' }
             // 砍最近的树种, 不按固定顺序跑远找白桦(重生点深色橡木在眼前却卡2分钟教训)
-            const nearLogs = bot.findBlocks({ matching: b => b && /(_log|_wood)$/.test(b.name), maxDistance: 48, count: 16 })
+            const nearLogs = bot.findBlocks({ matching: b => b && /(_log|_wood)$/.test(b.name), maxDistance: collectSearchRadius('oak_log'), count: 16 })
               .sort((a, b) => a.distanceTo(pos()) - b.distanceTo(pos()))
             const logTypes = [...new Set(nearLogs.map(p => { const b = bot.blockAt(p); return b && b.name }).filter(Boolean))]
             for (const lt of logTypes.slice(0, 3)) {
@@ -4369,7 +4430,10 @@ function attach (bot, opts = {}) {
       const wrap = interruptWrapDecision({ hasHome: h.hasHome, packedForTravel: !!loadMemory().packedForTravel,
         homeDist: h.hasHome ? Math.hypot(h.x - pos().x, h.z - pos().z) : 999,
         isNight: bot.time ? (bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500) : false,
-        valuable: bot.inventory.items().filter(i => /^(diamond|netherite_ingot|emerald|ancient_debris)$/.test(i.name)).reduce((x, i) => x + i.count, 0) }, name)
+        valuable: bot.inventory.items().filter(i => /^(diamond|netherite_ingot|emerald|ancient_debris)$/.test(i.name)).reduce((x, i) => x + i.count, 0),
+        emptySlots: typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 99,
+        cooked: cookedFoodCount(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))),
+        goHomeFail: loadMemory().goHomeFail }, name)
       if (wrap) {
         log(`[skill] 打断收尾: ${wrap.reason}, 先go_home再${name}`)
         queued = { name, args: { ...args, _wrapped: true } }
@@ -4404,9 +4468,13 @@ function attach (bot, opts = {}) {
         if (['collect','mine','fight','hunt','craft','farm'].includes(name) && gen === generation && bot.health > 6) {
           try { await pickupNearbyDrops(gen) } catch {}
         }
+        if (name === 'go_home' && !r.ok && !r.goHomeFailRecorded && !r.cooldown && !/被新技能打断/.test(r.detail || '')) {
+          const mem = loadMemory(); recordGoHomeFailure(mem, args.reason || '回家', r.detail); saveMemory(mem)
+        }
         behaviorLog(r.ok ? '完成' : '失败', name, r.detail)
         return result(name, r.ok, r.detail)
       } catch (e) {
+        if (name === 'go_home') { const mem = loadMemory(); recordGoHomeFailure(mem, args.reason || '回家', '出错: ' + e.message); saveMemory(mem) }
         log(`[skill-error] ${name} ${(e && e.stack || e.message || e).toString().split('\n').slice(0, 3).join(' | ')}`)
         return result(name, false, '出错: ' + e.message)
       } finally {
@@ -4431,4 +4499,5 @@ module.exports = { attach, CATALOG,
   _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
     recordChestInMemory, findChestsForItem, developPlan, digLineClear, digGate, classifyDeath, deathLesson, mergeLesson, combatDecision, mineMethod, orePickable, ORE_PRIORITY, stoneKitPlan, dispatchDecision, skillPriority, chestCategory, CHEST_CATEGORIES, cookedFoodCount, foodReserveStatus, travelGate, homeStatus, buildGate, protectedSpots, nearHome, mineSitePlan, isProtectedPos, isManMadeBlock, isNaturalDigBlock, mineSupplyGate, mineEntrancePlan, ensureMineRegistry, mineFinishReason, furnaceRecord, furnaceDue, upsertFurnace, chestLootPlan, armorScore, armorPlan, PLACE_CATEGORIES, placeCategoryOf, recordPlace, findPlaces, recordRoute, findRoute, routeGate, woolForBed, cleanChatText,
     migrateHome, homeLoopDecision, houseMaterialGate, houseSiteCheck, houseCompleteness, shelterGate, skillTimeoutMs, interruptWrapDecision, HOUSE_NEEDS,
+    goHomeReasonKey, goHomeCooldown, recordGoHomeFailure, clearGoHomeFailure, valuableHomeReason, collectSearchRadius, GO_HOME_COOLDOWN_MS, VALUABLE_HOME_MIN,
     modeDecision, smoothLookStep, lookAngles, wrapAngle, sprintDecision, followOffset, followStandPoint, CRITICAL_SKILLS } }

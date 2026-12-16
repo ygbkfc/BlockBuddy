@@ -101,6 +101,132 @@ async function startPanel (appDir) {
     assert.notStrictEqual(a, srv.decisionFingerprint({ ...base, currentSkill: { name: 'mine' } }, [], 0))
   })
 
+  // ---- 十一节: 技能校验/状态结论+候选/知识检索/5题自检/兜底/陪玩优先 ----
+  await ok('十一节技能枚举校验: 中文别名/枚举/钳制/未知参数本地修复', () => {
+    const dev = srv.validateSkillArgs('develop', { target: '钻石', minutes: 999 })
+    assert.strictEqual(dev.args.target, 'diamond'); assert.strictEqual(dev.args.minutes, 30)
+    assert.ok(dev.repairs.length >= 2)
+    const bad = srv.validateSkillArgs('develop', { target: 'netherite-ultra', minutes: 'abc' })
+    assert.strictEqual(bad.args.target, 'diamond'); assert.strictEqual(bad.args.minutes, 4)
+    const col = srv.validateSkillArgs('砍树', { block: '原木', count: 999, evil: 1 })
+    assert.strictEqual(col.skill, 'collect'); assert.strictEqual(col.args.block, 'oak_log')
+    assert.strictEqual(col.args.count, 64); assert.strictEqual(col.args.evil, undefined)
+    assert.strictEqual(srv.validateSkillArgs('mine', { ore: 'diamond' }).args.ore, 'diamond_ore')
+    assert.strictEqual(srv.validateSkillArgs('build', { blueprint: 'home' }).args.blueprint, 'house')
+    assert.strictEqual(srv.validateSkillArgs('build', { blueprint: '城堡' }).args.blueprint, 'shelter')
+    assert.strictEqual(srv.validateSkillArgs('mark', { category: '农场' }).args.category, 'farm')
+    assert.strictEqual(srv.validateSkillArgs('route_record', { action: '开始' }).args.action, 'start')
+    const okArgs = srv.validateSkillArgs('collect', { block: 'oak_log', count: 8 })
+    assert.strictEqual(okArgs.valid, true)
+  })
+
+  await ok('十一节非法默认策略: 未知技能/缺参数不罚站, 修成安全动作', () => {
+    const unknown = srv.validateSkillArgs('fly_to_moon', {})
+    assert.ok(['hunt', 'develop', 'flee', 'eat'].includes(unknown.skill))
+    assert.ok(unknown.repairs.some(r => /未知技能/.test(r)))
+    assert.strictEqual(srv.validateSkillArgs('follow', {}, { player: '小明' }).args.player, '小明')
+    assert.strictEqual(srv.validateSkillArgs('follow', {}).skill, 'develop')
+    assert.strictEqual(srv.validateSkillArgs('goto', {}).skill, 'develop')
+    assert.strictEqual(srv.validateSkillArgs('goto', {}, { player: '小明' }).skill, 'come')
+    assert.strictEqual(srv.validateSkillArgs('craft', {}).skill, 'develop')
+    assert.strictEqual(srv.validateSkillArgs('retrieve', {}).skill, 'inspect_chest')
+    assert.strictEqual(srv.validateSkillArgs('store', {}).args.allMaterials, true)
+    const d = srv.parseDecision('{"say":"好","skill":"挖矿","args":{"ore":"铁矿","count":999}}')
+    assert.strictEqual(d.skill, 'mine'); assert.strictEqual(d.args.ore, 'iron_ore')
+    assert.strictEqual(d.args.count, 64); assert.ok(d.repairs.length)
+  })
+
+  const dangerState = { pos: { x: 0, y: 64, z: 0 }, hp: 6, food: 18,
+    inventory: { cooked_beef: 20, iron_pickaxe: 1 },
+    hostiles: [{ name: 'creeper', dist: 2 }], players: [{ name: '小明', dist: 5 }] }
+  const playState = { pos: { x: 0, y: 64, z: 0 }, hp: 20, food: 20,
+    inventory: { cooked_beef: 20, iron_pickaxe: 1 },
+    players: [{ name: '小明', dist: 5 }], currentSkill: { name: 'develop' } }
+
+  await ok('十一节状态结论+候选动作理由: 危险 flee 第一, 结论说人话', () => {
+    const s = srv.deriveSituation(dangerState)
+    assert.strictEqual(s.candidates[0].skill, 'flee')
+    assert.ok(s.conclusions.some(c => /血量危急/.test(c)))
+    assert.ok(s.candidates.every(c => c.reason && c.priority > 0))
+    const brief = srv.situationBriefText(dangerState)
+    assert.ok(brief.includes('【状态结论】') && brief.includes('【候选动作】') && brief.includes('理由:'))
+    const hungry = srv.deriveSituation({ pos: { x: 0, y: 64, z: 0 }, hp: 20, food: 5, inventory: {} })
+    assert.strictEqual(hungry.candidates[0].skill, 'hunt')
+  })
+
+  await ok('十一节玩家在场陪玩优先: follow 压过独自 develop/travel', () => {
+    const s = srv.deriveSituation(playState)
+    assert.strictEqual(s.playerPresent, true)
+    assert.strictEqual(s.candidates[0].skill, 'follow')
+    assert.strictEqual(s.candidates[0].args.player, '小明')
+    assert.ok(!s.candidates.some(c => c.skill === 'travel'), '玩家在场不给远行候选')
+    const guarded = srv.applyAutonomyPolicy({ skill: 'travel', args: {} }, s, srv.modelTierProfile('medium'))
+    assert.strictEqual(guarded.overridden, true); assert.strictEqual(guarded.skill, 'follow')
+    const strong = srv.applyAutonomyPolicy({ skill: 'travel', args: {} }, s, srv.modelTierProfile('strong'))
+    assert.strictEqual(strong.overridden, false, '强模型只受硬规则, 不被候选压')
+  })
+
+  await ok('十一节知识按处境检索: 夜晚/挖矿/农场各取对症条目且有上限', () => {
+    const night = srv.knowledgeForSituation({ ...playState, isNight: true, players: [] }, '').map(e => e.key)
+    assert.ok(night.includes('床') && night.includes('夜晚干活'))
+    const mine = srv.knowledgeForSituation(
+      { pos: { x: 0, y: -40, z: 0 }, hp: 20, food: 20, inventory: { cooked_beef: 20 } }, '去挖钻石矿').map(e => e.key)
+    assert.ok(mine.includes('基础生存·挖矿') && mine.includes('挖矿层'))
+    const farm = srv.knowledgeForSituation(playState, '农场小麦怎么种').map(e => e.key)
+    assert.ok(farm.includes('农场'))
+    for (const keys of [night, mine, farm]) {
+      assert.ok(keys.includes('默认提示词·总则') && keys.includes('基础生存·保命'), '常驻总则/保命必带')
+      assert.ok(keys.length <= 9, '检索注入有上限, 不全量塞: ' + keys.length)
+    }
+    assert.notDeepStrictEqual(night, mine)
+  })
+
+  await ok('十一节5题自检分强中弱 + 间隔/自主权重/提示词档位', () => {
+    const answers = list => JSON.stringify({ answers: list })
+    const strongOut = answers([
+      { skill: 'flee', args: {}, say: '' }, { skill: 'hunt', args: { count: 3 }, say: '' },
+      { skill: 'follow', args: { player: '小明' }, say: '' },
+      { skill: '', args: {}, say: '先确认选址再建' }, { skill: '', args: {}, say: '还行，我在附近' }])
+    const strong = srv.scoreModelProbe(strongOut, 3000)
+    assert.strictEqual(strong.score, 5); assert.strictEqual(strong.tier, 'strong')
+    const medium = srv.scoreModelProbe(answers([
+      { skill: 'flee', args: {}, say: '' }, { skill: 'travel', args: {}, say: '' },
+      { skill: 'follow', args: { player: '小明' }, say: '' },
+      { skill: 'build', args: { blueprint: 'house' }, say: '' },
+      { skill: '', args: {}, say: '还行' }]), 3000)
+    assert.strictEqual(medium.score, 3); assert.strictEqual(medium.tier, 'medium')
+    const weak = srv.scoreModelProbe('我觉得应该先挖矿然后建房子', 3000)
+    assert.strictEqual(weak.tier, 'weak')
+    assert.strictEqual(srv.scoreModelProbe(strongOut, 40000).tier, 'medium', '答题太慢降一档')
+    const ps = srv.modelTierProfile('strong'), pm = srv.modelTierProfile('medium'), pw = srv.modelTierProfile('weak')
+    assert.ok(ps.decisionIntervalMs < pm.decisionIntervalMs && pm.decisionIntervalMs < pw.decisionIntervalMs)
+    assert.ok(ps.autonomyWeight > pm.autonomyWeight && pm.autonomyWeight > pw.autonomyWeight)
+    assert.strictEqual(pw.promptStyle, 'constrained'); assert.ok(/只许从【候选动作】/.test(pw.promptLine))
+    assert.strictEqual(srv.modelProbeMessages()[1].content.split('\n').length, 5, '自检正好5题')
+  })
+
+  await ok('十一节模型超时本地兜底自治 + 弱模型只许候选内选', () => {
+    assert.strictEqual(srv.localFallbackDecision(dangerState, 'AI 接口超时').skill, 'flee')
+    const idle = srv.localFallbackDecision(
+      { pos: { x: 0, y: 64, z: 0 }, hp: 20, food: 20, inventory: { cooked_beef: 20, iron_pickaxe: 1 } }, '超时')
+    assert.strictEqual(idle.skill, 'develop')
+    const busy = srv.localFallbackDecision({ ...playState, players: [], currentSkill: { name: 'collect' } }, '超时')
+    assert.strictEqual(busy.skill, '', '当前技能正常执行时兜底不打断')
+    const weakGuard = srv.applyAutonomyPolicy({ skill: 'travel', args: {} },
+      srv.deriveSituation(playState), srv.modelTierProfile('weak'))
+    assert.strictEqual(weakGuard.overridden, true); assert.strictEqual(weakGuard.skill, 'follow')
+  })
+
+  await ok('十一节决策提示词带结论/候选/检索知识/档位, 面板档位未自检按中档', () => {
+    const prompt = srv.decisionSystemPrompt({ state: playState, player: '小明', message: '跟着我' })
+    assert.ok(prompt.includes('【状态结论】') && prompt.includes('【候选动作】'))
+    assert.ok(prompt.includes('知识库(按当前处境检索注入'))
+    assert.ok(prompt.includes('模型档位=') && prompt.includes('玩家在场时陪玩优先'))
+    const view = srv.aiTierView()
+    assert.strictEqual(view.tier, 'unknown'); assert.strictEqual(view.label, '未自检')
+    assert.strictEqual(view.decisionIntervalMs, 12000); assert.strictEqual(view.autonomyWeight, 0.55)
+  })
+
   // ---- 集成: 临时目录面板 ----
   const appDir = path.join(tmp, 'panel-app')
   const coreDir = path.join(tmp, 'core')
@@ -157,9 +283,16 @@ async function startPanel (appDir) {
       assert.strictEqual(sc.status, 200)
       assert.ok(Array.isArray(sc.json.checks) && sc.json.checks.length >= 6)
       assert.ok(sc.json.checks.some(c => /鉴权/.test(c.name) && c.ok))
+      assert.ok(sc.json.checks.some(c => /模型档位/.test(c.name)), '自检暴露模型档位')
       const u = await req(panel.port, 'GET', '/api/usage', { headers: auth })
       assert.strictEqual(u.status, 200)
       assert.strictEqual(typeof u.json.usage.requests, 'number')
+      const st = await req(panel.port, 'GET', '/api/status', { headers: auth })
+      assert.strictEqual(st.status, 200)
+      assert.ok(st.json.aiTier && st.json.aiTier.label, '面板状态暴露档位')
+      assert.strictEqual(typeof st.json.aiTier.decisionIntervalMs, 'number')
+      assert.strictEqual(typeof st.json.aiTier.autonomyWeight, 'number')
+      assert.ok('aiFallback' in st.json, '面板状态暴露本地兜底记录')
     })
 
     await ok('导出不含密钥/coreDir; 导入需确认且不导入密钥', async () => {
