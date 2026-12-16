@@ -281,7 +281,7 @@
               <StackPanel>
                 <StackPanel Orientation="Horizontal">
                   <Ellipse x:Name="SideDot" Width="8" Height="8" Fill="#8A8D7E" VerticalAlignment="Center"/>
-                  <TextBlock x:Name="SideStatus" Text="机器人：没运行" FontSize="12.5" Foreground="#D8DBCE" Margin="7,0,0,0"/>
+                  <TextBlock x:Name="SideStatus" Text="运行状态：没运行" FontSize="12.5" Foreground="#D8DBCE" Margin="7,0,0,0"/>
                 </StackPanel>
                 <TextBlock x:Name="SidePos" Text="位置：-" FontSize="12" Foreground="#9AA08F" Margin="15,5,0,0"/>
                 <TextBlock Text="v1.3 · Blockbox 家族" FontSize="11.5" Foreground="#7C8172" Margin="15,10,0,0"/>
@@ -664,6 +664,10 @@
             </Border>
             <TextBlock Style="{StaticResource Note}" Margin="104,16,0,0"
               Text="AI 只走云端 API，不在本机运行模型，手机电脑都不用跑大模型。费用按服务商用量算；怕花钱就关掉 AI 大脑，基础模式照样能生存陪玩，只是聊天笨一点。"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="隐私说明" Margin="104,22,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="104,8,0,10"/>
+            <TextBlock Style="{StaticResource Note}" Margin="104,0,0,0" LineHeight="21"
+              Text="本软件没有遥测、没有统计、不会偷偷上传。联网只有两件事：进你填的服务器、和你启用 AI 后连你选的 AI 服务商。&#10;没填密钥或没启用 AI：完全不连 AI 服务商，基础模式离线也能玩。&#10;启用 AI 后会发给服务商的：玩家聊天、机器人状态摘要（位置/血量/背包等）、相关记忆摘要，只用来做决策和回话。&#10;不发的：服务器地址、存档、日志文件、电脑里的其他文件。密钥只在请求头里发给你选的服务商验证身份，不写进聊天内容，也不发给任何其他人。&#10;密钥、地址、记忆、日志只存在这台电脑，不进仓库、不进发布包。"/>
           </StackPanel>
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="说明"/>
@@ -703,9 +707,9 @@
               <Grid><TextBlock Text="知识要点"/><TextBlock x:Name="MemCntKnowledge" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
             </Button>
             <TextBlock Style="{StaticResource Note}" Margin="2,18,0,0"
-              Text="它自己学到的会默默记在这里，不会汇报。你可以看、改、删，也可以手动给它加一条。"/>
+              Text="玩家说的原话进聊天日志；重要的（名字、喜好规矩、计划、地点）会提炼进这里的长期记忆。它自己学到的默默记、不汇报，你可以看、改、删，也可以手动加一条。"/>
             <TextBlock Style="{StaticResource Note}" Margin="2,10,0,0"
-              Text="记忆存在机器人核心目录，重启不丢；清聊天日志不会动记忆。"/>
+              Text="清空聊天日志不会删记忆；在这里删掉一条，它就真忘掉，AI 决策也不再带这条。记忆重启不丢。"/>
           </StackPanel>
 
           <Grid Grid.Column="2">
@@ -759,7 +763,7 @@
         <Grid Grid.Row="1" x:Name="PageLog" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
           <Grid Margin="0,0,0,12">
-            <TextBlock Style="{StaticResource RowLbl}" Text="最近的游戏聊天和机器人日志，3 秒刷新一次"/>
+            <TextBlock Style="{StaticResource RowLbl}" Text="玩家原话和机器人日志在这里，3 秒刷新；重要内容提炼进记忆页，清空日志不删记忆"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
               <Button x:Name="BtnClearLog" Style="{StaticResource SmallBtn}" Content="清空日志" Margin="0,0,10,0"/>
               <Button x:Name="BtnCopyLog" Style="{StaticResource SmallBtn}" Content="复制日志" Margin="0"/>
