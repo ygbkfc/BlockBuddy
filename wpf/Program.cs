@@ -1238,7 +1238,7 @@ namespace BlockBuddy
                     { if (e.Data != null) try { File.AppendAllText(logFile, "[stderr] " + e.Data + "\n"); } catch { } };
                     botProc.BeginOutputReadLine(); botProc.BeginErrorReadLine();
                     AppendLog("软件启动机器人 " + S("botName"));
-                    Msg("机器人启动中，看状态是否进服");
+                    Msg("机器人启动中，等运行状态变成已进服");
                 }
                 catch (Exception ex) { Msg("启动失败: " + ex.Message); }
             });
@@ -1293,10 +1293,10 @@ namespace BlockBuddy
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     Dictionary<string, object> body = new Dictionary<string, object>();
                     body["model"] = S("aiModel"); body["max_tokens"] = 100;
-                    string memSum = MemorySummary();
+                    // 隐私: 测试接口只发一句固定话, 不带记忆/聊天/状态等任何个人数据
                     body["messages"] = new object[] {
                         new Dictionary<string, object> { { "role", "system" },
-                            { "content", "你是 Minecraft 陪玩机器人 BlockBuddy。" + (memSum == "" ? "" : "你的长期记忆: " + memSum) } },
+                            { "content", "你是 Minecraft 陪玩机器人 BlockBuddy。" } },
                         new Dictionary<string, object> {
                         { "role", "user" }, { "content", "用一句话介绍你自己，你是 Minecraft 陪玩机器人。" } } };
                     byte[] data = Encoding.UTF8.GetBytes(js.Serialize(body));
@@ -1905,8 +1905,9 @@ namespace BlockBuddy
                 }
             }
             catch { }
+            if (!running) { pos = "-"; hp = "-"; food = "-"; }
             string stateText = running ? (spawned ? "已进服" : "启动中") : "没运行";
-            string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "AI 大脑已启用" : "基础模式（没填云端 API 密钥也能玩）";
+            string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "云端 AI 已启用" : "基础模式（没填云端 API 密钥也能玩）";
             F<TextBlock>("TopStatus").Text = stateText;
             Color dotColor = !running ? Color.FromRgb(0x8A, 0x8D, 0x7E)
                 : spawned ? Color.FromRgb(0x4C, 0x8C, 0x3A) : Color.FromRgb(0xC0, 0x39, 0x2B);
@@ -1919,10 +1920,10 @@ namespace BlockBuddy
             string host = S("serverHost");
             F<TextBlock>("LaunchSub").Text = running ? ("机器人" + stateText + " · " + S("botName"))
                 : host == "" ? "未填服务器地址" : (S("botName") + " → " + host + ":" + S("serverPort"));
-            F<TextBlock>("SideStatus").Text = "机器人：" + stateText;
+            F<TextBlock>("SideStatus").Text = "运行状态：" + stateText;
             F<TextBlock>("SidePos").Text = "位置：" + pos;
             F<TextBlock>("StatText").Text =
-                "在线：" + stateText + "\n大脑：" + aiMode +
+                "运行状态：" + stateText + "\n大脑模式：" + aiMode +
                 "\n位置：" + pos + "    血量/饥饿：" + hp + " / " + food +
                 "\n当前计划：" + (plan == "" ? "-" : plan) +
                 "\n背包由机器人核心管理，游戏里问它“你有什么”查看。";
