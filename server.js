@@ -145,25 +145,96 @@ function personalityText () {
   return (PERSONALITIES[settings.personality] || PERSONALITIES.playful) +
     (settings.personalityCustom ? ' 玩家自定义: ' + settings.personalityCustom : '')
 }
-async function aiReply (player, message) {
+// ---- 分层架构(学豆包直播/Mindcraft): 云端 AI 只做高层决策, 本地技能库连续执行 ----
+// 技能目录与 core/skills.js 的 CATALOG 保持一致; AI 输出 {"say":"...","skill":"collect","args":{...}}
+const SKILL_CATALOG = [
+  'follow{player}跟随', 'come{player}走到玩家身边', 'goto{x,y,z}寻路', 'collect{block,count}收集方块',
+  'mine{ore,count}挖矿', 'craft{item,count}合成', 'fight{}打怪', 'flee{}逃跑', 'eat{}吃东西',
+  'sleep{}找床睡觉', 'build{blueprint:"shelter"}搭临时小屋', 'wander{}探索', 'idle{}待机', 'stop{}停下'
+].join('; ')
+const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'wander', 'idle', 'stop'])
+let lastSkillResults = [] // 执行结果反馈给下一次决策
+function structuredState () {
+  // 优先用机器人核心每5秒输出的结构化 [state] {...}; 没有就退回心跳拼凑
+  const lines = tailFile(state.logFile, 600)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = lines[i].match(/\[state\]\s*(\{.*\})/)
+    if (m) { try { return JSON.parse(m[1]) } catch {} }
+  }
   const st = parseStatus()
-  const sys = `你是 Minecraft 陪玩机器人 ${settings.botName}。性格: ${personalityText()}
-规矩: 保命第一; 没定固定家地点不建房; 求助直接喊玩家名字或问“谁有……”; 不破坏建筑、不拿别人东西、不攻击玩家。
-你只能聊天和下达白名单动作。回复用中文, 一两句话, 像真玩家。需要动作时在最后一行写 ACTION: follow|come|stop|survival|goto x z 之一, 不需要就不写。
-你的状态: 位置 ${st.pos ? st.pos.join(',') : '未知'}, 血量 ${st.hp ?? '未知'}, 饥饿 ${st.food ?? '未知'}, 标记地点 ${settings.behavior.markX},${settings.behavior.markZ}。`
+  return { pos: st.pos, hp: st.hp, food: st.food, mode: st.mode, note: '核心未输出结构化状态, 只有心跳' }
+}
+function collectSkillResults () {
+  const lines = tailFile(state.logFile, 200)
+  const out = []
+  for (const l of lines) {
+    const m = l.match(/\[skill-result\]\s*(\{.*\})/)
+    if (m) { try { out.push(JSON.parse(m[1])) } catch {} }
+  }
+  lastSkillResults = out.slice(-5)
+  return lastSkillResults
+}
+function parseDecision (out) {
+  const m = out.match(/\{[\s\S]*\}/)
+  if (m) {
+    try {
+      const d = JSON.parse(m[0])
+      return {
+        reply: String(d.say || '').slice(0, 180),
+        skill: SKILL_NAMES.has(d.skill) ? d.skill : '',
+        args: (d.args && typeof d.args === 'object') ? d.args : {}
+      }
+    } catch {}
+  }
+  return { reply: out.replace(/\s+/g, ' ').slice(0, 180), skill: '', args: {} }
+}
+function dispatchSkill (skill, args) {
+  if (!skill) return
+  sendCommand(`skill ${skill} ${JSON.stringify(args || {})}`)
+}
+function decisionSystemPrompt () {
+  return `你是 Minecraft 陪玩机器人 ${settings.botName}。性格: ${personalityText()}
+规矩: 保命第一(血低/夜晚怪多先 flee/eat/sleep); 没定固定家地点不建房(build 只搭临时遮挡); 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。
+你只做高层决策: 从技能库选一个技能, 本地会连续执行, 你不用管走路细节。技能库: ${SKILL_CATALOG}。
+只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","args":{}}。标记地点 ${settings.behavior.markX},${settings.behavior.markZ} 先不去。`
+}
+async function aiReply (player, message) {
+  const sys = decisionSystemPrompt() +
+    `\n你的结构化状态: ${JSON.stringify(structuredState())}\n最近技能结果: ${JSON.stringify(collectSkillResults())}`
   const out = await aiChat([
     { role: 'system', content: sys },
     { role: 'user', content: `玩家 ${player} 说: ${message}` }
   ])
-  const lines = out.split('\n').filter(Boolean)
-  let action = ''
-  const kept = []
-  for (const l of lines) {
-    const m = l.match(/^ACTION:\s*(follow|come|stop|survival|goto\s+-?\d+\s+-?\d+)\s*$/i)
-    if (m) action = m[1].toLowerCase(); else kept.push(l)
-  }
-  return { reply: kept.join(' ').slice(0, 180), action }
+  const d = parseDecision(out)
+  return { reply: d.reply, action: d.skill, args: d.args }
 }
+// 周期决策: 每 8 秒看一次结构化状态选技能; AI 思考期间本地技能照常执行, 身体不停。
+// 同一技能 20 秒内不重复下发(本地还在执行), 避免打断连续动作。
+let deciding = false, lastDispatch = { skill: '', at: 0 }
+setInterval(async () => {
+  if (deciding || !state.botProc || !settings.aiEnabled || !settings.aiApiKey) return
+  const st = parseStatus()
+  if (!st.spawned) return
+  deciding = true
+  try {
+    const sys = decisionSystemPrompt() +
+      `\n你的结构化状态: ${JSON.stringify(structuredState())}\n最近技能结果: ${JSON.stringify(collectSkillResults())}` +
+      `\n根据状态决定下一步: 饿了 eat, 夜晚 sleep, 有怪 fight/flee, 缺材料 collect/mine/craft, 没事 wander 或跟随玩家。正在执行的技能没出问题就 skill 留空别打断。`
+    const out = await aiChat([
+      { role: 'system', content: sys },
+      { role: 'user', content: '现在该做什么? 只输出 JSON。' }
+    ], 15000)
+    const d = parseDecision(out)
+    if (d.reply && structuredState().players && structuredState().players.length) sendCommand('say ' + d.reply)
+    if (d.skill && !(d.skill === lastDispatch.skill && Date.now() - lastDispatch.at < 20000)) {
+      dispatchSkill(d.skill, d.args)
+      lastDispatch = { skill: d.skill, at: Date.now() }
+      appendLog(`AI 决策技能: ${d.skill} ${JSON.stringify(d.args)}`)
+    }
+  } catch (e) {
+    appendLog('AI 周期决策失败, 本地技能继续执行: ' + e.message)
+  } finally { deciding = false }
+}, 8000)
 // 监听游戏聊天 -> 云端 AI 回复 (基础生存逻辑已处理指令, AI 只补聊天/计划理解, 防刷屏冷却)
 let chatOffset = 0, lastAiAt = 0
 setInterval(async () => {
@@ -186,13 +257,13 @@ setInterval(async () => {
     if (!addressed || Date.now() - lastAiAt < cooldown) continue
     lastAiAt = Date.now()
     try {
-      const { reply, action } = await aiReply(m[1], msg)
+      const { reply, action, args } = await aiReply(m[1], msg)
       if (reply) sendCommand('say ' + reply)
-      if (action === 'follow') sendCommand('follow ' + m[1])
-      else if (action === 'come') sendCommand('come ' + m[1])
-      else if (action === 'stop') sendCommand('stop')
-      else if (action === 'survival') sendCommand('survival')
-      else if (action.startsWith('goto')) { const [, x, z] = action.split(/\s+/); sendCommand(`travel ${x} ${z}`) }
+      if (action) { // AI 只选技能, 本地技能库连续执行
+        if ((action === 'follow' || action === 'come') && !args.player) args.player = m[1]
+        dispatchSkill(action, args)
+        lastDispatch = { skill: action, at: Date.now() }
+      }
       state.aiLog.push({ at: new Date().toISOString(), player: m[1], msg, reply, action })
     } catch (e) {
       appendLog('云端 AI 回复失败, 退回基础模式: ' + e.message)
@@ -304,7 +375,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/command' && req.method === 'POST') {
       const { command } = await readBody(req)
-      const allowed = /^(say .+|follow \S+|come \S+|stop|survival|jump|status|needs|travel -?\d+ -?\d+|goto -?\d+ -?\d+ -?\d+)$/
+      const allowed = /^(say .+|follow \S+|come \S+|stop|survival|jump|status|needs|travel -?\d+ -?\d+|goto -?\d+ -?\d+ -?\d+|skill (follow|come|goto|collect|mine|craft|fight|flee|eat|sleep|build|wander|idle|stop) \{.*\})$/
+
       if (!allowed.test(command || '')) return json(res, 400, { ok: false, error: '指令不在白名单' })
       if (!state.botProc) return json(res, 400, { ok: false, error: '机器人没运行, 先启动' })
       sendCommand(command)
