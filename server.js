@@ -22,7 +22,7 @@ fs.mkdirSync(SKIN_DIR, { recursive: true })
 const DEFAULTS = {
   serverHost: '', serverPort: 25565, serverVersion: '26.4',
   useViaProxy: true, viaProxyPort: 25568,
-  botName: 'Muse', ownerName: '',
+  botName: 'BlockBuddy', ownerName: '',
   coreDir: 'D:\\ygb13\\Documents\\work\\muse-bot',
   aiEnabled: false, aiBaseUrl: 'https://api.openai.com/v1', aiApiKey: '', aiModel: 'gpt-4o-mini',
   personality: 'playful', personalityCustom: '',
@@ -44,7 +44,10 @@ const PERSONALITIES = {
 function loadSettings () {
   try {
     const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))
-    return { ...DEFAULTS, ...raw, behavior: { ...DEFAULTS.behavior, ...(raw.behavior || {}) } }
+    const s = { ...DEFAULTS, ...raw, behavior: { ...DEFAULTS.behavior, ...(raw.behavior || {}) } }
+    // 旧版默认机器人名 Muse 迁移为软件名 BlockBuddy, 其他自定义名不动
+    if (!s.botName || /^muse$/i.test(String(s.botName).trim())) s.botName = 'BlockBuddy'
+    return s
   } catch { return JSON.parse(JSON.stringify(DEFAULTS)) }
 }
 function saveSettings (s) { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(s, null, 2)) }
@@ -287,7 +290,7 @@ function startBot (cb) {
         ...process.env,
         MC_HOST: settings.useViaProxy ? '127.0.0.1' : settings.serverHost,
         MC_PORT: String(settings.useViaProxy ? settings.viaProxyPort : settings.serverPort),
-        MC_VERSION: '26.1', MC_USERNAME: settings.botName || 'Muse',
+        MC_VERSION: '26.1', MC_USERNAME: settings.botName || 'BlockBuddy',
         MC_CMD_FILE: state.cmdFile, MC_LOG_FILE: state.logFile
       }
       if (settings.ownerName) env.MC_OWNER = settings.ownerName
