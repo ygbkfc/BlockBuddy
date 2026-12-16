@@ -1594,7 +1594,18 @@ namespace BlockBuddy
                     string body = DStr(p, "x") + ", " + DStr(p, "z");
                     if (DStr(p, "note") != "") body += "；" + DStr(p, "note");
                     list.Add(new MemEntry { Cat = cat, Source = "places", Index = i,
-                        Title = name, Body = body, Meta = MemDate(DStr(p, "at")) });
+                        Title = name, Body = body, Meta = (DStr(p, "category") != "" ? DStr(p, "category") + " " : "") + MemDate(DStr(p, "at")) });
+                }
+                ArrayList routes = DocArr(memDoc, "routes");
+                for (int i = 0; i < routes.Count; i++)
+                {
+                    Dictionary<string, object> r = routes[i] as Dictionary<string, object>;
+                    if (r == null) continue;
+                    ArrayList wps = r.ContainsKey("waypoints") ? r["waypoints"] as ArrayList : null;
+                    list.Add(new MemEntry { Cat = cat, Source = "routes", Index = i,
+                        Title = "路线:" + DStr(r, "name"),
+                        Body = (wps == null ? 0 : wps.Count) + "个路径点",
+                        Meta = "route 复走 " + MemDate(DStr(r, "at")) });
                 }
                 object mv;
                 if (!hasMark && memDoc.TryGetValue("markedLocation", out mv) && mv is Dictionary<string, object>)
@@ -1652,7 +1663,7 @@ namespace BlockBuddy
         string[] MemCatMeta(string cat)
         {
             // 标题, 说明, 标题框标签, 内容框标签
-            if (cat == "places") return new string[] { "地点", "家、标记地和记住的位置，内容填「X, Z；备注」", "地点名", "坐标 / 备注" };
+            if (cat == "places") return new string[] { "地点", "家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门/路线，内容填「X, Z；备注」", "地点名（如生电基地）", "坐标 / 备注" };
             if (cat == "lessons") return new string[] { "经验教训", "死过、卡过、学乖了的事情，新的在前", "标题（可空）", "教训内容" };
             if (cat == "plans") return new string[] { "计划", "玩家说过的计划和它自己的打算，新的在前", "谁的计划", "计划内容" };
             if (cat == "knowledge") return new string[] { "知识要点", "MC 小知识和玩家教它的东西", "知识点", "要点内容" };
@@ -1769,6 +1780,7 @@ namespace BlockBuddy
                 if (title == "") { MemSay("先填地点名"); return; }
                 if (!ParsePlaceBody(body, out x, out z, out note)) { MemSay("坐标格式不对，填「X, Z；备注」"); return; }
                 Dictionary<string, object> p = NewMemObj("name", title, "note", note, "at", NowIso());
+                p["category"] = PlaceCategory(title, note);
                 p["x"] = ToInt(x, 0); p["z"] = ToInt(z, 0);
                 DocArr(memDoc, "places").Add(p);
             }
@@ -1815,7 +1827,7 @@ namespace BlockBuddy
                 if (e.Source == "places")
                 {
                     Dictionary<string, object> p = DocArr(memDoc, "places")[e.Index] as Dictionary<string, object>;
-                    if (p != null) { p["name"] = title; p["x"] = ToInt(x, 0); p["z"] = ToInt(z, 0); p["note"] = note; }
+                    if (p != null) { p["name"] = title; p["category"] = PlaceCategory(title, note); p["x"] = ToInt(x, 0); p["z"] = ToInt(z, 0); p["note"] = note; }
                 }
                 else if (e.Source == "markedLocation")
                 {
@@ -1854,6 +1866,21 @@ namespace BlockBuddy
             }
             WriteJsonDoc(MemFile(), memDoc);
             RefreshMemory(); MemSay("已保存");
+        }
+
+        string PlaceCategory(string title, string note)
+        {
+            string t = (title ?? "") + " " + (note ?? "");
+            if (t.Contains("生电")) return "tech_base";
+            if (t.Contains("生存基地")) return "survival_base";
+            if (t.Contains("刷怪塔")) return "mob_farm";
+            if (t.Contains("农场")) return "farm";
+            if (t.Contains("矿洞")) return "mine";
+            if (t.Contains("村庄")) return "village";
+            if (t.Contains("传送门")) return "portal";
+            if ((title ?? "").Trim() == "家") return "home";
+            if (t.Contains("基地")) return "base";
+            return "other";
         }
 
         void DeleteMemory()
@@ -1905,7 +1932,7 @@ namespace BlockBuddy
                 foreach (object o in places)
                 {
                     Dictionary<string, object> p = o as Dictionary<string, object>;
-                    if (p != null) parts.Add("地点" + DStr(p, "name") + "在" + DStr(p, "x") + "," + DStr(p, "z"));
+                    if (p != null) parts.Add("地点" + DStr(p, "name") + "(" + DStr(p, "category") + ")在" + DStr(p, "x") + "," + DStr(p, "z"));
                 }
                 object mv;
                 if (mem.TryGetValue("markedLocation", out mv) && mv is Dictionary<string, object>)

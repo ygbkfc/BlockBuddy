@@ -119,30 +119,39 @@ function parseStatus () {
 }
 
 // ---------- AI 大脑 ----------
-async function aiChat (messages, timeoutMs = 20000) {
+async function aiChat (messages, timeoutMs = 30000) {
   if (!settings.aiApiKey) throw new Error('还没填云端 AI 密钥, 现在是基础模式')
   const base = (settings.aiBaseUrl || '').replace(/\/+$/, '')
   if (!/^https?:\/\//.test(base)) throw new Error('AI 接口地址不对, 要以 http:// 或 https:// 开头')
   if (/^https?:\/\/(localhost|127\.|\[::1\]|0\.0\.0\.0)/i.test(base)) throw new Error('不支持本地运行 AI: 接口地址不能是本机地址, 请选云端服务商')
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
-  try {
-    const res = await fetch(base + '/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + settings.aiApiKey },
-      body: JSON.stringify({ model: settings.aiModel, messages, temperature: 0.8, max_tokens: 300 }),
-      signal: ctrl.signal
-    })
-    const text = await res.text()
-    if (!res.ok) throw new Error(`AI 接口返回 ${res.status}: ${text.slice(0, 160)}`)
-    const data = JSON.parse(text)
-    const out = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content
-    if (!out) throw new Error('AI 接口没返回内容, 检查模型名对不对')
-    return out.trim()
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error('AI 接口超时, 检查地址和网络')
-    throw new Error('AI 接口连不上: ' + e.message)
-  } finally { clearTimeout(timer) }
+  // glm-4.7-flash 是推理模型: 429限流退避重试, content可能为空(推理占满)要给足max_tokens并兜底reasoning_content
+  let lastErr = null
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, [2000, 5000, 10000][attempt - 1]))
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    try {
+      const res = await fetch(base + '/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + settings.aiApiKey },
+        body: JSON.stringify({ model: settings.aiModel, messages, temperature: 0.8, max_tokens: 1200 }),
+        signal: ctrl.signal
+      })
+      const text = await res.text()
+      if (res.status === 429 || res.status >= 500) { lastErr = new Error(`AI 接口限流/繁忙 ${res.status}, 退避重试`); continue }
+      if (!res.ok) throw new Error(`AI 接口返回 ${res.status}: ${text.slice(0, 160)}`)
+      const data = JSON.parse(text)
+      const msg = data.choices && data.choices[0] && data.choices[0].message
+      const out = msg && (msg.content || msg.reasoning_content)
+      if (!out || !String(out).trim()) { lastErr = new Error('AI 回复为空, 重试'); continue }
+      return String(out).trim()
+    } catch (e) {
+      if (e.name === 'AbortError') { lastErr = new Error('AI 接口超时, 重试'); continue }
+      if (/AI 接口返回/.test(e.message)) throw e
+      lastErr = new Error('AI 接口连不上: ' + e.message)
+    } finally { clearTimeout(timer) }
+  }
+  throw lastErr || new Error('AI 接口无回复')
 }
 function personalityText () {
   return (PERSONALITIES[settings.personality] || PERSONALITIES.playful) +
@@ -170,7 +179,7 @@ function memoryEntries () {
   ]
   const places = arr('places').map((p, i) => ({
     source: 'places', index: i, title: p.name || '',
-    body: `${p.x}, ${p.z}` + (p.note ? '；' + p.note : ''), meta: (p.at || '').slice(0, 10)
+    body: `${p.x}, ${p.z}` + (p.note ? '；' + p.note : ''), meta: (p.category || '地点') + ' ' + (p.at || '').slice(0, 10)
   }))
   if (mem.markedLocation && !places.some(p => p.title === '标记地点')) {
     const m = mem.markedLocation
@@ -179,6 +188,10 @@ function memoryEntries () {
   const b = settings.behavior || {}
   if (b.homeX !== '' && b.homeX != null && b.homeZ !== '' && b.homeZ != null && !places.some(p => p.title === '家')) {
     places.push({ source: 'home', index: -1, title: '家', body: `${b.homeX}, ${b.homeZ}`, meta: '固定家地点' })
+  }
+  for (const [i, r] of arr('routes').entries()) {
+    places.push({ source: 'routes', index: i, title: '路线:' + (r.name || ''),
+      body: `${(r.waypoints || []).length}个路径点`, meta: 'route 复走 ' + (r.at || '').slice(0, 10) })
   }
   const rev = (k, titleOf) => arr(k).map((e, i) => ({ e, i })).reverse()
     .map(({ e, i }) => ({ source: k, index: i, title: titleOf(e), body: e.text || '', meta: ((e.from && k === 'lessons') ? e.from + ' · ' : '') + (e.at || '').slice(0, 10) }))
@@ -201,7 +214,8 @@ function memorySummary () {
     const arr = k => Array.isArray(mem[k]) ? mem[k] : []
     const parts = []
     for (const n of arr('playerNotes')) if (n.note) parts.push(`玩家${n.name}: ${String(n.note).slice(0, 60)}`)
-    for (const p of arr('places')) parts.push(`地点${p.name}在${p.x},${p.z}`)
+    for (const p of arr('places')) parts.push(`地点${p.name}(${p.category || '地点'})在${p.x},${p.z}`)
+    for (const r of arr('routes')) parts.push(`路线${r.name}有${(r.waypoints || []).length}个路径点(route复走)`)
     for (const c of arr('chests')) {
       const inside = Object.entries(c.items || {}).map(([n, n2]) => `${n}x${n2}`).join(',')
       parts.push(`自己的临时储物箱在${c.x},${c.y},${c.z}, 里面有${inside || '空'}(retrieve 取)`)
@@ -237,16 +251,34 @@ function extractMemory (player, msg) {
       if (!arr('knownPlayers').includes(player)) { arr('knownPlayers').push(player); changed = true }
     }
     const coord = text.match(/(-?\d{2,})\s*[,， ]\s*(-?\d{2,})/)
-    if (coord && /家|标记|地点|安家|基地|矿洞|村庄/.test(text)) {
-      const name = /矿洞/.test(text) ? '矿洞' : /村庄/.test(text) ? '村庄' : /基地/.test(text) ? '基地' : '标记地点'
+    if (coord && /家|标记|地点|安家|基地|矿洞|村庄|农场|刷怪塔|传送门/.test(text)) {
+      const cats = [['生电基地', 'tech_base'], ['生存基地', 'survival_base'], ['刷怪塔', 'mob_farm'],
+        ['农场', 'farm'], ['矿洞', 'mine'], ['村庄', 'village'], ['传送门', 'portal'], ['基地', 'base']]
+      const hit = cats.find(([n]) => text.includes(n))
+      const name = hit ? hit[0] : /家/.test(text) ? '家' : '标记地点'
+      const category = hit ? hit[1] : name === '家' ? 'home' : 'marked'
       const places = arr('places')
-      if (!places.some(p => p.name === name && p.x === Number(coord[1]) && p.z === Number(coord[2]))) {
-        places.push({ name, x: Number(coord[1]), z: Number(coord[2]), note: text.slice(0, 60), at: now })
-        changed = true
-      }
+      const old = places.find(p => p.name === name && p.category === category)
+      if (old) { old.x = Number(coord[1]); old.z = Number(coord[2]); old.note = text.slice(0, 60); old.at = now }
+      else places.push({ name, category, x: Number(coord[1]), z: Number(coord[2]), note: text.slice(0, 60), at: now })
+      if (category === 'home') { mem.home = { x: Number(coord[1]), z: Number(coord[2]) }; mem.homeConfirmed = true }
+      changed = true
     }
     if (changed) writeJsonDoc(memFile(), mem)
   } catch {}
+}
+function placeCategoryName (title, body) {
+  const t = String(title || '') + ' ' + String(body || '')
+  if (/生电/.test(t)) return 'tech_base'
+  if (/生存基地/.test(t)) return 'survival_base'
+  if (/刷怪塔/.test(t)) return 'mob_farm'
+  if (/农场/.test(t)) return 'farm'
+  if (/矿洞/.test(t)) return 'mine'
+  if (/村庄/.test(t)) return 'village'
+  if (/传送门/.test(t)) return 'portal'
+  if (/^家$/.test(String(title || '').trim())) return 'home'
+  if (/基地/.test(t)) return 'base'
+  return 'other'
 }
 function parsePlaceBody (body) {
   const m = String(body || '').match(/(-?\d+)\s*[,，]\s*(-?\d+)\s*[；;]?\s*(.*)/)
@@ -267,7 +299,7 @@ function memoryMutate (action, cat, entry, title, body) {
       const p = parsePlaceBody(body)
       if (!title) throw new Error('先填地点名')
       if (!p) throw new Error('坐标格式不对，填「X, Z；备注」')
-      arr('places').push({ name: title, ...p, at: now })
+      arr('places').push({ name: title, category: placeCategoryName(title, body), ...p, at: now })
     } else if (cat === 'lessons' || cat === 'plans') {
       if (!body) throw new Error('先填内容')
       arr(cat).push({ at: now, from: title, text: body })
@@ -316,7 +348,7 @@ function memoryMutate (action, cat, entry, title, body) {
     } else if (src === 'places') {
       const p = parsePlaceBody(body)
       if (!p) throw new Error('坐标格式不对，填「X, Z；备注」')
-      Object.assign(arr(src)[idx], { name: title, ...p })
+      Object.assign(arr(src)[idx], { name: title, category: placeCategoryName(title, body), ...p })
     } else { // lessons / plans / taught
       if (!body) throw new Error('内容不能空')
       arr(src)[idx].text = body
@@ -330,15 +362,15 @@ function memoryMutate (action, cat, entry, title, body) {
 const SKILL_CATALOG = [
   'follow{player}跟随', 'come{player}走到玩家身边', 'goto{x,y,z}寻路', 'collect{block,count}收集方块',
   'mine{ore,count}挖矿', 'craft{item,count}合成', 'fight{}打怪', 'flee{}逃跑', 'eat{}吃东西',
-  'sleep{}找床睡觉', 'build{blueprint:"shelter"}搭临时小屋',
+  'sleep{}找床睡觉', 'build{blueprint:"shelter|house",confirmedByUser} shelter临时遮挡不算家/house固定家(已有家不建第二个,没家先聊天确认)',
   'organize{}整理背包(合并分区,满了自动存箱)', 'store{item,count}或{allMaterials:true}把材料存进自己的箱子并记住内容',
-  'retrieve{item,count}按记忆去箱子取物', 'hunt{count}打猎找食物(保命+稳定食物第一)', 'smelt{item,count}熔炉冶炼', 'develop{target,minutes}阶段发育石->铁->钻石(保命/食物储备16+32/夜躲)', 'farm{}农场收作物补种+动物繁殖', 'wander{}探索', 'idle{}待机', 'stop{}停下'
+  'retrieve{item,count}按记忆去箱子取物', 'hunt{count}打猎找食物(保命+稳定食物第一)', 'smelt{item,count}熔炉冶炼', 'develop{target,minutes}阶段发育石->铁->钻石(保命/食物储备16+32/夜躲)', 'farm{}农场收作物补种+动物繁殖', 'travel{x,z,minutes}边发育边赶路(身上熟食<16禁止远行先储备,遇水坐船,夜躲)', 'sneak{seconds,forward}潜行防边缘掉落', 'bridge{distance,dx,dz}搭路垫脚过沟', 'pillar{height}垫脚上高', 'mark{name,category,note}标记多基地地点', 'places{query}查地点问路', 'route_record{name,action}记录路线路径点', 'route{name}按记忆路线复走地狱交通', 'wander{}探索', 'idle{}待机', 'stop{}停下'
 ].join('; ')
-const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'organize', 'store', 'retrieve', 'hunt', 'smelt', 'develop', 'farm', 'wander', 'idle', 'stop'])
+const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'organize', 'store', 'retrieve', 'hunt', 'smelt', 'develop', 'farm', 'travel', 'sneak', 'bridge', 'pillar', 'mark', 'places', 'route_record', 'route', 'wander', 'idle', 'stop'])
 let lastSkillResults = [] // 执行结果反馈给下一次决策
 function structuredState () {
   // 优先用机器人核心每5秒输出的结构化 [state] {...}; 没有就退回心跳拼凑
-  const lines = tailFile(state.logFile, 600)
+  const lines = tailFile(state.logFile, 8000)
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = lines[i].match(/\[state\]\s*(\{.*\})/)
     if (m) { try { return JSON.parse(m[1]) } catch {} }
@@ -347,7 +379,7 @@ function structuredState () {
   return { pos: st.pos, hp: st.hp, food: st.food, mode: st.mode, note: '核心未输出结构化状态, 只有心跳' }
 }
 function collectSkillResults () {
-  const lines = tailFile(state.logFile, 200)
+  const lines = tailFile(state.logFile, 3000)
   const out = []
   for (const l of lines) {
     const m = l.match(/\[skill-result\]\s*(\{.*\})/)
@@ -370,15 +402,39 @@ function parseDecision (out) {
   }
   return { reply: out.replace(/\s+/g, ' ').slice(0, 180), skill: '', args: {} }
 }
+function cookedReserve () {
+  const inv = (structuredState() || {}).inventory || {}
+  return Object.entries(inv).filter(([n]) => /^(cooked_|bread|baked_potato)/.test(n))
+    .reduce((sum, [, c]) => sum + c, 0)
+}
 function dispatchSkill (skill, args) {
   if (!skill) return
+  // 硬规则: 食物储备没补起来(身上熟食>=16)不许赶路远行, AI 选 travel 也拦截改采食储备
+  if (skill === 'build' && args && args.blueprint === 'house') {
+    const mem = readJsonDoc(memFile()); const b = settings.behavior || {}
+    const places = Array.isArray(mem.places) ? mem.places : []
+    const hasHome = !!((mem.home && mem.home.x != null) || mem.homeConfirmed ||
+      places.some(x => x && /^(家|固定家|home)$/i.test(String(x.name || ''))) ||
+      (b.homeX !== '' && b.homeX != null && b.homeZ !== '' && b.homeZ != null))
+    if (hasHome) {
+      appendLog('家规则拦截 build house: 已有家标记, 不建第二个家')
+      skill = 'idle'; args = {}
+    } else if (!args.confirmedByUser) {
+      appendLog('家规则拦截 build house: 没家先聊天确认选址')
+      skill = 'idle'; args = {}
+    }
+  }
+  if (skill === 'travel' && cookedReserve() < 16) {
+    appendLog(`储备门槛拦截 travel: 身上熟食${cookedReserve()}/16, 改 develop 采食储备`)
+    skill = 'develop'; args = { target: 'stone', minutes: 4 }
+  }
   sendCommand(`skill ${skill} ${JSON.stringify(args || {})}`)
 }
 function decisionSystemPrompt () {
   return `你是 Minecraft 陪玩机器人 ${settings.botName}。性格: ${personalityText()}
-规矩: 保命第一(血低/夜晚怪多先 flee/eat/sleep); 没定固定家地点不建房(build 只搭临时遮挡); 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。
+规矩: 保命第一(血低/夜晚怪多先 flee/eat/sleep); 食物储备硬规则: 身上熟食<16 不许 travel 远行, 先 hunt/develop 在附近采食烤熟储备, 食物箱储备32; 潜行防掉落/搭路垫脚过沟上高用 sneak/bridge/pillar; 家规则: 已有家标记就不再建第二个家, 回现有家维护/扩建需用户同意; 没家才选址且先聊天确认; build shelter 只是临时遮挡不算家; 多基地标记: 玩家说标记生电基地/生存基地/农场/刷怪塔等用 mark 记名称坐标类别备注, 问路用 places 查, 赶路选目标地点; 地狱路线: 跟随玩家走地狱交通时 route_record 记录路径点/传送门/维度, 下次 route 复走, 装备储备不够不单独走地狱, 不惹猪灵避岩浆; 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。
 你只做高层决策: 从技能库选一个技能, 本地会连续执行, 你不用管走路细节。技能库: ${SKILL_CATALOG}。
-只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","args":{}}。标记地点 ${settings.behavior.markX},${settings.behavior.markZ} 先不去。
+只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","args":{}}。标记地点 ${settings.behavior.markX},${settings.behavior.markZ}: 储备达标(身上熟食>=16)后边发育边 travel 过去, 遇水坐船, 到附近停下不建房。
 你的长期记忆: ${memorySummary() || '（暂无）'}。按记忆里的玩家规矩和教训做事，学习默默进行不要汇报。\n知识库(官方规则为准, 社区技巧为辅): ${knowledgeSummary()}`
 }
 async function aiReply (player, message) {
@@ -622,7 +678,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/command' && req.method === 'POST') {
       const { command } = await readBody(req)
-      const allowed = /^(say .+|follow \S+|come \S+|stop|survival|jump|status|needs|travel -?\d+ -?\d+|goto -?\d+ -?\d+ -?\d+|skill (follow|come|goto|collect|mine|craft|fight|flee|eat|sleep|build|organize|store|retrieve|wander|idle|stop) \{.*\})$/
+      const allowed = /^(say .+|follow \S+|come \S+|stop|survival|jump|status|needs|travel -?\d+ -?\d+|goto -?\d+ -?\d+ -?\d+|skill (follow|come|goto|collect|mine|craft|fight|flee|eat|sleep|build|organize|store|retrieve|hunt|smelt|develop|farm|travel|sneak|bridge|pillar|mark|places|route_record|route|wander|idle|stop) \{.*\})$/
 
       if (!allowed.test(command || '')) return json(res, 400, { ok: false, error: '指令不在白名单' })
       if (!state.botProc) return json(res, 400, { ok: false, error: '机器人没运行, 先启动' })

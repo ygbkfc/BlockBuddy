@@ -283,15 +283,15 @@ main().catch(e => { console.error(e); process.exit(1) })
     cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, wooden_pickaxe: 1, wooden_sword: 1 } })
   assert.strictEqual(stone.action, 'collect_stone')
   const iron = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
-    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, stone_shovel: 1,
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(iron.action, 'mine'); assert.strictEqual(iron.ore, 'iron_ore')
   const smelt = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
-    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, stone_shovel: 1,
     furnace: 1, torch: 16, cobblestone: 20, raw_iron: 10 } })
   assert.strictEqual(smelt.action, 'smelt')
   const dia = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 32, inventory: {
-    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, iron_pickaxe: 1, iron_sword: 1,
+    cooked_beef: 16, birch_log: 8, birch_planks: 16, stick: 8, iron_pickaxe: 1, stone_axe: 1, iron_sword: 1, stone_shovel: 1,
     iron_helmet: 1, iron_chestplate: 1, iron_leggings: 1, iron_boots: 1,
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(dia.action, 'mine_diamond')
@@ -315,14 +315,99 @@ main().catch(e => { console.error(e); process.exit(1) })
   assert.strictEqual(mem.places[0].name, '食物箱')
   assert.strictEqual(findChestsForItem(mem, 'diamond', { x: 0, y: 64, z: 0 })[0].category, 'ore')
   const reserve = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 0, inventory: {
-    cooked_beef: 20, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    cooked_beef: 20, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, stone_shovel: 1,
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(reserve.action, 'store_food')
   const smeltRaw = developPlan({ hp: 20, food: 20, tableNear: true, chestFood: 0, inventory: {
-    cooked_beef: 4, beef: 8, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_sword: 1,
+    cooked_beef: 4, beef: 8, birch_log: 8, birch_planks: 16, stick: 8, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, stone_shovel: 1,
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(smeltRaw.action, 'smelt')
   assert.strictEqual(developPlan({ hp: 20, food: 12, inventory: {} }).action, 'hunt')
   assert.strictEqual(developPlan({ hp: 20, food: 6, inventory: {} }).action, 'hunt')
   console.log('chest category + reserve tests ok')
+}
+
+// ---- 食物储备硬规则 + 身法技能 ----
+{
+  const { travelGate, foodReserveStatus, cookedFoodCount, developPlan } = _test
+  assert.strictEqual(cookedFoodCount({ cooked_beef: 10, bread: 6, sweet_berries: 64, beef: 8 }), 16)
+  assert.strictEqual(travelGate({ cooked_beef: 15 }).ok, false)
+  assert.strictEqual(travelGate({ cooked_beef: 16 }).ok, true)
+  assert.strictEqual(travelGate({ sweet_berries: 64 }).ok, false) // 浆果不算熟食储备
+  assert.deepStrictEqual(foodReserveStatus({ bread: 16 }, 32),
+    { cooked: 16, chestFood: 32, carryOk: true, chestOk: true, ok: true })
+  // 没剑没储备: 先少量砍树做剑, 不直接远行/下探
+  assert.strictEqual(developPlan({ hp: 20, food: 20, inventory: {} }).action, 'collect_log')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, inventory: { birch_log: 8 } }).action, 'craft')
+  // 有剑没储备: hunt 采食储备
+  assert.strictEqual(developPlan({ hp: 20, food: 20, inventory: { stone_sword: 1 } }).action, 'hunt')
+  const names = skillsLib.CATALOG.map(c => c.name)
+  for (const n of ['sneak', 'bridge', 'pillar', 'travel', 'hunt']) assert(names.includes(n), n)
+  console.log('reserve gate + body skills tests ok')
+}
+
+// ---- 家规则: 已有家不建第二个, 临时遮挡不算家 ----
+{
+  const { homeStatus, buildGate } = _test
+  assert.strictEqual(homeStatus({ home: { x: 10, z: -20 }, homeConfirmed: true }).hasHome, true)
+  assert.strictEqual(homeStatus({ places: [{ name: '家', x: 1, z: 2 }] }).hasHome, true)
+  assert.strictEqual(homeStatus({ places: [{ name: '标记地点', x: 1337, z: -1577 }] }).hasHome, false)
+  assert.strictEqual(buildGate({ home: { x: 10, z: -20 } }, { blueprint: 'house', confirmedByUser: true }).ok, false)
+  assert.strictEqual(buildGate({ home: { x: 10, z: -20 } }, { blueprint: 'shelter' }).ok, true)
+  assert.strictEqual(buildGate({}, { blueprint: 'house' }).ok, false)
+  assert.strictEqual(buildGate({}, { blueprint: 'house', confirmedByUser: true }).ok, true)
+  console.log('home rule tests ok')
+}
+
+// ---- 多基地标记 + 路线记忆 ----
+{
+  const { recordPlace, findPlaces, recordRoute, findRoute, routeGate, placeCategoryOf } = _test
+  const mem = {}
+  recordPlace(mem, { name: '生电基地', x: 100, y: 64, z: -200, note: '刷铁机' })
+  recordPlace(mem, { name: '生存基地', x: 10, y: 70, z: 20 })
+  recordPlace(mem, { name: '刷怪塔', x: 300, y: 80, z: 300 })
+  assert.strictEqual(mem.places.length, 3)
+  assert.strictEqual(findPlaces(mem, '生电')[0].category, 'tech_base')
+  assert.strictEqual(findPlaces(mem, '基地').length >= 2, true)
+  assert.strictEqual(placeCategoryOf('传送门'), 'portal')
+  recordRoute(mem, { name: '地狱去生电基地', waypoints: [
+    { x: 0, y: 64, z: 0, dimension: 'overworld', type: 'portal' },
+    { x: 12, y: 80, z: -25, dimension: 'the_nether', type: 'path' },
+    { x: 100, y: 64, z: -200, dimension: 'overworld', type: 'portal' }] })
+  assert.strictEqual(findRoute(mem, '生电').waypoints.length, 3)
+  assert.strictEqual(routeGate(findRoute(mem, '生电'), { cooked_beef: 4 }, 20, 20).ok, false)
+  assert.strictEqual(routeGate(findRoute(mem, '生电'),
+    { cooked_beef: 16, iron_helmet: 1, iron_chestplate: 1, iron_leggings: 1 }, 20, 20).ok, true)
+  const names = skillsLib.CATALOG.map(c => c.name)
+  for (const n of ['mark', 'places', 'route_record', 'route']) assert(names.includes(n), n)
+  console.log('places/routes tests ok')
+}
+
+// ---- 快速发育: 只做木镐 -> 完整石套件 ----
+{
+  const { developPlan } = _test
+  const base = { hp: 20, food: 20, chestFood: 32 }
+  assert.strictEqual(developPlan({ ...base, inventory: { cooked_beef: 16, birch_planks: 8, stick: 2, crafting_table: 1 } }).item, 'wooden_pickaxe')
+  const stoneStep = developPlan({ ...base, tableNear: true, inventory: {
+    cooked_beef: 16, wooden_pickaxe: 1, cobblestone: 24, stick: 8 } })
+  assert.strictEqual(stoneStep.item, 'stone_pickaxe')
+  const axeStep = developPlan({ ...base, tableNear: true, inventory: {
+    cooked_beef: 16, stone_pickaxe: 1, cobblestone: 24, stick: 8 } })
+  assert.strictEqual(axeStep.item, 'stone_axe')
+  const shovelStep = developPlan({ ...base, tableNear: true, inventory: {
+    cooked_beef: 16, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, cobblestone: 24, stick: 8 } })
+  assert.strictEqual(shovelStep.item, 'stone_shovel')
+  console.log('fast develop tests ok')
+}
+
+// ---- 快速发育 nuance: 木工具非必要不做, 有必要可做 ----
+{
+  const { developPlan } = _test
+  const defend = developPlan({ hp: 20, food: 20, hostileNear: true, tableNear: true, chestFood: 32, inventory: {
+    cooked_beef: 16, wooden_pickaxe: 1, birch_planks: 4, stick: 2 } })
+  assert.strictEqual(defend.item, 'wooden_sword')
+  const axe = developPlan({ hp: 20, food: 20, needWoodAxe: true, tableNear: true, chestFood: 32, inventory: {
+    cooked_beef: 16, wooden_pickaxe: 1, birch_planks: 6, stick: 2 } })
+  assert.strictEqual(axe.item, 'wooden_axe')
+  console.log('fast develop nuance tests ok')
 }
