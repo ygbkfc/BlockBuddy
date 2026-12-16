@@ -1,0 +1,64 @@
+name: Build and Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build BlockBuddy.exe (unsigned)
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File wpf\build.ps1
+          if (-not (Test-Path BlockBuddy.exe)) { throw "BlockBuddy.exe not produced" }
+
+      - name: Package (no default skins)
+        shell: powershell
+        run: |
+          # SignPath requires no proprietary components: the LittleSkin default
+          # skins (unclear license, see skins/README.md) must NOT enter the
+          # release/signing package. Users import their own skin PNG in-app.
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item BlockBuddy.exe dist\
+          Copy-Item README.md dist\
+          Copy-Item LICENSE dist\
+          if (Test-Path dist\skins) { throw "skins must not be in release package" }
+          $pngs = Get-ChildItem dist -Recurse -Filter *.png
+          if ($pngs) { throw "unexpected png in release package: $pngs" }
+          Compress-Archive -Path dist\* -DestinationPath BlockBuddy-windows.zip -Force
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlockBuddy-unsigned
+          path: BlockBuddy.exe
+
+      # SignPath free OSS signing: enable after SignPath Foundation approval.
+      # Fill in organization-id / project-slug / signing-policy-slug from the
+      # SignPath dashboard and add SIGNPATH_API_TOKEN as a repo secret.
+      # - name: Submit to SignPath
+      #   uses: signpath/github-action-submit-signing-request@v2
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: "<SIGNPATH_ORGANIZATION_ID>"
+      #     project-slug: "blockbuddy"
+      #     signing-policy-slug: "release-signing"
+      #     github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+      #     wait-for-completion: true
+      #     output-artifact-directory: signed
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: BlockBuddy-windows.zip
+          generate_release_notes: true
