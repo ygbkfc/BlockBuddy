@@ -203,7 +203,20 @@ function developPlan (st = {}) {
   if (hp <= 8) return { action: foodItems ? 'eat' : 'hide', stage, reason: `血量${Math.round(hp)}低, 先${foodItems ? '吃东西回血' : '躲起来'}, 不打怪不下探` }
   if (food <= 10 && foodItems) return { action: 'eat', stage, reason: `饥饿${food}, 先吃东西` }
   if (food <= 12 && !foodItems) return { action: 'hunt', stage, reason: `饥饿${food}<=12且没食物, 立刻找吃的(浆果/作物/打猎/钓鱼)` }
-  if (st.isNight && tier('sword') < 2) return { action: 'hide', stage, reason: '夜里装备不够, 躲到天亮不送' }
+  // 床优先: 夜里有床就睡觉跳夜+设重生点; 没床才躲夜。白天优先集羊毛做床
+  const woolName = Object.keys(inv).find(n => /_wool$/.test(n) && inv[n] >= 3)
+  const bedItem = Object.keys(inv).find(n => /_bed$/.test(n) && inv[n] > 0)
+  if (st.isNight && (bedItem || st.bedNear)) return { action: 'sleep', stage, reason: '夜里有床, 放床睡觉跳夜并设重生点(有玩家先聊天确认)' }
+  if (st.isNight && woolName && planks >= 3 && !st.hostileNear) {
+    return { action: 'craft', item: woolName.replace(/_wool$/, '_bed'), stage, reason: '羊毛木板够, 先做床睡觉跳夜' }
+  }
+  if (st.isNight) return { action: 'hide', stage, reason: '夜里没床, 躲到天亮不送; 天亮优先集羊毛做床' }
+  if (!bedItem && !st.bedNear && woolName && planks >= 3) {
+    return { action: 'craft', item: woolName.replace(/_wool$/, '_bed'), stage, reason: '羊毛够了优先做床, 夜里睡觉跳夜设重生点' }
+  }
+  if (!bedItem && !st.bedNear && !woolName && st.sheepNear && tier('pickaxe') >= 1) {
+    return { action: 'hunt', stage, reason: '附近有羊, 优先收集羊毛做床(同时得羊肉)' }
+  }
   if (st.hostileNear && hp < 14) return { action: 'flee', stage, reason: '附近有怪且血不满, 先避开' }
   // 2 食物储备规则: 身上常备>=16熟食/面包, 箱子储备>=32, 低于就补; 多余生肉烤熟存食物箱
   const cooked = cookedFoodCount(inv)
@@ -225,6 +238,10 @@ function developPlan (st = {}) {
   // 3 快速发育木阶段: 默认只做木镐直奔石套件; 木剑/木斧非必要不做, 有必要(防身/砍树效率)可以做
   if (tier('pickaxe') < 1) {
     if (logs + planks < 8) return { action: 'collect_log', stage, reason: '砍少量原木先做木镐' }
+    if (planks < 11 && logs > 0) {
+      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+      return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 16, stage, reason: '先把原木合成木板再做工作台/木棍/木镐' }
+    }
     if (!has('crafting_table') && !st.tableNear) return { action: 'craft', item: 'crafting_table', stage, reason: '做工作台做木镐' }
     if ((inv.stick || 0) < 2) return { action: 'craft', item: 'stick', count: 4, stage, reason: '补木棍做木镐' }
     return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '先做木镐挖石头, 其他木工具非必要不做' }
@@ -240,6 +257,11 @@ function developPlan (st = {}) {
   const stoneKit = tier('pickaxe') >= 2 && tier('axe') >= 2 && tier('sword') >= 2 && tier('shovel') >= 2
   if (!stoneKit || !has('furnace')) {
     if (cobble < 20) return { action: 'collect_stone', count: 24, stage, reason: '挖石头做完整石套件和熔炉' }
+    if ((inv.stick || 0) < 6 && planks < 4 && logs > 0) {
+      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+      return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 16, stage, reason: '先合木板补木棍做石套件' }
+    }
+    if ((inv.stick || 0) < 6 && planks < 4) return { action: 'collect_log', stage, reason: '砍原木补木棍做石套件' }
     if ((inv.stick || 0) < 6) return { action: 'craft', item: 'stick', count: 8, stage, reason: '补木棍做石套件' }
     if (tier('pickaxe') < 2) return { action: 'craft', item: 'stone_pickaxe', stage, reason: '做石镐挖铁' }
     if (tier('axe') < 2) return { action: 'craft', item: 'stone_axe', stage, reason: '做石斧砍树打猎' }
@@ -734,12 +756,64 @@ function attach (bot, opts = {}) {
       catch (e) { return { ok: false, detail: '吃东西失败: ' + e.message } }
     },
     async sleep (a, gen) {
-      const bed = bot.findBlock({ matching: b => b && b.name.endsWith('_bed'), maxDistance: 32 })
-      if (!bed) return { ok: false, detail: '附近没床' }
+      // 夜里放床睡觉跳夜+设重生点; 全员睡觉才跳夜, 有玩家在线先聊天确认
+      const night = bot.time && bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500
+      if (!night) return { ok: false, detail: '还没到夜晚, 白天睡不了' }
+      const others = Object.keys(bot.players || {}).filter(n => n !== bot.username)
+      if (others.length && !a.confirmed) {
+        if (Date.now() - (impl._lastSleepAsk || 0) < 90000) return { ok: false, detail: '已问过玩家是否睡觉, 等确认中先躲着' }
+        impl._lastSleepAsk = Date.now()
+        try { bot.chat('大家都睡觉跳过夜晚吗？我放床睡觉了，你们也睡一下') } catch {}
+        const confirmed = await new Promise(resolve => {
+          const timer = setTimeout(() => { bot.removeListener('chat', onChat); resolve(false) }, 20000)
+          function onChat (user, msg) {
+            if (user === bot.username) return
+            if (/(睡|好|可以|ok|yes|跳夜)/i.test(String(msg))) { clearTimeout(timer); bot.removeListener('chat', onChat); resolve(true) }
+          }
+          bot.on('chat', onChat)
+        })
+        if (!confirmed) return { ok: false, detail: `有玩家在线(${others.join(',')})未确认睡觉, 先躲夜不擅自睡` }
+      }
+      let bed = bot.findBlock({ matching: b => b && b.name.endsWith('_bed'), maxDistance: 32 })
+      if (!bed) {
+        const bedItem = bot.inventory.items().find(i => /_bed$/.test(i.name))
+        if (!bedItem) return { ok: false, detail: '背包没床附近也没床, 先收集3羊毛+3木板做床' }
+        let placed = false
+        for (let i = 0; i < 6 && !placed && gen === generation; i++) {
+          const spot = await findSafePlaceSpot(gen)
+          if (!spot) break
+          placed = await placeBlockAt(spot, bedItem.name)
+          if (!placed) await sleep(500)
+        }
+        bed = bot.findBlock({ matching: b => b && b.name.endsWith('_bed'), maxDistance: 8 })
+        if (!bed) return { ok: false, detail: '床放不下, 换平坦安全处再试' }
+      }
       const go = await gotoNear(bed.position.x, bed.position.y, bed.position.z, 2, gen, 60000)
       if (!go.ok) return { ok: false, detail: '走不到床边: ' + go.detail }
-      try { await bot.sleep(bed); return { ok: true, detail: '睡下了, 重生点已保存' } }
-      catch (e) { return { ok: false, detail: '睡不了: ' + e.message + '(白天/附近有怪)' } }
+      try {
+        const before = bot.time.timeOfDay
+        await bot.sleep(bed)
+        const mem = loadMemory()
+        if (!Array.isArray(mem.places)) mem.places = []
+        const note = `y=${bed.position.y}; 床/重生点, 睡觉跳夜`
+        const old = mem.places.find(x => x && x.name === '床/重生点')
+        if (old) Object.assign(old, { x: bed.position.x, z: bed.position.z, note, category: 'base', at: new Date().toISOString() })
+        else mem.places.push({ name: '床/重生点', x: bed.position.x, z: bed.position.z, note, category: 'base', at: new Date().toISOString() })
+        saveMemory(mem)
+        // 等天亮/跳夜完成, 最多等5分钟; 没跳夜就起床躲着不躺着送
+        const t0 = Date.now()
+        while (gen === generation && Date.now() - t0 < 300000) {
+          const tod = bot.time ? bot.time.timeOfDay : 0
+          if (tod < 12500 || tod >= 23500) break
+          await sleep(2000)
+        }
+        const tod = bot.time ? bot.time.timeOfDay : 0
+        const skipped = tod < 12500 || tod >= 23500
+        if (!skipped) try { await bot.wake() } catch {}
+        return { ok: true, detail: skipped
+          ? `睡觉跳过夜晚成功(时间${before}->${tod}), 重生点设在床 ${bed.position.x},${bed.position.y},${bed.position.z}`
+          : `已睡下设重生点 ${bed.position.x},${bed.position.y},${bed.position.z}, 但没全员睡觉未跳夜, 起床躲着` }
+      } catch (e) { return { ok: false, detail: '睡不了: ' + e.message + '(附近有怪/床被挡)' } }
     },
     async build (a, gen) {
       // 家规则写死: 已有家标记不再建第二个; 没家先聊天确认; 临时遮挡不算家
@@ -983,6 +1057,8 @@ function attach (bot, opts = {}) {
           inventory: invMap(), hp: bot.health, food: bot.food, target,
           isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : false,
           hostileNear: !!nearestHostile(14),
+          sheepNear: Object.values(bot.entities || {}).some(e => e && e.name === 'sheep' && e.position && e.position.distanceTo(pos()) < 56),
+          bedNear: !!bot.findBlock({ matching: b => b && b.name.endsWith('_bed'), maxDistance: 32 }),
           tableNear: !!bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 16 }),
           chestFood: chestSummary().filter(c => c.category === 'food')
             .reduce((sum, c) => sum + Object.entries(c.items || {})
@@ -993,7 +1069,8 @@ function attach (bot, opts = {}) {
         let r = { ok: true, detail: '' }
         try {
           if (plan.action === 'eat') r = await impl.eat({}, gen)
-          else if (plan.action === 'hide') { await sleep(15000); r = { ok: true, detail: '躲着等安全/天亮' } }
+          else if (plan.action === 'sleep') r = await impl.sleep({}, gen)
+          else if (plan.action === 'hide') { await sleep(15000); r = { ok: true, detail: '没床躲着等天亮, 天亮优先集羊毛做床' } }
           else if (plan.action === 'flee') r = await impl.flee({}, gen)
           else if (plan.action === 'hunt') r = await impl.hunt({ count: 3 }, gen)
           else if (plan.action === 'collect_log') {

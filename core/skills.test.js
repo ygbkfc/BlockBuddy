@@ -388,6 +388,7 @@ main().catch(e => { console.error(e); process.exit(1) })
   const { developPlan } = _test
   const base = { hp: 20, food: 20, chestFood: 32 }
   assert.strictEqual(developPlan({ ...base, inventory: { cooked_beef: 16, birch_planks: 8, stick: 2, crafting_table: 1 } }).item, 'wooden_pickaxe')
+  assert.strictEqual(developPlan({ ...base, inventory: { cooked_beef: 16, birch_log: 8, birch_planks: 1 } }).item, 'birch_planks')
   const stoneStep = developPlan({ ...base, tableNear: true, inventory: {
     cooked_beef: 16, wooden_pickaxe: 1, cobblestone: 24, stick: 8 } })
   assert.strictEqual(stoneStep.item, 'stone_pickaxe')
@@ -410,4 +411,15 @@ main().catch(e => { console.error(e); process.exit(1) })
     cooked_beef: 16, wooden_pickaxe: 1, birch_planks: 6, stick: 2 } })
   assert.strictEqual(axe.item, 'wooden_axe')
   console.log('fast develop nuance tests ok')
+}
+
+// ---- 床优先跳夜 ----
+{
+  const { developPlan } = _test
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: { white_bed: 1 } }).action, 'sleep')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, bedNear: true, inventory: {} }).action, 'sleep')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: {} }).action, 'hide')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, inventory: { white_wool: 3, birch_planks: 3 } }).item, 'white_bed')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, sheepNear: true, inventory: { wooden_pickaxe: 1 } }).action, 'hunt')
+  console.log('bed priority tests ok')
 }
