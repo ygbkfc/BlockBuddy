@@ -71,6 +71,8 @@ namespace BlockBuddy
         bool dragging; Point lastMouse;
         string curSkin = "卫衣少年.png";
         DispatcherTimer statusTimer;
+        bool updatingVersions = false;
+        string latestOfficialVersion = "";
 
         T F<T>(string name) where T : class { return win.FindName(name) as T; }
 
@@ -118,6 +120,8 @@ namespace BlockBuddy
             if (capeOn) F<CheckBox>("ChkCape").IsChecked = true;
             Build3D();
             FillUi();
+            LoadVersionCache();
+            RefreshVersions(false);
             LoadSkin(curSkin);
             RefreshSkinList();
             statusTimer = new DispatcherTimer();
@@ -287,12 +291,117 @@ namespace BlockBuddy
             if (!NeedsVia(v))
                 hint = v + " 机器人能直接进，不用翻译工具（开了也能进，多绕一层）。";
             else if (NewerThan(v, "26.4"))
-                hint = v + " 太新了，翻译工具目前支持到 26.4，这个版本可能进不去。";
+                hint = v + " 是官方新版，翻译工具目前支持到 26.4，这个版本可能进不去，技能兼容性也待验证，不假装全支持。";
+            else if (NewerThan(v, "26.1"))
+                hint = v + " 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 " + v + " 进服。新版方块和机制的技能兼容性待验证。";
             else
                 hint = v + " 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 " + v + " 进服。";
             if (NeedsVia(v) && chk.IsChecked != true)
                 hint += "你把翻译工具关了，这样进不去（除非服务器自己装了跨版本插件）。";
             F<TextBlock>("VersionHint").Text = hint;
+        }
+
+        // ---------- 官方游戏版本同步 (Mojang version_manifest) ----------
+        // 只拉官方公开版本清单, 不带任何个人数据; 本地缓存, 离线用缓存/内置列表兜底, 失败不打扰。
+        static readonly string[] BuiltinVersions = { "26.4","26.3","26.2","26.1","1.21.11","1.21.9","1.21.8","1.21.6","1.21.5","1.21.4","1.21.3","1.21.1","1.20.6","1.20.4","1.20.2","1.20.1","1.19.4","1.19.3","1.19.2","1.19","1.18.2","1.17.1","1.16.5","1.15.2","1.14.4","1.13.2","1.12.2","1.11.2","1.10.2","1.9.4","1.8.8" };
+        string VersionCacheFile { get { return Path.Combine(runtimeDir, "version-cache.json"); } }
+        void PopulateVersions(List<string> versions, string latest, string syncNote)
+        {
+            if (versions == null || versions.Count == 0) versions = new List<string>(BuiltinVersions);
+            ComboBox cmb = F<ComboBox>("CmbVersion");
+            string cur = cmb.Text.Trim();
+            if (cur == "") cur = S("serverVersion") == "" ? "26.4" : S("serverVersion");
+            updatingVersions = true;
+            try
+            {
+                cmb.Items.Clear();
+                foreach (string v in versions) cmb.Items.Add(new ComboBoxItem { Content = v });
+                if (!versions.Contains(cur)) cmb.Items.Insert(0, new ComboBoxItem { Content = cur });
+                cmb.Text = cur;
+            }
+            finally { updatingVersions = false; }
+            if (!string.IsNullOrEmpty(latest)) latestOfficialVersion = latest;
+            try { F<TextBlock>("VersionSync").Text = syncNote ?? ""; } catch { }
+            UpdateVersionHint(false);
+        }
+        void LoadVersionCache()
+        {
+            try
+            {
+                if (File.Exists(VersionCacheFile))
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> doc = js.Deserialize<Dictionary<string, object>>(
+                        File.ReadAllText(VersionCacheFile, Encoding.UTF8));
+                    List<string> vs = new List<string>();
+                    object raw;
+                    if (doc.TryGetValue("versions", out raw) && raw is ArrayList)
+                        foreach (object o in (ArrayList)raw) if (o != null) vs.Add(o.ToString());
+                    string latest = doc.ContainsKey("latest") && doc["latest"] != null ? doc["latest"].ToString() : "";
+                    string at = doc.ContainsKey("fetchedAt") && doc["fetchedAt"] != null ? doc["fetchedAt"].ToString() : "";
+                    if (vs.Count > 0)
+                    {
+                        PopulateVersions(vs, latest, "官方版本列表（缓存" + (at.Length >= 10 ? " " + at.Substring(0, 10) : "") + "），最新正式版 " + latest + "。点刷新同步官方。");
+                        return;
+                    }
+                }
+            }
+            catch { }
+            PopulateVersions(new List<string>(BuiltinVersions), "26.4", "内置版本列表，点刷新同步 Mojang 官方最新正式版。");
+        }
+        void RefreshVersions(bool manual)
+        {
+            Button btn = null;
+            try { btn = F<Button>("BtnRefreshVersions"); } catch { }
+            if (manual && btn != null) { btn.IsEnabled = false; btn.Content = "刷新中"; }
+            Thread th = new Thread(delegate
+            {
+                string error = null; List<string> vs = null; string latest = "";
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
+                        "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
+                    req.Method = "GET"; req.Timeout = 8000; req.ReadWriteTimeout = 8000;
+                    req.UserAgent = "BlockBuddy";
+                    string json;
+                    using (WebResponse resp = req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        json = sr.ReadToEnd();
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    js.MaxJsonLength = 8 * 1024 * 1024;
+                    Dictionary<string, object> doc = js.Deserialize<Dictionary<string, object>>(json);
+                    Dictionary<string, object> lat = doc["latest"] as Dictionary<string, object>;
+                    if (lat != null && lat.ContainsKey("release")) latest = lat["release"].ToString();
+                    vs = new List<string>();
+                    foreach (object o in (ArrayList)doc["versions"])
+                    {
+                        Dictionary<string, object> v = o as Dictionary<string, object>;
+                        if (v == null || !v.ContainsKey("type") || v["type"].ToString() != "release") continue;
+                        string id = v["id"].ToString();
+                        if (NewerThan("1.8.8", id)) continue; // 太老的正式版不进下拉
+                        if (!vs.Contains(id)) vs.Add(id);
+                    }
+                    if (vs.Count == 0) throw new Exception("官方清单为空");
+                    Dictionary<string, object> cache = new Dictionary<string, object>();
+                    cache["fetchedAt"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+                    cache["latest"] = latest; cache["versions"] = vs;
+                    try { File.WriteAllText(VersionCacheFile, js.Serialize(cache), new UTF8Encoding(false)); } catch { }
+                }
+                catch (Exception ex) { error = ex.Message; }
+                win.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (btn != null) { btn.IsEnabled = true; btn.Content = "刷新"; }
+                    if (error == null)
+                        PopulateVersions(vs, latest, "已同步 Mojang 官方，最新正式版 " + latest + "（" + DateTime.Now.ToString("MM-dd HH:mm") + "）。");
+                    else if (manual)
+                    {
+                        try { F<TextBlock>("VersionSync").Text = "官方清单没拉到（网络问题），先用缓存/内置列表，不影响选版本。"; } catch { }
+                    }
+                    // 启动自动检查失败不打扰: 保持缓存/内置列表和原提示
+                }));
+            });
+            th.IsBackground = true; th.Start();
         }
 
         // 地址框粘贴了「域名:端口号」整段时自动拆开: 冒号前是地址, 冒号后是端口
@@ -534,8 +643,10 @@ namespace BlockBuddy
             F<Button>("BtnFront").Click += delegate { yawTarget = 0; };
             F<Button>("BtnBack").Click += delegate { yawTarget = Math.PI; };
             F<CheckBox>("ChkCape").Click += delegate { capeOn = F<CheckBox>("ChkCape").IsChecked == true; LoadSkin(curSkin); };
+            F<Button>("BtnRefreshVersions").Click += delegate { RefreshVersions(true); };
             F<ComboBox>("CmbVersion").SelectionChanged += delegate
             {
+                if (updatingVersions) return;
                 ComboBoxItem it = F<ComboBox>("CmbVersion").SelectedItem as ComboBoxItem;
                 if (it != null) F<ComboBox>("CmbVersion").Text = it.Content.ToString();
                 UpdateVersionHint(true);
