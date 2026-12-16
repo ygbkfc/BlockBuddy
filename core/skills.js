@@ -491,7 +491,7 @@ function developPlan (st = {}) {
   if (food <= 6 && foodItems) return { action: 'eat', stage, reason: `饥饿${food}紧急, 立刻吃任何食物(含生肉应急)保命` }
   if (food <= 6 && !foodItems) return { action: 'hunt', stage, reason: `饥饿${food}紧急没食物, 立刻打猎采食(附近有羊先打羊), 中断一切` }
   // 熔炉到时回来取: 不守但不忘, 烧好优先取(紧急食物之后)
-  if (st.furnaceDue) return { action: 'collect_furnace', stage, reason: `熔炉在${st.furnaceDue.x},${st.furnaceDue.y},${st.furnaceDue.z}烧${st.furnaceDue.item}x${st.furnaceDue.count}已到时, 回去取不忘` }
+  if (st.furnaceDue && !st.packedForTravel && (st.furnaceDist == null || st.furnaceDist <= 96) && hp > 8) return { action: 'collect_furnace', stage, reason: `熔炉在${st.furnaceDue.x},${st.furnaceDue.y},${st.furnaceDue.z}烧${st.furnaceDue.item}x${st.furnaceDue.count}已到时, 回去取不忘(赶路/太远不回头, 溺水教训)` }
   // P1-1 回家闭环触发(紧急食物/熔炉之后): 夜临近/背包满/贵重/补给低回家, 不野外散落箱子床
   const homeLoop = homeLoopDecision({ hasHome: st.hasHome, homeDist: st.homeDist, packedForTravel: st.packedForTravel,
     timeOfDay: st.timeOfDay, isNight: st.isNight, emptySlots: st.emptySlots, valuable: st.valuable,
@@ -2567,7 +2567,12 @@ function attach (bot, opts = {}) {
       const rec = furnaceDue(mem) || (mem.furnaces || [])[0]
       if (!rec) return { ok: true, detail: '没有待取的熔炉' }
       const go = await gotoNear(rec.x, rec.y, rec.z, 2, gen, 120000)
-      if (!go.ok) return { ok: false, detail: `回熔炉 ${rec.x},${rec.y},${rec.z} 取${rec.item}失败: ${go.detail}, 记忆保留下次再取` }
+      if (!go.ok) {
+        const m2 = loadMemory(); const r2 = (m2.furnaces || []).find(f => f.x === rec.x && f.y === rec.y && f.z === rec.z)
+        if (r2) { r2.fails = (r2.fails || 0) + 1; if (r2.fails >= 3) m2.furnaces = m2.furnaces.filter(f => f !== r2) }
+        saveMemory(m2)
+        return { ok: false, detail: `回熔炉 ${rec.x},${rec.y},${rec.z} 取${rec.item}失败: ${go.detail}, ${r2 && r2.fails >= 3 ? '失败3次清记忆不空跑' : '记忆保留下次再取'}` }
+      }
       const blk = bot.blockAt(new Vec3(rec.x, rec.y, rec.z))
       if (!blk || !/furnace|smoker/.test(blk.name)) {
         const m2 = loadMemory(); m2.furnaces = (m2.furnaces || []).filter(f => f !== rec && !(f.x === rec.x && f.y === rec.y && f.z === rec.z)); saveMemory(m2)
@@ -2911,6 +2916,7 @@ function attach (bot, opts = {}) {
           valuable: Object.entries(invMap()).filter(([n]) => /^(diamond|netherite_ingot|emerald|ancient_debris)$/.test(n)).reduce((x, [, c]) => x + c, 0),
           hasCamp: findPlaces(loadMemory()).some(x => ['survival_base','base','home'].includes(x.category) && /建成/.test(x.note || '')),
           furnaceDue: furnaceDue(loadMemory()),
+          furnaceDist: (() => { const f = furnaceDue(loadMemory()); return f ? Math.hypot(f.x - pos().x, f.z - pos().z) : null })(),
           chestFood: chestSummary().filter(c => c.category === 'food')
             .reduce((sum, c) => sum + Object.entries(c.items || {})
               .filter(([n]) => /^(cooked_|bread|baked_potato)/.test(n)).reduce((x, [, v]) => x + v, 0), 0)
@@ -3147,6 +3153,7 @@ function attach (bot, opts = {}) {
           notes.push('夜里带火把继续赶路/发育, 不挂机')
         }
         if (bot.health <= 10 || bot.food <= 12) {
+          if (bot.inventory.items().some(i => FOODS.includes(i.name))) { const er = await impl.eat({}, gen); notes.push('赶路先吃储备:' + er.detail); if (bot.food > 12 && bot.health > 10) continue }
           const r = await impl.hunt({ count: 3 }, gen); notes.push('补给:' + r.detail)
           if (bot.food <= 6) { const r2 = await impl.develop({ target: 'stone', minutes: 2 }, gen); notes.push(r2.detail) }
           continue
