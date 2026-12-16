@@ -56,10 +56,15 @@
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
         <Border x:Name="bd" CornerRadius="5" Background="{TemplateBinding Background}"
                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
-          <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"
-                        HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+          <Grid>
+            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"
+                          HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+            <TextBlock x:Name="ph" Text="{TemplateBinding Tag}" Foreground="{StaticResource Muted}"
+                       Margin="9,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Visibility="Collapsed"/>
+          </Grid>
         </Border>
         <ControlTemplate.Triggers>
+          <Trigger Property="Text" Value=""><Setter TargetName="ph" Property="Visibility" Value="Visible"/></Trigger>
           <Trigger Property="IsKeyboardFocused" Value="True">
             <Setter TargetName="bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
             <Setter TargetName="bd" Property="Effect"><Setter.Value>
@@ -197,6 +202,40 @@
       <Setter Property="BorderBrush" Value="{StaticResource AccentDark}"/>
     </Style>
 
+    <!-- 记忆页分类按钮: 与侧栏同一语言, 选中浅绿底+左侧绿条 -->
+    <Style x:Key="MemCatBtn" TargetType="Button">
+      <Setter Property="Height" Value="38"/><Setter Property="Margin" Value="0,0,0,4"/>
+      <Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#3A3D34"/>
+      <Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="HorizontalContentAlignment" Value="Left"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Grid>
+          <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6"/>
+          <Rectangle x:Name="bar" Width="3" Height="18" RadiusX="1.5" RadiusY="1.5"
+                     HorizontalAlignment="Left" VerticalAlignment="Center" Margin="5,0,0,0"
+                     Fill="{StaticResource Accent}" Visibility="Collapsed"/>
+          <ContentPresenter VerticalAlignment="Center" Margin="16,0,10,0"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#ECEBE0"/></Trigger>
+          <Trigger Property="Tag" Value="on">
+            <Setter TargetName="bd" Property="Background" Value="{StaticResource AccentSoft}"/>
+            <Setter TargetName="bar" Property="Visibility" Value="Visible"/>
+          </Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="MemItem" TargetType="ListBoxItem">
+      <Setter Property="Padding" Value="12,9"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+        <Border x:Name="bd" Background="Transparent" BorderBrush="{StaticResource Line}"
+                BorderThickness="0,0,0,1" Padding="{TemplateBinding Padding}">
+          <ContentPresenter/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#F0F1E5"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter TargetName="bd" Property="Background" Value="{StaticResource AccentSoft}"/></Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
+
     <Style TargetType="ScrollBar">
       <Setter Property="Width" Value="10"/><Setter Property="Background" Value="Transparent"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
@@ -297,6 +336,18 @@
                 <TextBlock Text="AI 大脑" Margin="11,0,0,0" VerticalAlignment="Center"/>
               </StackPanel>
             </Button>
+            <Button x:Name="NavMemory" Style="{StaticResource NavBtn}">
+              <StackPanel Orientation="Horizontal">
+                <Canvas Width="16" Height="16" VerticalAlignment="Center">
+                  <Rectangle Canvas.Left="2" Canvas.Top="1" Width="12" Height="14" Fill="#A8AD9C"/>
+                  <Rectangle Canvas.Left="2" Canvas.Top="1" Width="3" Height="14" Fill="#7FB069"/>
+                  <Rectangle Canvas.Left="7" Canvas.Top="4" Width="5" Height="1.8" Fill="#2E332C"/>
+                  <Rectangle Canvas.Left="7" Canvas.Top="7.5" Width="5" Height="1.8" Fill="#2E332C"/>
+                  <Rectangle Canvas.Left="7" Canvas.Top="11" Width="3.5" Height="1.8" Fill="#2E332C"/>
+                </Canvas>
+                <TextBlock Text="记忆" Margin="11,0,0,0" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
             <Button x:Name="NavLog" Style="{StaticResource NavBtn}">
               <StackPanel Orientation="Horizontal">
                 <Canvas Width="16" Height="16" VerticalAlignment="Center">
@@ -394,15 +445,49 @@
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="服务器"/>
             <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,4"/>
-            <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="服务器地址"/>
-              <TextBox x:Name="TxtHost" Grid.Column="1" Style="{StaticResource Inp}"/>
+              <TextBox x:Name="TxtHost" Grid.Column="1" Style="{StaticResource Inp}" Tag="填你的服务器地址"/>
+              <Button x:Name="BtnSaveHost" Grid.Column="3" Style="{StaticResource SmallBtn}" Content="保存" Margin="0" MinWidth="72"/>
             </Grid>
+            <TextBlock Style="{StaticResource Note}" Margin="104,5,0,0" Text="穿透地址是「域名:端口号」：冒号前填上面地址框，冒号后填下面端口框。整段粘贴到地址框会自动拆开。"/>
             <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
-              <TextBlock Style="{StaticResource RowLbl}" Text="端口"/>
-              <TextBox x:Name="TxtPort" Grid.Column="1" Style="{StaticResource Inp}"/>
+              <TextBlock Style="{StaticResource RowLbl}" Text="端口（冒号后）"/>
+              <TextBox x:Name="TxtPort" Grid.Column="1" Style="{StaticResource Inp}" Tag="冒号后，例如 25565"/>
               <TextBlock Grid.Column="3" Style="{StaticResource RowLbl}" Text="游戏版本"/>
-              <TextBox x:Name="TxtVersion" Grid.Column="4" Style="{StaticResource Inp}"/>
+              <ComboBox x:Name="CmbVersion" Grid.Column="4" IsEditable="True" ToolTip="选服务器游戏版本，也可手填">
+                <ComboBoxItem Content="26.4"/>
+                <ComboBoxItem Content="26.3"/>
+                <ComboBoxItem Content="26.2"/>
+                <ComboBoxItem Content="26.1"/>
+                <ComboBoxItem Content="1.21.11"/>
+                <ComboBoxItem Content="1.21.9"/>
+                <ComboBoxItem Content="1.21.8"/>
+                <ComboBoxItem Content="1.21.6"/>
+                <ComboBoxItem Content="1.21.5"/>
+                <ComboBoxItem Content="1.21.4"/>
+                <ComboBoxItem Content="1.21.3"/>
+                <ComboBoxItem Content="1.21.1"/>
+                <ComboBoxItem Content="1.20.6"/>
+                <ComboBoxItem Content="1.20.4"/>
+                <ComboBoxItem Content="1.20.2"/>
+                <ComboBoxItem Content="1.20.1"/>
+                <ComboBoxItem Content="1.19.4"/>
+                <ComboBoxItem Content="1.19.3"/>
+                <ComboBoxItem Content="1.19.2"/>
+                <ComboBoxItem Content="1.19"/>
+                <ComboBoxItem Content="1.18.2"/>
+                <ComboBoxItem Content="1.17.1"/>
+                <ComboBoxItem Content="1.16.5"/>
+                <ComboBoxItem Content="1.15.2"/>
+                <ComboBoxItem Content="1.14.4"/>
+                <ComboBoxItem Content="1.13.2"/>
+                <ComboBoxItem Content="1.12.2"/>
+                <ComboBoxItem Content="1.11.2"/>
+                <ComboBoxItem Content="1.10.2"/>
+                <ComboBoxItem Content="1.9.4"/>
+                <ComboBoxItem Content="1.8.8"/>
+              </ComboBox>
             </Grid>
             <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="机器人名字"/>
@@ -410,7 +495,8 @@
               <TextBlock Grid.Column="3" Style="{StaticResource RowLbl}" Text="主人游戏名"/>
               <TextBox x:Name="TxtOwner" Grid.Column="4" Style="{StaticResource Inp}"/>
             </Grid>
-            <CheckBox x:Name="ChkVia" Content="用翻译工具进新版本服（26.4 必开）" Margin="104,11,0,0"/>
+            <CheckBox x:Name="ChkVia" Content="用翻译工具进服（ViaProxy）" Margin="104,11,0,0"/>
+            <TextBlock x:Name="VersionHint" Style="{StaticResource Note}" Margin="104,6,0,0"/>
 
             <TextBlock Style="{StaticResource SecHead}" Text="状态" Margin="0,22,0,0"/>
             <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,4"/>
@@ -593,13 +679,89 @@
           </StackPanel>
         </Grid>
 
+        <!-- 记忆页: 长期记忆分类管理, 数据在机器人核心 memory.json / knowledge.json -->
+        <Grid Grid.Row="1" x:Name="PageMemory" Margin="24,2,24,14" Visibility="Collapsed">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <StackPanel Grid.Column="0">
+            <TextBlock Style="{StaticResource SecHead}" Text="长期记忆"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
+            <Button x:Name="MemCatPlayers" Style="{StaticResource MemCatBtn}" Tag="on">
+              <Grid><TextBlock Text="玩家"/><TextBlock x:Name="MemCntPlayers" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
+            </Button>
+            <Button x:Name="MemCatPlaces" Style="{StaticResource MemCatBtn}">
+              <Grid><TextBlock Text="地点"/><TextBlock x:Name="MemCntPlaces" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
+            </Button>
+            <Button x:Name="MemCatLessons" Style="{StaticResource MemCatBtn}">
+              <Grid><TextBlock Text="经验教训"/><TextBlock x:Name="MemCntLessons" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
+            </Button>
+            <Button x:Name="MemCatPlans" Style="{StaticResource MemCatBtn}">
+              <Grid><TextBlock Text="计划"/><TextBlock x:Name="MemCntPlans" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
+            </Button>
+            <Button x:Name="MemCatKnowledge" Style="{StaticResource MemCatBtn}">
+              <Grid><TextBlock Text="知识要点"/><TextBlock x:Name="MemCntKnowledge" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
+            </Button>
+            <TextBlock Style="{StaticResource Note}" Margin="2,16,0,0"
+              Text="它自己学到的会默默记在这里，不会汇报。你可以看、改、删，也可以手动给它加一条。"/>
+            <TextBlock Style="{StaticResource Note}" Margin="2,10,0,0"
+              Text="记忆存在机器人核心目录，重启不丢；清聊天日志不会动记忆。"/>
+          </StackPanel>
+
+          <Grid Grid.Column="2">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid Margin="0,0,0,10">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock x:Name="MemCatTitle" Style="{StaticResource SecHead}" Text="玩家"/>
+                <TextBlock x:Name="MemCatHint" Style="{StaticResource Note}" Margin="10,1,0,0"
+                           Text="认识的玩家、喜好和规矩"/>
+              </StackPanel>
+              <Button x:Name="BtnMemRefresh" Style="{StaticResource SmallBtn}" Content="刷新"
+                      HorizontalAlignment="Right" Margin="0"/>
+            </Grid>
+            <Border Grid.Row="1" Background="#FCFCF7" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7">
+              <Grid>
+                <ListBox x:Name="MemList" Background="Transparent" BorderThickness="0"
+                         ItemContainerStyle="{StaticResource MemItem}"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+                <TextBlock x:Name="MemEmpty" Style="{StaticResource Note}" Margin="16,14,16,0"
+                           VerticalAlignment="Top" Visibility="Collapsed"
+                           Text="这一类还没有记忆。在下面填好，点「添加为新记忆」给它记一条。"/>
+              </Grid>
+            </Border>
+            <StackPanel Grid.Row="2" Margin="0,13,0,0">
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="86"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="MemTitleLbl" Style="{StaticResource RowLbl}" Text="名字"/>
+                <TextBox x:Name="MemTitle" Grid.Column="1" Style="{StaticResource Inp}"/>
+              </Grid>
+              <Grid Margin="0,9,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="86"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="MemBodyLbl" Style="{StaticResource RowLbl}" Text="喜好 / 规矩" VerticalAlignment="Top" Margin="0,7,0,0"/>
+                <TextBox x:Name="MemBody" Grid.Column="1" Style="{StaticResource Inp}" Height="62" Padding="8,6"
+                         TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"
+                         VerticalScrollBarVisibility="Auto"/>
+              </Grid>
+              <Grid Margin="86,11,0,0">
+                <WrapPanel>
+                  <Button x:Name="BtnMemAdd" Style="{StaticResource PrimaryBtn}" Content="添加为新记忆"/>
+                  <Button x:Name="BtnMemSave" Style="{StaticResource SmallBtn}" Content="保存修改"/>
+                  <Button x:Name="BtnMemDelete" Style="{StaticResource SmallBtn}" Content="删除这条"/>
+                </WrapPanel>
+                <TextBlock x:Name="MemMsg" Style="{StaticResource Note}" HorizontalAlignment="Right"
+                           VerticalAlignment="Center" Text=""/>
+              </Grid>
+            </StackPanel>
+          </Grid>
+        </Grid>
+
         <!-- 日志页 -->
         <Grid Grid.Row="1" x:Name="PageLog" Margin="24,2,24,14" Visibility="Collapsed">
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
           <Grid Margin="0,0,0,10">
             <TextBlock Style="{StaticResource RowLbl}" Text="最近的游戏聊天和机器人日志，3 秒刷新一次"/>
-            <Button x:Name="BtnCopyLog" Style="{StaticResource SmallBtn}" Content="复制日志"
-                    HorizontalAlignment="Right" Margin="0"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+              <Button x:Name="BtnClearLog" Style="{StaticResource SmallBtn}" Content="清空日志" Margin="0,0,8,0"/>
+              <Button x:Name="BtnCopyLog" Style="{StaticResource SmallBtn}" Content="复制日志" Margin="0"/>
+            </StackPanel>
           </Grid>
           <Border Grid.Row="1" Background="#22241F" CornerRadius="7">
             <TextBox x:Name="TxtLog" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"

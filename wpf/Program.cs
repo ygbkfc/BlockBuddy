@@ -114,6 +114,7 @@ namespace BlockBuddy
             }
             catch { }
             WireUi();
+            if (Array.IndexOf(args, "--memtest") >= 0) { MemSelfTest(); return; }
             if (capeOn) F<CheckBox>("ChkCape").IsChecked = true;
             Build3D();
             FillUi();
@@ -134,14 +135,48 @@ namespace BlockBuddy
                 {
                     DispatcherTimer t = new DispatcherTimer();
                     t.Interval = TimeSpan.FromMilliseconds(2500);
+                    bool shotOpened = false;
                     t.Tick += delegate
                     {
+                        // 验收用: --open-version 先展开游戏版本下拉, 下一拍再截图合成
+                        if (!shotOpened && Array.IndexOf(args, "--open-version") >= 0)
+                        {
+                            shotOpened = true;
+                            F<ComboBox>("CmbVersion").IsDropDownOpen = true;
+                            t.Interval = TimeSpan.FromMilliseconds(900);
+                            return;
+                        }
                         t.Stop();
                         try
                         {
                             int w = (int)win.ActualWidth, h = (int)win.ActualHeight;
                             RenderTargetBitmap rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
                             rtb.Render(win);
+                            if (shotOpened)
+                            {
+                                ComboBox cmb = F<ComboBox>("CmbVersion");
+                                System.Windows.Controls.Primitives.Popup pop =
+                                    cmb.Template.FindName("PART_Popup", cmb) as System.Windows.Controls.Primitives.Popup;
+                                if (pop != null && pop.Child != null)
+                                {
+                                    FrameworkElement child = (FrameworkElement)pop.Child;
+                                    child.UpdateLayout();
+                                    RenderTargetBitmap prtb = new RenderTargetBitmap(
+                                        Math.Max(1, (int)child.ActualWidth), Math.Max(1, (int)child.ActualHeight),
+                                        96, 96, PixelFormats.Pbgra32);
+                                    prtb.Render(child);
+                                    Point pos = cmb.TranslatePoint(new Point(0, cmb.ActualHeight), win);
+                                    DrawingVisual dv = new DrawingVisual();
+                                    using (DrawingContext dc = dv.RenderOpen())
+                                    {
+                                        dc.DrawImage(rtb, new Rect(0, 0, w, h));
+                                        dc.DrawImage(prtb, new Rect(pos.X, pos.Y, child.ActualWidth, child.ActualHeight));
+                                    }
+                                    RenderTargetBitmap comp = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+                                    comp.Render(dv);
+                                    rtb = comp;
+                                }
+                            }
                             using (FileStream fs = new FileStream(shotPath, FileMode.Create))
                             {
                                 PngBitmapEncoder enc = new PngBitmapEncoder();
@@ -227,11 +262,79 @@ namespace BlockBuddy
         }
         int ToInt(string s, int def) { int n; return int.TryParse((s ?? "").Trim(), out n) ? n : def; }
 
+        // 机器人直连支持的版本 (Mineflayer testedVersions, 最高 26.1); 其余版本靠 ViaProxy 翻译 (支持到 26.4)
+        static readonly string[] DirectVersions = { "1.8.8","1.9.4","1.10.2","1.11.2","1.12.2","1.13.2","1.14.4","1.15.2","1.16.5","1.17.1","1.18.2","1.19","1.19.2","1.19.3","1.19.4","1.20.1","1.20.2","1.20.4","1.20.6","1.21.1","1.21.3","1.21.4","1.21.5","1.21.6","1.21.8","1.21.9","1.21.11","26.1" };
+        static bool NeedsVia(string v) { return Array.IndexOf(DirectVersions, (v ?? "").Trim()) < 0; }
+        static int[] VerParts(string v)
+        {
+            string[] ps = (v ?? "").Trim().Split('.'); int[] r = new int[3];
+            for (int i = 0; i < ps.Length && i < 3; i++) int.TryParse(ps[i], out r[i]);
+            return r;
+        }
+        static bool NewerThan(string v, string limit)
+        {
+            int[] a = VerParts(v), b = VerParts(limit);
+            for (int i = 0; i < 3; i++) { if (a[i] != b[i]) return a[i] > b[i]; }
+            return false;
+        }
+        void UpdateVersionHint(bool autoEnableVia)
+        {
+            string v = F<ComboBox>("CmbVersion").Text.Trim();
+            if (v == "") v = "26.4";
+            CheckBox chk = F<CheckBox>("ChkVia");
+            if (NeedsVia(v) && autoEnableVia) chk.IsChecked = true;
+            string hint;
+            if (!NeedsVia(v))
+                hint = v + " 机器人能直接进，不用翻译工具（开了也能进，多绕一层）。";
+            else if (NewerThan(v, "26.4"))
+                hint = v + " 太新了，翻译工具目前支持到 26.4，这个版本可能进不去。";
+            else
+                hint = v + " 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 " + v + " 进服。";
+            if (NeedsVia(v) && chk.IsChecked != true)
+                hint += "你把翻译工具关了，这样进不去（除非服务器自己装了跨版本插件）。";
+            F<TextBlock>("VersionHint").Text = hint;
+        }
+
+        // 地址框粘贴了「域名:端口号」整段时自动拆开: 冒号前是地址, 冒号后是端口
+        bool SplitHostPort(string raw)
+        {
+            string s = (raw ?? "").Trim();
+            int scheme = s.IndexOf("://");
+            if (scheme >= 0) s = s.Substring(scheme + 3);
+            s = s.TrimEnd('/');
+            string host = s, port = null;
+            if (s.StartsWith("["))
+            {
+                int close = s.IndexOf(']');
+                if (close > 0)
+                {
+                    host = s.Substring(1, close - 1);
+                    if (close + 1 < s.Length && s[close + 1] == ':') port = s.Substring(close + 2);
+                }
+            }
+            else
+            {
+                int colon = s.LastIndexOf(':');
+                if (colon > 0 && colon < s.Length - 1)
+                {
+                    string tail = s.Substring(colon + 1);
+                    int p;
+                    if (int.TryParse(tail, out p) && p >= 1 && p <= 65535)
+                    { host = s.Substring(0, colon); port = tail; }
+                }
+            }
+            if (port == null) return false;
+            F<TextBox>("TxtHost").Text = host.Trim();
+            F<TextBox>("TxtPort").Text = port.Trim();
+            return true;
+        }
         void SaveSettings()
         {
+            SplitHostPort(F<TextBox>("TxtHost").Text);
             settings["serverHost"] = F<TextBox>("TxtHost").Text.Trim();
             settings["serverPort"] = ToInt(F<TextBox>("TxtPort").Text, 25565);
-            settings["serverVersion"] = F<TextBox>("TxtVersion").Text.Trim();
+            string ver = F<ComboBox>("CmbVersion").Text.Trim();
+            settings["serverVersion"] = ver == "" ? "26.4" : ver;
             string botName = F<TextBox>("TxtBotName").Text.Trim();
             settings["botName"] = (botName == "" || string.Equals(botName, "Muse", StringComparison.OrdinalIgnoreCase)) ? "BlockBuddy" : botName;
             settings["ownerName"] = F<TextBox>("TxtOwner").Text.Trim();
@@ -267,7 +370,8 @@ namespace BlockBuddy
         {
             F<TextBox>("TxtHost").Text = S("serverHost");
             F<TextBox>("TxtPort").Text = S("serverPort");
-            F<TextBox>("TxtVersion").Text = S("serverVersion");
+            F<ComboBox>("CmbVersion").Text = S("serverVersion") == "" ? "26.4" : S("serverVersion");
+            UpdateVersionHint(false);
             F<TextBox>("TxtBotName").Text = S("botName");
             F<TextBox>("TxtOwner").Text = S("ownerName");
             F<CheckBox>("ChkVia").IsChecked = B("useViaProxy");
@@ -302,7 +406,7 @@ namespace BlockBuddy
         // ---------- 界面 ----------
         void ShowPage(string page, string title)
         {
-            string[] pages = { "PageHome", "PageSkin", "PageSettings", "PageAi", "PageLog" };
+            string[] pages = { "PageHome", "PageSkin", "PageSettings", "PageAi", "PageMemory", "PageLog" };
             foreach (string p in pages)
             {
                 FrameworkElement el = F<FrameworkElement>(p);
@@ -327,9 +431,10 @@ namespace BlockBuddy
                 : page == "PageSkin" ? "选一款皮肤，或导入你自己的 MC 皮肤"
                 : page == "PageSettings" ? "性格和行为都在这里调，改完保存"
                 : page == "PageAi" ? "AI 只走云端 API，不填密钥用基础模式陪玩"
+                : page == "PageMemory" ? "它记住的玩家、地点、教训、计划和知识都在这里"
                 : "游戏聊天和机器人日志都在这里";
             try { F<TextBlock>("PageSub").Text = sub; } catch { }
-            string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavLog" };
+            string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavMemory", "NavLog" };
             for (int i = 0; i < navs.Length; i++)
             {
                 Button btn = F<Button>(navs[i]);
@@ -346,22 +451,54 @@ namespace BlockBuddy
             F<Button>("NavSkin").Click += delegate { ShowPage("PageSkin", "皮肤衣柜"); };
             F<Button>("NavSettings").Click += delegate { ShowPage("PageSettings", "服务器与行为"); };
             F<Button>("NavAi").Click += delegate { ShowPage("PageAi", "AI 大脑"); };
+            F<Button>("NavMemory").Click += delegate { ShowPage("PageMemory", "记忆"); RefreshMemory(); };
             F<Button>("NavLog").Click += delegate { ShowPage("PageLog", "聊天与日志"); RefreshStatus(); };
             ShowPage("PageHome", "首页启动");
             if (startPage == "ai") ShowPage("PageAi", "AI 大脑");
             else if (startPage == "skin") ShowPage("PageSkin", "皮肤衣柜");
             else if (startPage == "settings") ShowPage("PageSettings", "服务器与行为");
+            else if (startPage == "memory") { ShowPage("PageMemory", "记忆"); RefreshMemory(); }
             else if (startPage == "log") ShowPage("PageLog", "聊天与日志");
             F<Button>("BtnMin").Click += delegate { win.WindowState = WindowState.Minimized; };
             F<Button>("BtnClose").Click += delegate { win.Close(); };
             F<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
+            F<Button>("BtnSaveHost").Click += delegate
+            {
+                SaveSettings();
+                Button b = F<Button>("BtnSaveHost");
+                b.Content = "✓ 已保存";
+                DispatcherTimer t = new DispatcherTimer();
+                t.Interval = TimeSpan.FromMilliseconds(1800);
+                t.Tick += delegate { t.Stop(); b.Content = "保存"; };
+                t.Start();
+            };
+            F<TextBox>("TxtHost").TextChanged += delegate { F<Button>("BtnSaveHost").Content = "保存"; };
+            // 粘贴整段「域名:端口号」自动拆分到地址/端口两框
+            DataObject.AddPastingHandler(F<TextBox>("TxtHost"), delegate(object s, DataObjectPastingEventArgs e)
+            {
+                string text = e.DataObject.GetDataPresent(DataFormats.Text)
+                    ? e.DataObject.GetData(DataFormats.Text) as string : null;
+                if (text != null && SplitHostPort(text)) e.CancelCommand();
+            });
+            F<TextBox>("TxtHost").LostFocus += delegate { SplitHostPort(F<TextBox>("TxtHost").Text); };
             F<Button>("BtnSave1").Click += delegate { SaveSettings(); };
             F<Button>("BtnSave2").Click += delegate { SaveSettings(); };
             F<Button>("BtnSave3").Click += delegate { SaveSettings(); };
             F<Button>("BtnLaunch").Click += delegate { SaveSettings(); StartBot(); };
             F<Button>("BtnStop").Click += delegate { StopBot(); };
             F<Button>("BtnCopyLog").Click += delegate { try { Clipboard.SetText(F<TextBox>("TxtLog").Text); } catch { } };
+            F<Button>("BtnClearLog").Click += delegate { ClearLog(); };
+            F<Button>("MemCatPlayers").Click += delegate { SwitchMemCat("players"); };
+            F<Button>("MemCatPlaces").Click += delegate { SwitchMemCat("places"); };
+            F<Button>("MemCatLessons").Click += delegate { SwitchMemCat("lessons"); };
+            F<Button>("MemCatPlans").Click += delegate { SwitchMemCat("plans"); };
+            F<Button>("MemCatKnowledge").Click += delegate { SwitchMemCat("knowledge"); };
+            F<Button>("BtnMemRefresh").Click += delegate { RefreshMemory(); };
+            F<Button>("BtnMemAdd").Click += delegate { AddMemory(); };
+            F<Button>("BtnMemSave").Click += delegate { SaveMemoryEdit(); };
+            F<Button>("BtnMemDelete").Click += delegate { DeleteMemory(); };
+            F<ListBox>("MemList").SelectionChanged += delegate { FillMemEditor(); };
             F<Button>("BtnSay").Click += delegate { SendCmd("say " + F<TextBox>("TxtSay").Text.Trim()); };
             F<Button>("BtnSurvival").Click += delegate { SendCmd("survival"); };
             F<Button>("BtnStopCmd").Click += delegate { SendCmd("stop"); };
@@ -397,6 +534,14 @@ namespace BlockBuddy
             F<Button>("BtnFront").Click += delegate { yawTarget = 0; };
             F<Button>("BtnBack").Click += delegate { yawTarget = Math.PI; };
             F<CheckBox>("ChkCape").Click += delegate { capeOn = F<CheckBox>("ChkCape").IsChecked == true; LoadSkin(curSkin); };
+            F<ComboBox>("CmbVersion").SelectionChanged += delegate
+            {
+                ComboBoxItem it = F<ComboBox>("CmbVersion").SelectedItem as ComboBoxItem;
+                if (it != null) F<ComboBox>("CmbVersion").Text = it.Content.ToString();
+                UpdateVersionHint(true);
+            };
+            F<ComboBox>("CmbVersion").LostFocus += delegate { UpdateVersionHint(true); };
+            F<CheckBox>("ChkVia").Click += delegate { UpdateVersionHint(false); };
             Border host = F<Border>("ViewportHost");
             host.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             { dragging = true; dragDist = 0; lastMouse = e.GetPosition(host); host.CaptureMouse(); yawTarget = double.NaN; };
@@ -1007,10 +1152,40 @@ namespace BlockBuddy
         {
             try { File.AppendAllText(logFile, "[" + DateTime.Now.ToString("s") + "] [app] " + line + "\n"); } catch { }
         }
+        void ClearLog()
+        {
+            List<string> targets = new List<string>();
+            targets.Add(logFile);
+            string coreLog = Path.Combine(S("coreDir"), "bot.log");
+            if (!string.Equals(Path.GetFullPath(coreLog), Path.GetFullPath(logFile), StringComparison.OrdinalIgnoreCase))
+                targets.Add(coreLog);
+            List<string> failed = new List<string>();
+            foreach (string target in targets)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    File.WriteAllText(target, "", new UTF8Encoding(false));
+                }
+                catch { failed.Add(target); }
+            }
+            F<TextBox>("TxtLog").Text = "还没聊天记录";
+            RefreshStatus();
+            if (failed.Count > 0)
+                MessageBox.Show("有日志文件被占用，没清掉：\n" + string.Join("\n", failed.ToArray()),
+                    "清空日志", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
         void StartBot()
         {
             if (botProc != null && !botProc.HasExited) { Msg("机器人已经在运行"); return; }
             if (S("serverHost") == "") { Msg("先填服务器地址再启动"); return; }
+            if (NeedsVia(S("serverVersion")) && !B("useViaProxy"))
+            {
+                settings["useViaProxy"] = true;
+                F<CheckBox>("ChkVia").IsChecked = true;
+                UpdateVersionHint(false);
+                Msg(S("serverVersion") + " 需要翻译工具，已自动打开");
+            }
             string core = S("coreDir");
             if (!File.Exists(Path.Combine(core, "bot.js"))) { Msg("找不到机器人核心: " + core); return; }
             // 已有旧双击机器人时拒绝重复启动防顶号
@@ -1050,7 +1225,7 @@ namespace BlockBuddy
                     psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
                     psi.EnvironmentVariables["MC_HOST"] = B("useViaProxy") ? "127.0.0.1" : S("serverHost");
                     psi.EnvironmentVariables["MC_PORT"] = B("useViaProxy") ? viaPort.ToString() : S("serverPort");
-                    psi.EnvironmentVariables["MC_VERSION"] = "26.1";
+                    psi.EnvironmentVariables["MC_VERSION"] = B("useViaProxy") ? "26.1" : S("serverVersion");
                     psi.EnvironmentVariables["MC_USERNAME"] = S("botName") == "" ? "BlockBuddy" : S("botName");
                     psi.EnvironmentVariables["MC_CMD_FILE"] = cmdFile;
                     psi.EnvironmentVariables["MC_LOG_FILE"] = logFile;
@@ -1118,7 +1293,11 @@ namespace BlockBuddy
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     Dictionary<string, object> body = new Dictionary<string, object>();
                     body["model"] = S("aiModel"); body["max_tokens"] = 100;
-                    body["messages"] = new object[] { new Dictionary<string, object> {
+                    string memSum = MemorySummary();
+                    body["messages"] = new object[] {
+                        new Dictionary<string, object> { { "role", "system" },
+                            { "content", "你是 Minecraft 陪玩机器人 BlockBuddy。" + (memSum == "" ? "" : "你的长期记忆: " + memSum) } },
+                        new Dictionary<string, object> {
                         { "role", "user" }, { "content", "用一句话介绍你自己，你是 Minecraft 陪玩机器人。" } } };
                     byte[] data = Encoding.UTF8.GetBytes(js.Serialize(body));
                     using (Stream st = req.GetRequestStream()) st.Write(data, 0, data.Length);
@@ -1203,6 +1382,480 @@ namespace BlockBuddy
                 }));
             });
             th.IsBackground = true; th.Start();
+        }
+
+        // ---------- 记忆页: 长期记忆分类管理 ----------
+        // 数据与机器人核心共用: coreDir/memory.json(玩家/地点/教训/计划) + knowledge.json(知识要点)。
+        // 只增改自己认识的字段, 其他字段原样保留; 机器人自己学到的默默记, 这里给主人看和管。
+        class MemEntry
+        {
+            public string Cat, Source, Title, Body, Meta, RefKey;
+            public int Index;
+        }
+        string memCat = "players";
+        List<MemEntry> memEntries = new List<MemEntry>();
+        Dictionary<string, object> memDoc, knowDoc;
+
+        string MemFile() { return Path.Combine(S("coreDir"), "memory.json"); }
+        string KnowFile() { return Path.Combine(S("coreDir"), "knowledge.json"); }
+        Dictionary<string, object> ReadJsonDoc(string file)
+        {
+            try
+            {
+                if (!File.Exists(file)) return new Dictionary<string, object>();
+                string raw = File.ReadAllText(file, Encoding.UTF8).TrimStart('\uFEFF');
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> d = js.Deserialize<Dictionary<string, object>>(raw);
+                return d ?? new Dictionary<string, object>();
+            }
+            catch { return new Dictionary<string, object>(); }
+        }
+        void WriteJsonDoc(string file, Dictionary<string, object> doc)
+        {
+            try
+            {
+                string bak = file + ".bak-memorypage";
+                if (File.Exists(file) && !File.Exists(bak)) File.Copy(file, bak);
+            }
+            catch { }
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            File.WriteAllText(file, js.Serialize(doc), new UTF8Encoding(false));
+        }
+        ArrayList DocArr(Dictionary<string, object> doc, string key)
+        {
+            object v;
+            if (doc.TryGetValue(key, out v) && v is ArrayList) return (ArrayList)v;
+            ArrayList a = new ArrayList();
+            doc[key] = a;
+            return a;
+        }
+        string DStr(Dictionary<string, object> d, string key)
+        {
+            object v;
+            return d != null && d.TryGetValue(key, out v) && v != null ? v.ToString() : "";
+        }
+        string MemDate(string at)
+        {
+            if (at == null || at.Length < 10) return "";
+            return at.Substring(0, 10);
+        }
+        string Trunc(string s, int n)
+        {
+            s = (s ?? "").Replace("\r", " ").Replace("\n", " ");
+            return s.Length <= n ? s : s.Substring(0, n) + "…";
+        }
+
+        List<MemEntry> BuildMemEntries(string cat)
+        {
+            List<MemEntry> list = new List<MemEntry>();
+            if (cat == "players")
+            {
+                HashSet<string> noted = new HashSet<string>();
+                ArrayList notes = DocArr(memDoc, "playerNotes");
+                for (int i = 0; i < notes.Count; i++)
+                {
+                    Dictionary<string, object> n = notes[i] as Dictionary<string, object>;
+                    if (n == null) continue;
+                    noted.Add(DStr(n, "name"));
+                    list.Add(new MemEntry { Cat = cat, Source = "playerNotes", Index = i,
+                        Title = DStr(n, "name"), Body = DStr(n, "note"), Meta = MemDate(DStr(n, "at")) });
+                }
+                ArrayList known = DocArr(memDoc, "knownPlayers");
+                for (int i = 0; i < known.Count; i++)
+                {
+                    string name = known[i] == null ? "" : known[i].ToString();
+                    if (name == "" || noted.Contains(name)) continue;
+                    list.Add(new MemEntry { Cat = cat, Source = "knownPlayers", Index = i,
+                        Title = name, Body = "", Meta = "认识的玩家，还没记喜好规矩" });
+                }
+            }
+            else if (cat == "places")
+            {
+                bool hasMark = false, hasHome = false;
+                ArrayList places = DocArr(memDoc, "places");
+                for (int i = 0; i < places.Count; i++)
+                {
+                    Dictionary<string, object> p = places[i] as Dictionary<string, object>;
+                    if (p == null) continue;
+                    string name = DStr(p, "name");
+                    if (name == "标记地点") hasMark = true;
+                    if (name == "家") hasHome = true;
+                    string body = DStr(p, "x") + ", " + DStr(p, "z");
+                    if (DStr(p, "note") != "") body += "；" + DStr(p, "note");
+                    list.Add(new MemEntry { Cat = cat, Source = "places", Index = i,
+                        Title = name, Body = body, Meta = MemDate(DStr(p, "at")) });
+                }
+                object mv;
+                if (!hasMark && memDoc.TryGetValue("markedLocation", out mv) && mv is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> m = (Dictionary<string, object>)mv;
+                    string body = DStr(m, "x") + ", " + DStr(m, "z");
+                    if (DStr(m, "note") != "") body += "；" + DStr(m, "note");
+                    list.Add(new MemEntry { Cat = cat, Source = "markedLocation", Index = -1,
+                        Title = "标记地点", Body = body, Meta = "以后要去安家的位置，现在先不去" });
+                }
+                if (!hasHome && BS("homeX") != "" && BS("homeZ") != "")
+                    list.Add(new MemEntry { Cat = cat, Source = "home", Index = -1,
+                        Title = "家", Body = BS("homeX") + ", " + BS("homeZ"), Meta = "固定家地点" });
+            }
+            else if (cat == "lessons" || cat == "plans")
+            {
+                ArrayList arr = DocArr(memDoc, cat);
+                for (int i = arr.Count - 1; i >= 0; i--) // 新的在前
+                {
+                    Dictionary<string, object> e = arr[i] as Dictionary<string, object>;
+                    if (e == null) continue;
+                    string from = DStr(e, "from");
+                    list.Add(new MemEntry { Cat = cat, Source = cat, Index = i,
+                        Title = cat == "plans" ? from : "",
+                        Body = DStr(e, "text"),
+                        Meta = (from != "" && cat == "lessons" ? from + " · " : "") + MemDate(DStr(e, "at")) });
+                }
+            }
+            else if (cat == "knowledge")
+            {
+                List<string> keys = new List<string>(knowDoc.Keys);
+                keys.Sort();
+                foreach (string k in keys)
+                    list.Add(new MemEntry { Cat = cat, Source = "knowledge", Index = -1, RefKey = k,
+                        Title = k, Body = knowDoc[k] == null ? "" : knowDoc[k].ToString(), Meta = "知识库" });
+                ArrayList taught = DocArr(memDoc, "taught");
+                for (int i = taught.Count - 1; i >= 0; i--)
+                {
+                    Dictionary<string, object> e = taught[i] as Dictionary<string, object>;
+                    if (e == null) continue;
+                    list.Add(new MemEntry { Cat = cat, Source = "taught", Index = i,
+                        Title = "玩家教的", Body = DStr(e, "text"),
+                        Meta = (DStr(e, "from") != "" ? DStr(e, "from") + " · " : "") + MemDate(DStr(e, "at")) });
+                }
+            }
+            return list;
+        }
+
+        string[] MemCatMeta(string cat)
+        {
+            // 标题, 说明, 标题框标签, 内容框标签
+            if (cat == "places") return new string[] { "地点", "家、标记地和记住的位置，内容填「X, Z；备注」", "地点名", "坐标 / 备注" };
+            if (cat == "lessons") return new string[] { "经验教训", "死过、卡过、学乖了的事情，新的在前", "标题（可空）", "教训内容" };
+            if (cat == "plans") return new string[] { "计划", "玩家说过的计划和它自己的打算，新的在前", "谁的计划", "计划内容" };
+            if (cat == "knowledge") return new string[] { "知识要点", "MC 小知识和玩家教它的东西", "知识点", "要点内容" };
+            return new string[] { "玩家", "认识的玩家、喜好和规矩", "名字", "喜好 / 规矩" };
+        }
+        void SwitchMemCat(string cat)
+        {
+            memCat = cat;
+            RefreshMemory();
+        }
+        void RefreshMemory()
+        {
+            memDoc = ReadJsonDoc(MemFile());
+            knowDoc = ReadJsonDoc(KnowFile());
+            string[] cats = { "players", "places", "lessons", "plans", "knowledge" };
+            string[] btns = { "MemCatPlayers", "MemCatPlaces", "MemCatLessons", "MemCatPlans", "MemCatKnowledge" };
+            string[] cnts = { "MemCntPlayers", "MemCntPlaces", "MemCntLessons", "MemCntPlans", "MemCntKnowledge" };
+            for (int i = 0; i < cats.Length; i++)
+            {
+                F<Button>(btns[i]).Tag = cats[i] == memCat ? "on" : "";
+                F<Button>(btns[i]).FontWeight = cats[i] == memCat ? FontWeights.Bold : FontWeights.Normal;
+                F<TextBlock>(cnts[i]).Text = BuildMemEntries(cats[i]).Count.ToString();
+            }
+            string[] meta = MemCatMeta(memCat);
+            F<TextBlock>("MemCatTitle").Text = meta[0];
+            F<TextBlock>("MemCatHint").Text = meta[1];
+            F<TextBlock>("MemTitleLbl").Text = meta[2];
+            F<TextBlock>("MemBodyLbl").Text = meta[3];
+            memEntries = BuildMemEntries(memCat);
+            ListBox lb = F<ListBox>("MemList");
+            lb.Items.Clear();
+            foreach (MemEntry e in memEntries)
+            {
+                StackPanel sp = new StackPanel();
+                TextBlock t = new TextBlock();
+                t.Text = e.Title != "" ? e.Title : Trunc(e.Body, 34);
+                t.FontSize = 13.5; t.FontWeight = FontWeights.Bold;
+                t.Foreground = new SolidColorBrush(Color.FromRgb(0x2F, 0x33, 0x2A));
+                t.TextTrimming = TextTrimming.CharacterEllipsis;
+                sp.Children.Add(t);
+                if (e.Body != "" && e.Title != "")
+                {
+                    TextBlock b = new TextBlock();
+                    b.Text = Trunc(e.Body, 90);
+                    b.FontSize = 12.5; b.Foreground = new SolidColorBrush(Color.FromRgb(0x5B, 0x5E, 0x53));
+                    b.TextWrapping = TextWrapping.Wrap; b.Margin = new Thickness(0, 3, 0, 0);
+                    sp.Children.Add(b);
+                }
+                if (e.Meta != "")
+                {
+                    TextBlock m = new TextBlock();
+                    m.Text = e.Meta; m.FontSize = 11.5;
+                    m.Foreground = new SolidColorBrush(Color.FromRgb(0x8A, 0x8D, 0x7E));
+                    m.Margin = new Thickness(0, 3, 0, 0);
+                    sp.Children.Add(m);
+                }
+                ListBoxItem item = new ListBoxItem();
+                item.Content = sp;
+                item.Tag = e;
+                lb.Items.Add(item);
+            }
+            F<TextBlock>("MemEmpty").Visibility = memEntries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            F<TextBox>("MemTitle").Text = "";
+            F<TextBox>("MemBody").Text = "";
+            bool running = botProc != null && !botProc.HasExited;
+            F<TextBlock>("MemMsg").Text = running ? "机器人运行中，改动可能被它覆盖，建议停下再改" : "";
+        }
+        MemEntry SelectedMem()
+        {
+            ListBoxItem item = F<ListBox>("MemList").SelectedItem as ListBoxItem;
+            return item == null ? null : item.Tag as MemEntry;
+        }
+        void FillMemEditor()
+        {
+            MemEntry e = SelectedMem();
+            if (e == null) return;
+            F<TextBox>("MemTitle").Text = e.Title;
+            F<TextBox>("MemBody").Text = e.Body;
+        }
+        bool ParsePlaceBody(string body, out string x, out string z, out string note)
+        {
+            x = ""; z = ""; note = "";
+            Match m = Regex.Match(body ?? "", @"(-?\d+)\s*[,，]\s*(-?\d+)\s*[；;]?\s*(.*)");
+            if (!m.Success) return false;
+            x = m.Groups[1].Value; z = m.Groups[2].Value; note = m.Groups[3].Value.Trim();
+            return true;
+        }
+        Dictionary<string, object> NewMemObj(params string[] kv)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            for (int i = 0; i + 1 < kv.Length; i += 2) d[kv[i]] = kv[i + 1];
+            return d;
+        }
+        string NowIso() { return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"); }
+        void MemSay(string s) { F<TextBlock>("MemMsg").Text = s; }
+
+        void AddMemory()
+        {
+            string title = F<TextBox>("MemTitle").Text.Trim();
+            string body = F<TextBox>("MemBody").Text.Trim();
+            if (memDoc == null) RefreshMemory();
+            if (memCat == "players")
+            {
+                if (title == "") { MemSay("先填玩家名字"); return; }
+                DocArr(memDoc, "playerNotes").Add(NewMemObj("name", title, "note", body, "at", NowIso()));
+                ArrayList known = DocArr(memDoc, "knownPlayers");
+                bool has = false;
+                foreach (object o in known) if (o != null && o.ToString() == title) has = true;
+                if (!has) known.Add(title);
+            }
+            else if (memCat == "places")
+            {
+                string x, z, note;
+                if (title == "") { MemSay("先填地点名"); return; }
+                if (!ParsePlaceBody(body, out x, out z, out note)) { MemSay("坐标格式不对，填「X, Z；备注」"); return; }
+                Dictionary<string, object> p = NewMemObj("name", title, "note", note, "at", NowIso());
+                p["x"] = ToInt(x, 0); p["z"] = ToInt(z, 0);
+                DocArr(memDoc, "places").Add(p);
+            }
+            else if (memCat == "lessons" || memCat == "plans")
+            {
+                if (body == "") { MemSay("先填内容"); return; }
+                DocArr(memDoc, memCat).Add(NewMemObj("at", NowIso(), "from", title, "text", body));
+            }
+            else if (memCat == "knowledge")
+            {
+                if (title == "" || body == "") { MemSay("知识点和内容都要填"); return; }
+                knowDoc[title] = body;
+                WriteJsonDoc(KnowFile(), knowDoc);
+                RefreshMemory(); MemSay("已记住");
+                return;
+            }
+            WriteJsonDoc(MemFile(), memDoc);
+            RefreshMemory(); MemSay("已记住");
+        }
+
+        void SaveMemoryEdit()
+        {
+            MemEntry e = SelectedMem();
+            if (e == null) { MemSay("先在上面选一条再改"); return; }
+            string title = F<TextBox>("MemTitle").Text.Trim();
+            string body = F<TextBox>("MemBody").Text.Trim();
+            if (e.Source == "playerNotes")
+            {
+                if (title == "") { MemSay("名字不能空"); return; }
+                Dictionary<string, object> n = DocArr(memDoc, "playerNotes")[e.Index] as Dictionary<string, object>;
+                if (n != null) { n["name"] = title; n["note"] = body; }
+            }
+            else if (e.Source == "knownPlayers")
+            {
+                if (title == "") { MemSay("名字不能空"); return; }
+                DocArr(memDoc, "knownPlayers")[e.Index] = title;
+                if (body != "")
+                    DocArr(memDoc, "playerNotes").Add(NewMemObj("name", title, "note", body, "at", NowIso()));
+            }
+            else if (e.Source == "places" || e.Source == "markedLocation" || e.Source == "home")
+            {
+                string x, z, note;
+                if (!ParsePlaceBody(body, out x, out z, out note)) { MemSay("坐标格式不对，填「X, Z；备注」"); return; }
+                if (e.Source == "places")
+                {
+                    Dictionary<string, object> p = DocArr(memDoc, "places")[e.Index] as Dictionary<string, object>;
+                    if (p != null) { p["name"] = title; p["x"] = ToInt(x, 0); p["z"] = ToInt(z, 0); p["note"] = note; }
+                }
+                else if (e.Source == "markedLocation")
+                {
+                    Dictionary<string, object> m = NewMemObj("note", note);
+                    m["x"] = ToInt(x, 0); m["z"] = ToInt(z, 0);
+                    memDoc["markedLocation"] = m;
+                    F<TextBox>("TxtMarkX").Text = x; F<TextBox>("TxtMarkZ").Text = z;
+                    SaveSettings();
+                }
+                else
+                {
+                    F<TextBox>("TxtHomeX").Text = x; F<TextBox>("TxtHomeZ").Text = z;
+                    SaveSettings();
+                }
+            }
+            else if (e.Source == "lessons" || e.Source == "plans" || e.Source == "taught")
+            {
+                if (body == "") { MemSay("内容不能空"); return; }
+                Dictionary<string, object> o = DocArr(memDoc, e.Source)[e.Index] as Dictionary<string, object>;
+                if (o != null)
+                {
+                    o["text"] = body;
+                    if (e.Source == "plans") o["from"] = title;
+                }
+            }
+            else if (e.Source == "knowledge")
+            {
+                if (title == "" || body == "") { MemSay("知识点和内容都要填"); return; }
+                if (title != e.RefKey) knowDoc.Remove(e.RefKey);
+                knowDoc[title] = body;
+                WriteJsonDoc(KnowFile(), knowDoc);
+                RefreshMemory(); MemSay("已保存");
+                return;
+            }
+            WriteJsonDoc(MemFile(), memDoc);
+            RefreshMemory(); MemSay("已保存");
+        }
+
+        void DeleteMemory()
+        {
+            MemEntry e = SelectedMem();
+            if (e == null) { MemSay("先在上面选一条再删"); return; }
+            string label = e.Title != "" ? e.Title : Trunc(e.Body, 20);
+            if (MessageBox.Show("删除这条记忆？\n\n" + label, "BlockBuddy 记忆",
+                MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+            if (e.Source == "knowledge")
+            {
+                knowDoc.Remove(e.RefKey);
+                WriteJsonDoc(KnowFile(), knowDoc);
+            }
+            else if (e.Source == "markedLocation")
+            {
+                memDoc.Remove("markedLocation");
+                WriteJsonDoc(MemFile(), memDoc);
+            }
+            else if (e.Source == "home")
+            {
+                F<TextBox>("TxtHomeX").Text = ""; F<TextBox>("TxtHomeZ").Text = "";
+                SaveSettings();
+            }
+            else
+            {
+                ArrayList arr = DocArr(memDoc, e.Source);
+                if (e.Index >= 0 && e.Index < arr.Count) arr.RemoveAt(e.Index);
+                WriteJsonDoc(MemFile(), memDoc);
+            }
+            RefreshMemory(); MemSay("已删除");
+        }
+
+        // AI 决策时注入的长期记忆摘要 (与 server.js 同一份规则)
+        string MemorySummary()
+        {
+            try
+            {
+                Dictionary<string, object> mem = ReadJsonDoc(MemFile());
+                List<string> parts = new List<string>();
+                ArrayList notes = DocArr(mem, "playerNotes");
+                foreach (object o in notes)
+                {
+                    Dictionary<string, object> n = o as Dictionary<string, object>;
+                    if (n != null && DStr(n, "note") != "")
+                        parts.Add("玩家" + DStr(n, "name") + ": " + Trunc(DStr(n, "note"), 60));
+                }
+                ArrayList places = DocArr(mem, "places");
+                foreach (object o in places)
+                {
+                    Dictionary<string, object> p = o as Dictionary<string, object>;
+                    if (p != null) parts.Add("地点" + DStr(p, "name") + "在" + DStr(p, "x") + "," + DStr(p, "z"));
+                }
+                object mv;
+                if (mem.TryGetValue("markedLocation", out mv) && mv is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> m = (Dictionary<string, object>)mv;
+                    parts.Add("标记地点" + DStr(m, "x") + "," + DStr(m, "z") + "(先不去)");
+                }
+                ArrayList lessons = DocArr(mem, "lessons");
+                for (int i = Math.Max(0, lessons.Count - 5); i < lessons.Count; i++)
+                {
+                    Dictionary<string, object> e = lessons[i] as Dictionary<string, object>;
+                    if (e != null) parts.Add("教训: " + Trunc(DStr(e, "text"), 60));
+                }
+                ArrayList plans = DocArr(mem, "plans");
+                if (plans.Count > 0)
+                {
+                    Dictionary<string, object> e = plans[plans.Count - 1] as Dictionary<string, object>;
+                    if (e != null) parts.Add("最近计划: " + Trunc(DStr(e, "text"), 80));
+                }
+                ArrayList taught = DocArr(mem, "taught");
+                for (int i = Math.Max(0, taught.Count - 5); i < taught.Count; i++)
+                {
+                    Dictionary<string, object> e = taught[i] as Dictionary<string, object>;
+                    if (e != null) parts.Add("玩家教过: " + Trunc(DStr(e, "text"), 60));
+                }
+                if (parts.Count > 24) parts = parts.GetRange(0, 24);
+                return parts.Count == 0 ? "" : string.Join("；", parts.ToArray());
+            }
+            catch { return ""; }
+        }
+
+
+        // 记忆页自测: 对真实 memory.json 做添加->修改->删除往返, 测完清理, 结果写 memtest.log
+        void MemSelfTest()
+        {
+            string log = "";
+            try
+            {
+                memCat = "lessons";
+                RefreshMemory();
+                int before = memEntries.Count;
+                F<TextBox>("MemTitle").Text = "自测";
+                F<TextBox>("MemBody").Text = "记忆页自测条目（测完自动删）";
+                AddMemory();
+                bool added = memEntries.Count == before + 1;
+                // 选中刚加的条目 (lessons 新的在前, 第一条)
+                F<ListBox>("MemList").SelectedIndex = 0;
+                FillMemEditor();
+                F<TextBox>("MemBody").Text = "记忆页自测条目已修改（测完自动删）";
+                SaveMemoryEdit();
+                bool edited = memEntries.Count == before + 1 && memEntries[0].Body.Contains("已修改");
+                F<ListBox>("MemList").SelectedIndex = 0;
+                // 跳过确认框直接删: 复刻 DeleteMemory 的删除段
+                MemEntry e = SelectedMem();
+                ArrayList arr = DocArr(memDoc, e.Source);
+                arr.RemoveAt(e.Index);
+                WriteJsonDoc(MemFile(), memDoc);
+                RefreshMemory();
+                bool deleted = memEntries.Count == before;
+                log = "before=" + before + " added=" + added + " edited=" + edited + " deleted=" + deleted
+                    + " players=" + BuildMemEntries("players").Count
+                    + " places=" + BuildMemEntries("places").Count
+                    + " plans=" + BuildMemEntries("plans").Count
+                    + " knowledge=" + BuildMemEntries("knowledge").Count
+                    + " summaryLen=" + MemorySummary().Length;
+            }
+            catch (Exception ex) { log = "FAIL " + ex; }
+            try { File.WriteAllText(Path.Combine(appDir, "memtest.log"), log); } catch { }
+            Environment.Exit(log.Contains("added=True") && log.Contains("deleted=True") ? 0 : 1);
         }
 
         // ---------- 状态 ----------

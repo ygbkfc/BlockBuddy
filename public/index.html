@@ -34,12 +34,14 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 </section>
 
 <section class="card"><h2>服务器与机器人</h2>
-<label>服务器地址</label><input id="serverHost" placeholder="例如 play.example.com">
-<div class="row"><div><label>端口</label><input id="serverPort" type="number"></div>
-<div><label>服务器版本</label><input id="serverVersion" placeholder="26.4"></div></div>
+<label>服务器地址（冒号前）</label><input id="serverHost" placeholder="填你的服务器地址">
+<p class="note">穿透地址是「域名:端口号」：冒号前填地址，冒号后填端口。整段粘贴到地址框会自动拆开。</p>
+<div class="row"><div><label>端口（冒号后）</label><input id="serverPort" type="number" placeholder="冒号后，例如 25565"></div>
+<div><label>游戏版本（可选可手填）</label><input id="serverVersion" list="versionList" placeholder="26.4"><datalist id="versionList"><option value="26.4"><option value="26.3"><option value="26.2"><option value="26.1"><option value="1.21.11"><option value="1.21.9"><option value="1.21.8"><option value="1.21.6"><option value="1.21.5"><option value="1.21.4"><option value="1.21.3"><option value="1.21.1"><option value="1.20.6"><option value="1.20.4"><option value="1.20.2"><option value="1.20.1"><option value="1.19.4"><option value="1.19.3"><option value="1.19.2"><option value="1.19"><option value="1.18.2"><option value="1.17.1"><option value="1.16.5"><option value="1.15.2"><option value="1.14.4"><option value="1.13.2"><option value="1.12.2"><option value="1.11.2"><option value="1.10.2"><option value="1.9.4"><option value="1.8.8"></datalist></div></div>
 <div class="row"><div><label>机器人名字</label><input id="botName"></div>
 <div><label>主人游戏名（可空）</label><input id="ownerName"></div></div>
-<label class="switch"><input type="checkbox" id="useViaProxy"> 用翻译工具进新版本服（26.4 必开）</label>
+<label class="switch"><input type="checkbox" id="useViaProxy"> 用翻译工具进服（ViaProxy）</label>
+<p class="note" id="versionHint"></p>
 <label>机器人核心目录（一般不用改）</label><input id="coreDir">
 </section>
 
@@ -93,6 +95,18 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <p class="note"><b>皮肤限制说清：</b>离线服里机器人皮肤默认是系统默认样子，软件里选的皮肤不会自动让所有人看见。要让所有人看见，选一种：①用正版账号登录并在官网换肤；②服务器装 SkinsRestorer 皮肤插件后在游戏里设置；③把导出的皮肤文件发给服主配置。面板里先预览和导出，接入方式就是这三条。</p>
 </section>
 
+<section class="card"><h2>记忆</h2>
+<p class="note">它自己学到的会默默记在这里，不会汇报。你可以看、改、删，也可以手动给它加一条。记忆存在机器人核心目录，重启不丢；清聊天日志不会动记忆。</p>
+<div class="skinBtns" id="memCats"></div>
+<div id="memList" style="max-height:300px;overflow:auto;margin-top:10px"></div>
+<label id="memTitleLbl">名字</label><input id="memTitle">
+<label id="memBodyLbl">喜好 / 规矩</label><textarea id="memBody" rows="3"></textarea>
+<div class="btns"><button class="btn" onclick="memAdd()">添加为新记忆</button>
+<button class="btn ghost" onclick="memSave()">保存修改</button>
+<button class="btn ghost" onclick="memDelete()">删除这条</button></div>
+<div class="msg" id="memMsg"></div>
+</section>
+
 <section class="card"><h2>游戏聊天</h2><div id="chat">还没聊天记录</div></section>
 </main>
 <div style="padding:0 28px 28px"><button class="btn" style="font-size:17px;padding:14px 34px" onclick="save()">💾 保存全部设置</button> <span class="msg" id="saveMsg"></span></div>
@@ -105,10 +119,28 @@ async function load(){const s=await api('/api/settings')
  $('useViaProxy').checked=s.useViaProxy;$('aiEnabled').checked=s.aiEnabled
  const b=s.behavior;$('b_survivalFirst').checked=b.survivalFirst;$('b_autoSurvival').checked=b.autoSurvival;$('b_buildHouse').checked=b.buildHouse
  for(const k of['chatFrequency','prankFrequency','followDistance','developmentStage','homeX','homeZ','markX','markZ'])$('b_'+k).value=b[k]??''
- syncRange();curSkin=s.skin;loadSkins()}
+ syncRange();curSkin=s.skin;loadSkins();updateVersionHint(false)}
+
+const DIRECT_VERSIONS=['1.8.8','1.9.4','1.10.2','1.11.2','1.12.2','1.13.2','1.14.4','1.15.2','1.16.5','1.17.1','1.18.2','1.19','1.19.2','1.19.3','1.19.4','1.20.1','1.20.2','1.20.4','1.20.6','1.21.1','1.21.3','1.21.4','1.21.5','1.21.6','1.21.8','1.21.9','1.21.11','26.1']
+function updateVersionHint(autoEnable){
+ const v=$('serverVersion').value.trim()||'26.4', needs=!DIRECT_VERSIONS.includes(v)
+ if(needs&&autoEnable)$('useViaProxy').checked=true
+ let h=!needs?v+' 机器人能直接进，不用翻译工具（开了也能进，多绕一层）。'
+   :v+' 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 '+v+' 进服（翻译工具支持到 26.4）。'
+ if(needs&&!$('useViaProxy').checked)h+='你把翻译工具关了，这样进不去（除非服务器自己装了跨版本插件）。'
+ $('versionHint').textContent=h}
+$('serverVersion').addEventListener('change',()=>updateVersionHint(true))
+$('useViaProxy').addEventListener('change',()=>updateVersionHint(false))
 function syncRange(){$('v_chat').textContent=$('b_chatFrequency').value;$('v_prank').textContent=$('b_prankFrequency').value}
 $('b_chatFrequency').oninput=syncRange;$('b_prankFrequency').oninput=syncRange
-function collect(){return{serverHost:$('serverHost').value.trim(),serverPort:+$('serverPort').value||25565,serverVersion:$('serverVersion').value.trim()||'26.4',
+function splitHostPort(raw){let s=(raw||'').trim().replace(/^[a-z]+:\/\//i,'').replace(/\/$/,'')
+ const m=s.match(/^(?:\[([^\]]+)\]|([^:\s]+)):(\d{1,5})$/);if(!m)return false
+ const p=+m[3];if(p<1||p>65535)return false
+ $('serverHost').value=(m[1]||m[2]).trim();$('serverPort').value=p;return true}
+$('serverHost').addEventListener('paste',e=>{const t=(e.clipboardData||window.clipboardData).getData('text')
+ if(splitHostPort(t))e.preventDefault()})
+$('serverHost').addEventListener('change',()=>splitHostPort($('serverHost').value))
+function collect(){splitHostPort($('serverHost').value);return{serverHost:$('serverHost').value.trim(),serverPort:+$('serverPort').value||25565,serverVersion:$('serverVersion').value.trim()||'26.4',
  botName:$('botName').value.trim()||'BlockBuddy',ownerName:$('ownerName').value.trim(),coreDir:$('coreDir').value.trim(),useViaProxy:$('useViaProxy').checked,
  aiEnabled:$('aiEnabled').checked,aiBaseUrl:$('aiBaseUrl').value.trim(),aiApiKey:$('aiApiKey').value.trim(),aiModel:$('aiModel').value.trim(),
  personality:$('personality').value,personalityCustom:$('personalityCustom').value.trim(),skin:curSkin,
@@ -243,5 +275,27 @@ async function status(){try{const s=await api('/api/status')
  $('stPlan').textContent=s.plan||'-';$('stNote').textContent=s.inventoryNote
  $('chat').innerHTML=s.chat.length?s.chat.map(c=>'&lt;'+c.player+'&gt; '+c.text).join('<br>'):'还没聊天记录'
  $('chat').scrollTop=1e6}catch(e){}}
-load();status();setInterval(status,3000)
+// ---------- 记忆板块 (与 WPF 记忆页共用 /api/memory) ----------
+const MEM_CATS={players:['玩家','名字','喜好 / 规矩'],places:['地点','地点名','坐标 / 备注（X, Z；备注）'],
+ lessons:['经验教训','标题（可空）','教训内容'],plans:['计划','谁的计划','计划内容'],knowledge:['知识要点','知识点','要点内容']}
+let memCat='players',memData={},memSel=null
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+async function loadMemory(){const r=await api('/api/memory');if(!r.ok)return;memData=r.memory;renderMemory()}
+function renderMemory(){
+ $('memCats').innerHTML=Object.keys(MEM_CATS).map(k=>'<button class="'+(k===memCat?'cur':'')+'" onclick="memSwitch(\''+k+'\')">'+MEM_CATS[k][0]+' '+(memData[k]||[]).length+'</button>').join('')
+ $('memTitleLbl').textContent=MEM_CATS[memCat][1];$('memBodyLbl').textContent=MEM_CATS[memCat][2]
+ const list=memData[memCat]||[]
+ $('memList').innerHTML=list.length?list.map((e,i)=>'<div onclick="memPick('+i+')" style="padding:8px 10px;border-bottom:1px solid #e2e8f0;cursor:pointer;'+(memSel===i?'background:#e6efe0;border-radius:8px':'')+'"><b>'+esc(e.title||String(e.body||'').slice(0,34))+'</b>'+(e.body&&e.title?'<div style="font-size:13px;color:#475569">'+esc(String(e.body).slice(0,90))+'</div>':'')+(e.meta?'<div style="font-size:12px;color:#94a3b8">'+esc(e.meta)+'</div>':'')+'</div>').join('')
+  :'<p class="note">这一类还没有记忆，在下面填好点「添加为新记忆」。</p>'}
+function memSwitch(k){memCat=k;memSel=null;$('memTitle').value='';$('memBody').value='';renderMemory()}
+function memPick(i){memSel=i;const e=(memData[memCat]||[])[i];if(!e)return;$('memTitle').value=e.title||'';$('memBody').value=e.body||'';renderMemory()}
+async function memPost(action){const entry=memSel!=null?(memData[memCat]||[])[memSel]:null
+ if(action!=='add'&&!entry){$('memMsg').innerHTML='<span class="err">先在上面选一条</span>';return}
+ if(action==='delete'&&!confirm('删除这条记忆？'))return
+ const r=await api('/api/memory','POST',{action,cat:memCat,entry,title:$('memTitle').value,body:$('memBody').value})
+ if(r.ok){memData=r.memory;memSel=null;$('memTitle').value='';$('memBody').value='';renderMemory();
+  $('memMsg').innerHTML='<span class="ok">'+(action==='delete'?'已删除':'已记住')+'</span>'}
+ else $('memMsg').innerHTML='<span class="err">'+esc(r.error)+'</span>'}
+function memAdd(){memPost('add')}function memSave(){memPost('update')}function memDelete(){memPost('delete')}
+load();status();loadMemory();setInterval(status,3000)
 </script></body></html>
