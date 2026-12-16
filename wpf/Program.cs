@@ -179,7 +179,7 @@ namespace BlockBuddy
             b["markX"] = 1337; b["markZ"] = -1577; b["followDistance"] = 2; b["autoSurvival"] = true;
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["serverHost"] = ""; d["serverPort"] = 25565; d["serverVersion"] = "26.4";
-            d["useViaProxy"] = true; d["viaProxyPort"] = 25568; d["botName"] = "Muse"; d["ownerName"] = "";
+            d["useViaProxy"] = true; d["viaProxyPort"] = 25568; d["botName"] = "BlockBuddy"; d["ownerName"] = "";
             d["coreDir"] = @"D:\USER\Documents\work\muse-bot";
             d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
             d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["personalityCustom"] = "";
@@ -207,6 +207,9 @@ namespace BlockBuddy
                 }
             }
             catch { }
+            // 旧版默认机器人名 Muse 迁移为软件名 BlockBuddy, 其他自定义名不动
+            if (S("botName") == "" || string.Equals(S("botName"), "Muse", StringComparison.OrdinalIgnoreCase))
+                settings["botName"] = "BlockBuddy";
             curSkin = skinArg != "" ? skinArg : S("skin");
             if (curSkin == "" || !File.Exists(Path.Combine(skinDir, curSkin))) curSkin = "卫衣少年.png";
         }
@@ -229,7 +232,8 @@ namespace BlockBuddy
             settings["serverHost"] = F<TextBox>("TxtHost").Text.Trim();
             settings["serverPort"] = ToInt(F<TextBox>("TxtPort").Text, 25565);
             settings["serverVersion"] = F<TextBox>("TxtVersion").Text.Trim();
-            settings["botName"] = F<TextBox>("TxtBotName").Text.Trim();
+            string botName = F<TextBox>("TxtBotName").Text.Trim();
+            settings["botName"] = (botName == "" || string.Equals(botName, "Muse", StringComparison.OrdinalIgnoreCase)) ? "BlockBuddy" : botName;
             settings["ownerName"] = F<TextBox>("TxtOwner").Text.Trim();
             settings["useViaProxy"] = F<CheckBox>("ChkVia").IsChecked == true;
             settings["coreDir"] = F<TextBox>("TxtCoreDir").Text.Trim();
@@ -1047,7 +1051,7 @@ namespace BlockBuddy
                     psi.EnvironmentVariables["MC_HOST"] = B("useViaProxy") ? "127.0.0.1" : S("serverHost");
                     psi.EnvironmentVariables["MC_PORT"] = B("useViaProxy") ? viaPort.ToString() : S("serverPort");
                     psi.EnvironmentVariables["MC_VERSION"] = "26.1";
-                    psi.EnvironmentVariables["MC_USERNAME"] = S("botName") == "" ? "Muse" : S("botName");
+                    psi.EnvironmentVariables["MC_USERNAME"] = S("botName") == "" ? "BlockBuddy" : S("botName");
                     psi.EnvironmentVariables["MC_CMD_FILE"] = cmdFile;
                     psi.EnvironmentVariables["MC_LOG_FILE"] = logFile;
                     if (S("ownerName") != "") psi.EnvironmentVariables["MC_OWNER"] = S("ownerName");

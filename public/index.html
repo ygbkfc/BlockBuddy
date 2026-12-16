@@ -109,7 +109,7 @@ async function load(){const s=await api('/api/settings')
 function syncRange(){$('v_chat').textContent=$('b_chatFrequency').value;$('v_prank').textContent=$('b_prankFrequency').value}
 $('b_chatFrequency').oninput=syncRange;$('b_prankFrequency').oninput=syncRange
 function collect(){return{serverHost:$('serverHost').value.trim(),serverPort:+$('serverPort').value||25565,serverVersion:$('serverVersion').value.trim()||'26.4',
- botName:$('botName').value.trim()||'Muse',ownerName:$('ownerName').value.trim(),coreDir:$('coreDir').value.trim(),useViaProxy:$('useViaProxy').checked,
+ botName:$('botName').value.trim()||'BlockBuddy',ownerName:$('ownerName').value.trim(),coreDir:$('coreDir').value.trim(),useViaProxy:$('useViaProxy').checked,
  aiEnabled:$('aiEnabled').checked,aiBaseUrl:$('aiBaseUrl').value.trim(),aiApiKey:$('aiApiKey').value.trim(),aiModel:$('aiModel').value.trim(),
  personality:$('personality').value,personalityCustom:$('personalityCustom').value.trim(),skin:curSkin,
  behavior:{survivalFirst:$('b_survivalFirst').checked,autoSurvival:$('b_autoSurvival').checked,buildHouse:$('b_buildHouse').checked,
