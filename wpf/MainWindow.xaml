@@ -731,6 +731,9 @@
               <Grid>
                 <ListBox x:Name="MemList" Background="Transparent" BorderThickness="0"
                          ItemContainerStyle="{StaticResource MemItem}"
+                         VirtualizingStackPanel.IsVirtualizing="True"
+                         VirtualizingStackPanel.VirtualizationMode="Recycling"
+                         ScrollViewer.CanContentScroll="True"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
                 <TextBlock x:Name="MemEmpty" Style="{StaticResource Note}" Margin="16,14,16,0"
                            VerticalAlignment="Top" Visibility="Collapsed"
