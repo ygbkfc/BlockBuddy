@@ -33,13 +33,132 @@ const CATALOG = [
   { name: 'eat', args: '{}', desc: '吃背包里的食物' },
   { name: 'sleep', args: '{}', desc: '找附近的床睡觉(夜晚)' },
   { name: 'build', args: '{blueprint:"shelter"}', desc: '用背包方块搭临时小屋' },
+  { name: 'organize', args: '{}', desc: '整理背包: 同类合并, 工具/食物/材料分区排序, 背包满自动存材料进箱子' },
+  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '把材料存进自己的箱子(没箱子用8木板合成并放安全地点), 记住箱子坐标和里面有什么, 工具/食物/火把留随身' },
+  { name: 'retrieve', args: '{item,count}', desc: '按记忆找到存了该物品的箱子, 过去取出并更新记忆' },
   { name: 'wander', args: '{}', desc: '附近随便逛逛探索' },
   { name: 'idle', args: '{}', desc: '原地待机' },
   { name: 'stop', args: '{}', desc: '停下当前技能' }
 ]
 
+// 方块挖掉后掉落物名字(矿石/石头与方块同名不同物, 按掉落物计数才准)
+const DROP_OF = { coal_ore: 'coal', deepslate_coal_ore: 'coal', iron_ore: 'raw_iron',
+  deepslate_iron_ore: 'raw_iron', gold_ore: 'raw_gold', deepslate_gold_ore: 'raw_gold',
+  copper_ore: 'raw_copper', deepslate_copper_ore: 'raw_copper', diamond_ore: 'diamond',
+  deepslate_diamond_ore: 'diamond', emerald_ore: 'emerald', deepslate_emerald_ore: 'emerald',
+  lapis_ore: 'lapis_lazuli', deepslate_lapis_ore: 'lapis_lazuli', redstone_ore: 'redstone',
+  deepslate_redstone_ore: 'redstone', nether_quartz_ore: 'quartz', stone: 'cobblestone',
+  grass_block: 'dirt', glowstone: 'glowstone_dust' }
+
+// ---------- 背包整理/箱子记忆的纯逻辑(可单测, 不碰机器人) ----------
+const TOOL_RE = /(pickaxe|_axe|shovel|_hoe|sword|_bow|crossbow|trident|shield|fishing_rod|shears|flint_and_steel|compass|_helmet|_chestplate|_leggings|_boots|elytra)/
+const FOOD_RE = /(cooked_|golden_apple|enchanted_golden_apple|golden_carrot|dried_kelp|_stew|_soup|honey_bottle|chorus_fruit|glow_berries)/
+const KEEP_COUNTS = { torch: 16, soul_torch: 16, lantern: 4, soul_lantern: 4, stick: 8,
+  crafting_table: 1, furnace: 1, chest: 1, bucket: 1, water_bucket: 1, lava_bucket: 1,
+  coal: 8, charcoal: 8, cobblestone: 16, dirt: 16 }
+const ESSENTIAL = new Set(['torch', 'soul_torch', 'lantern', 'soul_lantern', 'stick',
+  'crafting_table', 'furnace', 'chest', 'bucket', 'water_bucket', 'lava_bucket'])
+function classifyItem (name) {
+  if (TOOL_RE.test(name)) return 'tool'
+  if (FOODS.includes(name) || FOOD_RE.test(name)) return 'food'
+  if (ESSENTIAL.has(name) || /_bed$/.test(name)) return 'essential'
+  return 'material' // 圆石/泥土/煤等虽留一点随身, 分区仍算材料
+}
+function keepCount (name) {
+  if (KEEP_COUNTS[name] != null) return KEEP_COUNTS[name]
+  if (name.endsWith('_planks')) return 8 // 留一点木板应急合成, 多的存箱子
+  if (/(_log|_wood|_stem|_hyphae)$/.test(name)) return 4
+  return 0
+}
+function aggregateItems (items) {
+  const map = new Map()
+  for (const i of items || []) {
+    if (!i || !i.name) continue
+    const cur = map.get(i.name) || { name: i.name, count: 0, type: i.type }
+    cur.count += i.count || 0
+    if (cur.type == null) cur.type = i.type
+    map.set(i.name, cur)
+  }
+  return [...map.values()]
+}
+// 存什么: 指定 item 就存它; 否则存材料类(工具/食物全留, 火把/木板/圆石等只存超出随身保留量的部分)
+function depositPlan (items, args = {}) {
+  const agg = aggregateItems(items)
+  if (args.item) {
+    const have = agg.find(i => i.name === args.item)
+    if (!have || have.count <= 0) return []
+    const want = args.count ? Math.min(+args.count, have.count) : have.count
+    return want > 0 ? [{ name: have.name, type: have.type, count: want }] : []
+  }
+  return agg
+    .filter(i => classifyItem(i.name) === 'material' || keepCount(i.name) > 0)
+    .map(i => ({ name: i.name, type: i.type, count: i.count - keepCount(i.name) }))
+    .filter(i => i.count > 0)
+    .sort((x, y) => y.count - x.count)
+}
+function itemsText (map, limit = 10) {
+  const entries = Object.entries(map || {}).filter(([, c]) => c > 0).sort((x, y) => y[1] - x[1])
+  if (!entries.length) return '空'
+  const head = entries.slice(0, limit).map(([n, c]) => `${n}x${c}`).join(', ')
+  return entries.length > limit ? head + ` 等${entries.length}种` : head
+}
+function inventorySummary (items, freeSlots) {
+  const counts = {}
+  const zones = { tool: 0, food: 0, essential: 0, material: 0 }
+  for (const i of items || []) { counts[i.name] = (counts[i.name] || 0) + i.count; zones[classifyItem(i.name)] += i.count }
+  return { counts, zones, stacks: (items || []).length, freeSlots,
+    text: `工具${zones.tool}/食物${zones.food}/随身${zones.essential}/材料${zones.material}, 空位${freeSlots}格: ${itemsText(counts, 12)}` }
+}
+// 把箱子写进记忆对象: chests 数组 + places 一条「临时储物箱」供记忆板块显示; 其他字段不动
+function recordChestInMemory (mem, chestPos, itemsMap, note) {
+  if (!mem || typeof mem !== 'object') mem = {}
+  if (!Array.isArray(mem.chests)) mem.chests = []
+  if (!Array.isArray(mem.places)) mem.places = []
+  const x = Math.round(chestPos.x), y = Math.round(chestPos.y), z = Math.round(chestPos.z)
+  const items = {}
+  for (const [n, c] of Object.entries(itemsMap || {})) if (c > 0) items[n] = c
+  const updatedAt = new Date().toISOString()
+  let entry = mem.chests.find(c => c.x === x && c.y === y && c.z === z)
+  if (!entry) { entry = { x, y, z }; mem.chests.push(entry) }
+  entry.items = items; entry.updatedAt = updatedAt
+  entry.note = note || '临时储物箱(自己放的, 不是建房)'
+  const placeNote = `y=${y}; 物品: ${itemsText(items)}`
+  let place = mem.places.find(p => p.name === '临时储物箱' && p.x === x && p.z === z)
+  if (!place) { place = { name: '临时储物箱', x, z }; mem.places.push(place) }
+  place.note = placeNote; place.at = updatedAt
+  return entry
+}
+function findChestsForItem (mem, item, fromPos) {
+  const chests = (mem && Array.isArray(mem.chests)) ? mem.chests : []
+  return chests.filter(c => c.items && c.items[item] > 0)
+    .sort((a, b) => {
+      if (!fromPos) return 0
+      const da = (a.x - fromPos.x) ** 2 + (a.y - fromPos.y) ** 2 + (a.z - fromPos.z) ** 2
+      const db = (b.x - fromPos.x) ** 2 + (b.y - fromPos.y) ** 2 + (b.z - fromPos.z) ** 2
+      return da - db
+    })
+}
+
 function attach (bot, opts = {}) {
   const log = opts.log || console.log
+  // 流畅度关键: 疾跑+跑酷跳跃的寻路参数, 不设默认走路慢吞吞还容易卡
+  function applyMovements (digCost = 10) {
+    try {
+      const { Movements } = require('mineflayer-pathfinder')
+      const mv = new Movements(bot)
+      mv.allowSprinting = true
+      mv.allowParkour = true
+      mv.canDig = true
+      mv.digCost = digCost // 默认优先绕路不挖穿墙; 脱困第3级临时降到1允许挖穿
+      mv.placeCost = digCost
+      mv.maxDropDown = 3 // 下山走台阶不跳崖, 崖边反复试探是下山卡住根源
+      bot.pathfinder.setMovements(mv)
+    } catch {}
+  }
+  applyMovements()
+  // 寻路器算不出路会发 path_update status=noPath, 收到立刻重规划, 不等卡住超时
+  let lastPath = { status: null, at: 0 }
+  try { bot.on('path_update', r => { lastPath = { status: r.status, at: Date.now() } }) } catch {}
   let current = null // {name, args, startedAt, aborted}
   let generation = 0 // 新技能顶掉旧技能, 旧的自动退出
 
@@ -50,6 +169,55 @@ function attach (bot, opts = {}) {
     const r = { skill: name, ok, detail: String(detail || ''), at: Date.now() }
     log('[skill-result] ' + JSON.stringify(r))
     return r
+  }
+
+  // ---------- 箱子记忆: 优先核心 bot.js 的 getMemory/saveMemory 回调(它持有 memory 对象, 防互相覆盖);
+  // 无回调时读写 process.cwd()/memory.json, 保留其他字段 ----------
+  function memoryFile () {
+    const path = require('path')
+    return opts.memoryPath || opts.memoryFile || path.join(process.cwd(), 'memory.json')
+  }
+  function loadMemory () {
+    if (typeof opts.getMemory === 'function') {
+      const m = opts.getMemory()
+      return (m && typeof m === 'object') ? m : {}
+    }
+    try {
+      const fs = require('fs')
+      const file = memoryFile()
+      if (fs.existsSync(file)) {
+        const m = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (m && typeof m === 'object') return m
+      }
+    } catch {}
+    return {}
+  }
+  function saveMemory (mem) {
+    if (typeof opts.saveMemory === 'function') return opts.saveMemory(mem)
+    const fs = require('fs'); const path = require('path')
+    const file = memoryFile()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify(mem, null, 2))
+  }
+  function updateChestMemory (chestPos, itemsMap, note) {
+    const mem = loadMemory()
+    const entry = recordChestInMemory(mem, chestPos, itemsMap, note)
+    saveMemory(mem)
+    return entry
+  }
+  function removeChestMemory (chestPos) {
+    const mem = loadMemory()
+    const x = Math.round(chestPos.x), y = Math.round(chestPos.y), z = Math.round(chestPos.z)
+    if (Array.isArray(mem.chests)) mem.chests = mem.chests.filter(c => !(c.x === x && c.y === y && c.z === z))
+    if (Array.isArray(mem.places)) mem.places = mem.places.filter(p => !(p.name === '临时储物箱' && p.x === x && p.z === z))
+    saveMemory(mem)
+  }
+  function chestSummary () {
+    try {
+      const mem = loadMemory()
+      return (Array.isArray(mem.chests) ? mem.chests : []).slice(0, 10)
+        .map(c => ({ x: c.x, y: c.y, z: c.z, items: c.items || {}, updatedAt: c.updatedAt || null }))
+    } catch { return [] }
   }
 
   // ---------- 结构化状态: 喂云端 AI 的全部信息, 不看画面 ----------
@@ -79,47 +247,77 @@ function attach (bot, opts = {}) {
       timeOfDay: bot.time ? bot.time.timeOfDay : null,
       isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : null,
       dimension: bot.game ? bot.game.dimension : null,
-      inventory: inv, players, hostiles, animals: animals.slice(0, 6),
+      inventory: inv, chests: chestSummary(), players, hostiles, animals: animals.slice(0, 6),
       nearbyBlocks: topBlocks,
       currentSkill: current ? { name: current.name, args: current.args, seconds: Math.round((Date.now() - current.startedAt) / 1000) } : null
     }
   }
   const xyz = v => ({ x: Math.round(v.x), y: Math.round(v.y), z: Math.round(v.z) })
 
-  // ---------- 卡住检测与脱困: 20 秒没移动自动换路/跳跃/挖开, 3 次失败放弃报告 ----------
+  // ---------- 卡住检测与脱困: 3秒没移动/算不出路立刻分级脱困, 不罚站 ----------
+  // 第1级跳+侧移换位置重规划; 第2级挖开面前挡路方块; 第3级临时允许挖穿(digCost=1)
   async function gotoNear (x, y, z, range, gen, timeoutMs = 120000) {
     const { GoalNear } = goals()
-    bot.pathfinder.setGoal(new GoalNear(x, y, z, range))
-    const t0 = Date.now(); let lastPos = pos().clone(); let lastMoveAt = Date.now(); let escapes = 0
-    while (gen === generation) {
-      if (pos().distanceTo(new Vec3(x, y, z)) <= range + 0.5) return { ok: true }
-      if (Date.now() - t0 > timeoutMs) { bot.pathfinder.setGoal(null); return { ok: false, detail: '寻路超时' } }
-      if (pos().distanceTo(lastPos) > 0.5) { lastPos = pos().clone(); lastMoveAt = Date.now() }
-      if (Date.now() - lastMoveAt > 20000) { // 卡住 20 秒
-        escapes++
-        log(`[stuck] 20秒没移动, 第${escapes}次脱困`)
-        if (escapes > 3) { bot.pathfinder.setGoal(null); return { ok: false, detail: '卡住了, 脱困3次失败' } }
-        await escapeOnce()
-        bot.pathfinder.setGoal(new GoalNear(x, y, z, range)) // 换路重算
-        lastPos = pos().clone(); lastMoveAt = Date.now()
+    const target = new Vec3(x, y, z)
+    let escapes = 0
+    try {
+      bot.pathfinder.setGoal(new GoalNear(x, y, z, range))
+      const t0 = Date.now(); let goalAt = Date.now()
+      let lastPos = pos().clone(); let lastMoveAt = Date.now()
+      let bestDist = pos().distanceTo(target); let lastProgressAt = Date.now()
+      while (gen === generation) {
+        const d = pos().distanceTo(target)
+        if (d <= range + 1) return { ok: true } // 到达容差放宽, 防贴目标1格多罚站脱困
+        if (Date.now() - t0 > timeoutMs) { bot.pathfinder.setGoal(null); return { ok: false, detail: '寻路超时' } }
+        if (pos().distanceTo(lastPos) > 0.4) { lastPos = pos().clone(); lastMoveAt = Date.now() }
+        if (d < bestDist - 1) { bestDist = d; lastProgressAt = Date.now() }
+        // 寻路器正在挖/搭方块开路是正常推进, 不算卡住
+        const working = bot.pathfinder.isMining && (bot.pathfinder.isMining() || bot.pathfinder.isBuilding())
+        if (working) lastMoveAt = Date.now()
+        const noPath = lastPath.status === 'noPath' && lastPath.at >= goalAt &&
+          !(bot.pathfinder.isMoving && bot.pathfinder.isMoving())
+        const stuckMs = Date.now() - lastMoveAt
+        const circling = Date.now() - lastProgressAt > 15000 && stuckMs > 1000
+        if ((noPath && Date.now() - goalAt > 800) || stuckMs > 3000 || circling) {
+          escapes++
+          log(`[stuck] ${noPath ? '算不出路' : circling ? '绕圈没进展' : '3秒没移动'}, 第${escapes}级脱困 pos=${pos().floored()} target=${target}`)
+          if (escapes > 3) { bot.pathfinder.setGoal(null); return { ok: false, detail: '卡住了, 脱困3次失败' } }
+          if (escapes === 1) await hopAside()
+          else if (escapes === 2) await escapeOnce()
+          else applyMovements(1) // 第3级: 允许挖穿/垫方块硬开路
+          if (gen !== generation) break
+          bot.pathfinder.setGoal(new GoalNear(x, y, z, range)) // 换路重算
+          goalAt = Date.now(); lastPos = pos().clone(); lastMoveAt = Date.now(); lastProgressAt = Date.now()
+          bestDist = pos().distanceTo(target)
+        }
+        await sleep(200)
       }
-      await sleep(500)
+      return { ok: false, detail: '被新技能打断' }
+    } finally {
+      if (escapes >= 3) applyMovements() // 恢复默认优先绕路
     }
-    return { ok: false, detail: '被新技能打断' }
+  }
+  async function hopAside () {
+    const dir = ['left', 'right', 'back'][Math.floor(Math.random() * 3)]
+    bot.setControlState('jump', true); bot.setControlState(dir, true); bot.setControlState('sprint', true)
+    await sleep(500)
+    bot.clearControlStates()
   }
   async function escapeOnce () {
-    // 跳+随机侧移; 面前有软方块挡路就挖开(不挖玩家建筑类硬方块)
+    // 挖开面前上下两格挡路方块(不挖基岩/黑曜石/箱子等), 再跳+侧移换位置
     try {
       const yaw = bot.entity.yaw
       const front = pos().offset(-Math.sin(yaw), 0, -Math.cos(yaw)).floored()
-      const blk = bot.blockAt(front)
-      const soft = ['dirt', 'grass_block', 'sand', 'gravel', 'leaves', 'oak_leaves', 'snow']
-      if (blk && soft.some(s => blk.name.includes(s.replace('_block', ''))) && bot.canDigBlock(blk)) await bot.dig(blk)
+      for (const dy of [0, 1]) {
+        const blk = bot.blockAt(front.offset(0, dy, 0))
+        const noDig = ['bedrock', 'obsidian', 'chest', 'ender_chest', 'barrel', 'shulker']
+        if (blk && blk.name !== 'air' && !noDig.some(s => blk.name.includes(s)) && bot.canDigBlock(blk)) {
+          await equipBestTool(blk)
+          await digTimeout(blk)
+        }
+      }
     } catch {}
-    const dir = ['left', 'right', 'back'][Math.floor(Math.random() * 3)]
-    bot.setControlState('jump', true); bot.setControlState(dir, true)
-    await sleep(600)
-    bot.clearControlStates()
+    await hopAside()
   }
 
   // ---------- 技能实现: 每个都返回 {ok, detail}, 绝不抛到外面 ----------
@@ -139,31 +337,83 @@ function attach (bot, opts = {}) {
     },
     async goto (a, gen) { return gotoNear(+a.x, +a.y, +a.z, 1, gen, 300000) },
     async collect (a, gen) {
-      const want = Math.min(a.count || 8, 64); let got = 0
+      const want = Math.min(a.count || 8, 64)
+      const dropName = DROP_OF[a.block] || a.block
+      const invCount = () => bot.inventory.items().filter(i => i.name === dropName).reduce((s, i) => s + i.count, 0)
+      const startCount = invCount()
+      let digs = 0
       const id = bot.registry.blocksByName[a.block] && bot.registry.blocksByName[a.block].id
       if (id == null) return { ok: false, detail: `不认识方块 ${a.block}` }
       const blacklist = new Set()
-      while (got < want && gen === generation) {
-        const found = bot.findBlocks({ matching: id, maxDistance: 48, count: 16 })
+      let searchStep = 0; let rounds = 0
+      const searchDirs = [[-Math.sin(bot.entity.yaw), -Math.cos(bot.entity.yaw)],
+        [-Math.cos(bot.entity.yaw), Math.sin(bot.entity.yaw)],
+        [Math.sin(bot.entity.yaw), Math.cos(bot.entity.yaw)],
+        [Math.cos(bot.entity.yaw), -Math.sin(bot.entity.yaw)]]
+      // 连挖一批再统一捡: 逐块走过去捡掉落是挖矿停滞大头, 掉落物在脚边会自动吸
+      while (digs < want && gen === generation && ++rounds < 300) { await sleep(30) // 防无进展空转
+        const found = bot.findBlocks({ matching: id, maxDistance: 48, count: 32 })
           .filter(p => !blacklist.has(p.toString()))
-        if (!found.length) return { ok: got > 0, detail: `附近找不到 ${a.block}, 已收集 ${got}` }
+        if (!found.length) {
+          // 附近没有就移动搜索(区块没加载/目标稀疏), 不原地报错罚站; 最多扫2个方向
+          if (searchStep >= 2 || digs > 0) break
+          const [dx, dz] = searchDirs[searchStep++]
+          const p = pos()
+          log(`[skill] 附近没 ${a.block}, 移动搜索第${searchStep}个方向`)
+          await gotoNear(p.x + dx * 16, p.y, p.z + dz * 16, 2, gen, 30000)
+          continue
+        }
         found.sort((p1, p2) => p1.distanceTo(pos()) - p2.distanceTo(pos()))
-        const target = found[0]
-        const go = await gotoNear(target.x, target.y, target.z, 2, gen, 60000)
-        const blk = bot.blockAt(target)
-        if (!go.ok || !blk || blk.type !== id || !bot.canDigBlock(blk)) { blacklist.add(target.toString()); continue }
-        try { await bot.lookAt(target.offset(0.5, 0.5, 0.5), true); await bot.dig(blk); got++ }
-        catch { blacklist.add(target.toString()) }
+        let dugThisRound = false
+        for (const target of found) {
+          if (digs >= want || gen !== generation) break
+          if (target.distanceTo(pos()) > 4.5) continue // 先挖够得着的, 不逐块寻路
+          const blk = bot.blockAt(target)
+          if (!blk || blk.type !== id || !bot.canDigBlock(blk)) { blacklist.add(target.toString()); continue }
+          // 不用 canSeeBlock: 对实心方块中心射线永远自遮挡, 会误判够不着
+          try {
+            await equipBestTool(blk)
+            await digTimeout(blk) // dig 自带看向; 超时停挖防 promise 挂死整技能
+            digs++; dugThisRound = true
+          } catch { blacklist.add(target.toString()) }
+        }
+        if (dugThisRound) continue
+        // 够得着的挖完了, 走到最近一簇边上继续连挖
+        const target = found.find(p => !blacklist.has(p.toString()))
+        if (!target) break
+        const go = await gotoNear(target.x, target.y, target.z, 1, gen, 60000) // 走近到1格, 防够不着又判定已到达的死循环
+        if (!go.ok) blacklist.add(target.toString())
       }
-      return { ok: got >= want, detail: `收集 ${a.block} x${got}` }
+      // 统一捡掉落: 先等脚边自动吸, 还差的才走过去捡掉落物实体
+      await sleep(800)
+      for (let tries = 0; tries < 8 && gen === generation && invCount() - startCount < digs; tries++) {
+        const drops = Object.values(bot.entities || {})
+          .filter(e => e && e.name === 'item' && e.position && e.position.distanceTo(pos()) < 16)
+          .sort((e1, e2) => e1.position.distanceTo(pos()) - e2.position.distanceTo(pos()))
+        if (!drops.length) break
+        const dp = drops[0].position
+        if (dp.distanceTo(pos()) > 3) {
+          await gotoNear(dp.x, dp.y, dp.z, 2, gen, 5000)
+        } else {
+          // 近距离直接走过去吸掉落(寻路到贴墙掉落会卡墙/判定已到达)
+          try { await bot.lookAt(dp.offset(0, 0.3, 0), true) } catch {}
+          bot.setControlState('forward', true); bot.setControlState('sprint', true)
+          await sleep(600); bot.clearControlStates()
+        }
+        await sleep(250)
+      }
+      const got = invCount() - startCount
+      if (!digs) return { ok: false, detail: `附近找不到 ${a.block}` }
+      return { ok: got >= want || digs >= want, detail: `收集 ${a.block} x${Math.max(got, digs)} (到账${got})` }
     },
     async mine (a, gen) {
       const r = await impl.collect({ block: a.ore, count: a.count || 4 }, gen)
       if (r.ok || gen !== generation) return r
-      // 地表找不到: 向下挖台阶探矿(带火把意识留给上层, 这里只下探 12 格)
-      log('[skill] 地表没矿, 下探寻找 ' + a.ore)
+      // 地表找不到: 向下挖台阶探矿(斜向下探, 不直挖脚下; 接近基岩就不探)
       const p = pos().floored()
-      const go = await gotoNear(p.x, p.y - 12, p.z, 1, gen, 90000)
+      if (p.y < -40) return { ok: false, detail: '附近没矿, 已接近基岩不下探' }
+      log('[skill] 地表没矿, 下探寻找 ' + a.ore)
+      const go = await gotoNear(p.x + 8, Math.max(p.y - 8, -56), p.z, 1, gen, 90000)
       if (!go.ok) return { ok: false, detail: '下探失败: ' + go.detail }
       return impl.collect({ block: a.ore, count: a.count || 4 }, gen)
     },
@@ -180,21 +430,29 @@ function attach (bot, opts = {}) {
         recipes = bot.recipesFor(item.id, null, 1, table)
       }
       if (!recipes.length) return { ok: false, detail: `材料不够或没工作台, 合成不了 ${a.item}` }
-      try { await bot.craft(recipes[0], count, table); return { ok: true, detail: `合成 ${a.item} x${count}` } }
+      // count 是想要的成品总数, 换算成合成次数(木板一次出4)
+      const perCraft = (recipes[0].result && recipes[0].result.count) || 1
+      let times = Math.ceil(count / perCraft)
+      // 材料只够做一部分就做一部分, 不整批报错
+      while (times > 1 && !bot.recipesFor(item.id, null, times, table).length) times--
+      try { await bot.craft(recipes[0], times, table); return { ok: true, detail: `合成 ${a.item} x${times * perCraft}` } }
       catch (e) { return { ok: false, detail: '合成失败: ' + e.message } }
     },
     async fight (a, gen) {
-      const t0 = Date.now()
+      const t0 = Date.now(); let following = null
+      await equipWeapon()
       while (gen === generation && Date.now() - t0 < 60000) {
         if (bot.health <= 6) return impl.flee(a, gen) // 保命第一
         const target = nearestHostile(16)
         if (!target) return { ok: true, detail: '附近没怪了' }
-        await equipWeapon()
         try { await bot.lookAt(target.position.offset(0, target.height * 0.8, 0), true) } catch {}
         if (target.position.distanceTo(pos()) > 3) {
-          bot.pathfinder.setGoal(new (goals().GoalFollow)(target, 2), true)
-        } else { bot.pathfinder.setGoal(null); bot.attack(target) }
-        await sleep(600)
+          if (following !== target) { // 只在换目标时重设寻路, 每轮重设会原地抽搐
+            bot.pathfinder.setGoal(new (goals().GoalFollow)(target, 2), true)
+            following = target
+          }
+        } else { bot.pathfinder.setGoal(null); following = null; bot.attack(target) }
+        await sleep(500)
       }
       return { ok: true, detail: '战斗结束' }
     },
@@ -254,8 +512,360 @@ function attach (bot, opts = {}) {
       const x = p.x + (Math.random() * 48 - 24), z = p.z + (Math.random() * 48 - 24)
       return gotoNear(x, p.y, z, 2, gen, 90000)
     },
+    async organize (a, gen) {
+      const r = await organizeInventory(gen)
+      let detail = `背包整理好了(移动${r.moves}次): ${r.summary.text}`
+      // 背包满(空位<=1)自动把材料存进箱子腾地方, 工具/食物/火把留随身
+      if (r.summary.freeSlots <= 1 && a.autoStore !== false && gen === generation) {
+        const plan = depositPlan(bot.inventory.items(), { allMaterials: true })
+        if (plan.length) {
+          const s = await impl.store({ allMaterials: true }, gen)
+          detail += `; 背包满自动存材料: ${s.detail}`
+        }
+      }
+      return { ok: true, detail, summary: r.summary }
+    },
+    async store (a, gen) {
+      const args = a.item ? { item: a.item, count: a.count } : { allMaterials: true }
+      const plan0 = depositPlan(bot.inventory.items(), args)
+      if (!plan0.length) {
+        return { ok: false, detail: a.item
+          ? `背包里没有 ${a.item}, 没东西可存`
+          : '没有可存的材料(工具/食物/火把等随身必需不存), 先 collect/mine 收集材料' }
+      }
+      // 先用自己记住的箱子(不碰别人的箱子); 附近没有才合成新箱子放临时储物点
+      const mem = loadMemory()
+      const remembered = (Array.isArray(mem.chests) ? mem.chests : [])
+        .map(c => ({ c, d: Math.hypot(c.x - pos().x, c.y - pos().y, c.z - pos().z) }))
+        .filter(x => x.d <= 96).sort((x, y) => x.d - y.d)[0]
+      let chestPos = null
+      if (remembered) {
+        chestPos = new Vec3(remembered.c.x, remembered.c.y, remembered.c.z)
+        const go = await gotoNear(chestPos.x, chestPos.y, chestPos.z, 2, gen, 120000)
+        if (!go.ok) return { ok: false, detail: `走不到记住的箱子(${chestPos.x},${chestPos.y},${chestPos.z}): ${go.detail}` }
+        const blk = bot.blockAt(chestPos)
+        if (!blk || !/chest|barrel/.test(blk.name)) {
+          removeChestMemory(chestPos)
+          return { ok: false, detail: `记住的箱子(${chestPos.x},${chestPos.y},${chestPos.z})不见了, 已更新记忆, 再 store 一次会放新箱子` }
+        }
+      } else {
+        const made = await ensureChestItem(gen)
+        if (!made.ok) return made
+        // 合成箱子/工作台用掉木板后重新算可存的, 都留随身了就不放空箱子
+        if (!depositPlan(bot.inventory.items(), args).length) {
+          return { ok: false, detail: '箱子已合成在背包里, 但材料都留作随身必需了, 暂时没东西可存' }
+        }
+        const spot = await findSafePlaceSpot(gen)
+        if (!spot) return { ok: false, detail: '附近找不到安全的放箱子地点(避开液体和玩家建筑), 换个空旷地方再 store' }
+        const placed = await placeBlockAt(spot, 'chest')
+        if (!placed.ok) return { ok: false, detail: '箱子放不下: ' + placed.detail }
+        chestPos = spot
+        log(`[skill] 临时储物箱放在 ${chestPos.x},${chestPos.y},${chestPos.z}`)
+      }
+      return depositIntoChest(chestPos, args, gen)
+    },
+    async retrieve (a, gen) {
+      if (!a.item) return { ok: false, detail: 'retrieve 要指定 item, 如 {"item":"oak_log","count":16}' }
+      const mem = loadMemory()
+      const candidates = findChestsForItem(mem, a.item, pos())
+      if (!candidates.length) {
+        const known = (Array.isArray(mem.chests) ? mem.chests : [])
+          .map(c => `(${c.x},${c.y},${c.z}): ${itemsText(c.items, 6)}`).join('; ')
+        return { ok: false, detail: `记忆里没有存 ${a.item} 的箱子` + (known ? `; 记住的箱子: ${known}` : '; 还没存过东西, 先 store') }
+      }
+      const want = a.count ? Math.max(1, +a.count) : 64
+      let lastDetail = ''
+      for (const c of candidates) {
+        if (gen !== generation) return { ok: false, detail: '被新技能打断' }
+        const chestPos = new Vec3(c.x, c.y, c.z)
+        const go = await gotoNear(chestPos.x, chestPos.y, chestPos.z, 2, gen, 180000)
+        if (!go.ok) { lastDetail = `走不到箱子(${c.x},${c.y},${c.z}): ${go.detail}`; continue }
+        const blk = bot.blockAt(chestPos)
+        if (!blk || !/chest|barrel/.test(blk.name)) {
+          removeChestMemory(chestPos)
+          lastDetail = `箱子(${c.x},${c.y},${c.z})不见了, 已更新记忆`
+          continue
+        }
+        // 背包塞不下先整理一次(不再自动存, 防来回折腾)
+        if (inventorySpaceFor(a.item) <= 0) await organizeInventory(gen)
+        if (inventorySpaceFor(a.item) <= 0) return { ok: false, detail: '背包满了塞不下, 先 store 把材料存进箱子再 retrieve' }
+        let win = null
+        try {
+          win = await openChestWindow(blk)
+          const inside = readContainerItems(win)
+          const actual = inside.filter(i => i.name === a.item).reduce((s, i) => s + i.count, 0)
+          if (!actual) {
+            updateChestMemory(chestPos, aggregateToMap(inside))
+            lastDetail = `箱子(${c.x},${c.y},${c.z})里实际没有 ${a.item}, 已按实际内容更新记忆`
+            continue
+          }
+          const take = Math.min(want, actual, inventorySpaceFor(a.item))
+          const type = (inside.find(i => i.name === a.item) || {}).type ??
+            (bot.registry.itemsByName[a.item] && bot.registry.itemsByName[a.item].id)
+          await win.withdraw(type, null, take)
+          await sleep(200)
+          const after = readContainerItems(win)
+          updateChestMemory(chestPos, aggregateToMap(after))
+          return { ok: true, detail: `从箱子(${c.x},${c.y},${c.z})取出 ${a.item}x${take}; 箱内剩余: ${itemsText(aggregateToMap(after))}` }
+        } catch (e) {
+          lastDetail = `从箱子(${c.x},${c.y},${c.z})取 ${a.item} 失败: ${e.message}`
+        } finally { await closeChestWindow(win) }
+      }
+      return { ok: false, detail: lastDetail || `没能取出 ${a.item}` }
+    },
     async idle (a, gen) { while (gen === generation) await sleep(1000); return { ok: true, detail: '待机结束' } },
     async stop () { return { ok: true, detail: '已停下' } }
+  }
+  // ---------- organize/store/retrieve 的内部辅助 ----------
+  function aggregateToMap (items) {
+    const map = {}
+    for (const i of items || []) map[i.name] = (map[i.name] || 0) + i.count
+    return map
+  }
+  function invCount (name) {
+    return bot.inventory.items().filter(i => i.name === name).reduce((s, i) => s + i.count, 0)
+  }
+  function moveSlot (from, to) {
+    const fn = bot.moveSlotItem || bot.moveSlot // mineflayer 正式名 moveSlotItem
+    if (!fn) throw new Error('机器人不支持移动背包格子(moveSlotItem)')
+    return fn.call(bot, from, to)
+  }
+  function inventorySlots () {
+    const inv = bot.inventory
+    const start = inv.inventoryStart != null ? inv.inventoryStart : 9
+    const end = inv.inventoryEnd != null ? inv.inventoryEnd : 45
+    const hotbar = inv.hotbarStart != null ? inv.hotbarStart : end - 9
+    // 分区顺序: 快捷栏先放工具/食物/随身, 材料填后面和主背包
+    const slots = []
+    for (let s = hotbar; s < end; s++) slots.push(s)
+    for (let s = start; s < hotbar; s++) slots.push(s)
+    return slots
+  }
+  function inventorySpaceFor (name) {
+    const items = bot.inventory.items()
+    const stackSize = (items.find(i => i.name === name) || {}).stackSize || 64
+    const free = inventorySlots().length - items.length
+    const partial = items.filter(i => i.name === name && i.count < stackSize)
+      .reduce((s, i) => s + (stackSize - i.count), 0)
+    return free * stackSize + partial
+  }
+  async function organizeInventory (gen) {
+    let moves = 0
+    const slotOf = () => new Map(bot.inventory.items().map(i => [i.slot, i]))
+    // 第一步同类合并: 非满堆往一起并, 腾出空位
+    for (let guard = 0; guard < 80 && gen === generation; guard++) {
+      const byName = new Map()
+      for (const i of bot.inventory.items()) {
+        const key = i.name + '|' + (i.metadata || 0)
+        if (!byName.has(key)) byName.set(key, [])
+        byName.get(key).push(i)
+      }
+      let merged = false
+      for (const stacks of byName.values()) {
+        // 只剩一个非满堆就是合并完了(其余全满); 再并会和满堆来回倒
+        const partial = stacks.filter(s => s.count < (s.stackSize || 64))
+          .sort((x, y) => y.count - x.count)
+        if (partial.length < 2) continue
+        const dest = partial[0]
+        const src = partial[partial.length - 1]
+        await moveSlot(src.slot, dest.slot); moves++; merged = true; break
+      }
+      if (!merged) break
+    }
+    // 第二步分区排序: 工具→食物→随身→材料, 同类按名字/数量
+    const rank = { tool: 0, food: 1, essential: 2, material: 3 }
+    const desired = [...bot.inventory.items()].sort((x, y) =>
+      rank[classifyItem(x.name)] - rank[classifyItem(y.name)] ||
+      x.name.localeCompare(y.name) || y.count - x.count)
+    const targets = inventorySlots()
+    const finalized = new Set()
+    for (let idx = 0; idx < desired.length && gen === generation; idx++) {
+      const target = targets[idx]
+      const want = desired[idx]
+      const cur = slotOf().get(target)
+      if (cur && cur.name === want.name && cur.count === want.count) { finalized.add(target); continue }
+      const cand = bot.inventory.items().find(i => !finalized.has(i.slot) && i.slot !== target &&
+        i.name === want.name && i.count === want.count) ||
+        bot.inventory.items().find(i => !finalized.has(i.slot) && i.slot !== target && i.name === want.name)
+      if (!cand) { finalized.add(target); continue }
+      await moveSlot(cand.slot, target); moves++
+      finalized.add(target)
+    }
+    const items = bot.inventory.items()
+    return { moves, summary: inventorySummary(items, targets.length - items.length) }
+  }
+  function blockNameAt (v) {
+    try { const b = bot.blockAt(v); return b ? b.name : null } catch { return null }
+  }
+  const LIQUIDS = new Set(['water', 'lava', 'flowing_water', 'flowing_lava'])
+  const MAN_MADE = /(_planks|glass|_door|_bed|furnace|chest|barrel|_brick|wool|lantern|_stairs|_slab|_fence|crafting_table|bookshelf|_concrete|_terracotta)/
+  const NATURAL_GROUND = /^(grass_block|dirt|coarse_dirt|podzol|stone|cobblestone|andesite|diorite|granite|deepslate|sand|red_sand|gravel|clay|snow_block|moss_block|tuff|calcite|netherrack|soul_sand|soul_soil|basalt|end_stone)$/
+  // 找放箱子/工作台的安全点: 脚边空地、下面是实地、头顶空着(箱盖能开)、不挨液体、不在玩家建筑里
+  function safeSpotNear () {
+    const feet = pos().floored()
+    const candidates = []
+    for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) {
+      if (Math.abs(dx) + Math.abs(dz) < 1) continue
+      for (const dy of [0, -1, 1]) {
+        const target = feet.offset(dx, dy, dz)
+        const here = blockNameAt(target)
+        if (!['air', 'cave_air', 'short_grass', 'tall_grass', 'fern', 'snow'].includes(here)) continue
+        const below = blockNameAt(target.offset(0, -1, 0))
+        if (!below || below === 'air' || LIQUIDS.has(below) || /leaves/.test(below)) continue
+        const above = blockNameAt(target.offset(0, 1, 0))
+        if (above && above !== 'air' && above !== 'cave_air') continue // 箱盖上方不能堵
+        let bad = false; let manMade = 0
+        for (const [ox, oz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const n = blockNameAt(target.offset(ox, 0, oz))
+          if (LIQUIDS.has(n) || /chest|barrel/.test(n || '')) { bad = true; break }
+        }
+        if (bad) continue
+        for (let ox = -2; ox <= 2 && !bad; ox++) for (let oz = -2; oz <= 2; oz++) {
+          for (const oy of [-1, 0, 1]) {
+            const n = blockNameAt(target.offset(ox, oy, oz))
+            if (LIQUIDS.has(n)) { bad = true; break }
+            if (n && MAN_MADE.test(n)) manMade++
+          }
+        }
+        if (bad || manMade >= 4) continue // 人造方块密集=玩家建筑, 不往里放
+        const score = Math.hypot(dx, dz) + Math.abs(dy) * 2 + manMade * 3 - (NATURAL_GROUND.test(below) ? 2 : 0)
+        candidates.push({ target, score })
+      }
+    }
+    candidates.sort((x, y) => x.score - y.score)
+    return candidates.length ? candidates[0].target : null
+  }
+  async function findSafePlaceSpot (gen) {
+    let spot = safeSpotNear()
+    if (spot) return spot
+    // 脚边不合适(在建筑里/水边)就走开一段再找, 临时储物点不算建房
+    const p = pos()
+    const players = Object.values(bot.entities || {}).filter(e => e && e.type === 'player' && e.position)
+    let dx = 12, dz = 0
+    if (players.length) {
+      const near = players.sort((x, y) => x.position.distanceTo(p) - y.position.distanceTo(p))[0]
+      const vx = p.x - near.position.x, vz = p.z - near.position.z
+      const len = Math.hypot(vx, vz) || 1
+      dx = vx / len * 12; dz = vz / len * 12
+    }
+    const go = await gotoNear(p.x + dx, p.y, p.z + dz, 2, gen, 60000)
+    if (!go.ok) return null
+    spot = safeSpotNear()
+    return spot
+  }
+  async function placeBlockAt (target, itemName) {
+    const item = bot.inventory.items().find(i => i.name === itemName)
+    if (!item) return { ok: false, detail: `背包里没有 ${itemName}` }
+    const ref = bot.blockAt(target.offset(0, -1, 0))
+    if (!ref || ref.name === 'air') return { ok: false, detail: '下面没有实地垫着' }
+    try {
+      await bot.equip(item, 'hand')
+      try { await bot.lookAt(target.offset(0.5, 0.5, 0.5), true) } catch {}
+      await bot.placeBlock(ref, new Vec3(0, 1, 0))
+      await sleep(200)
+      const placedName = blockNameAt(target)
+      if (placedName !== itemName) return { ok: false, detail: `放完检查是 ${placedName || '未知'}, 不是 ${itemName}` }
+      return { ok: true, detail: `已放在 ${target.x},${target.y},${target.z}` }
+    } catch (e) { return { ok: false, detail: e.message } }
+  }
+  // 没箱子时合成: 8 木板(缺木板有原木先锯木板; 没工作台先做一个放旁边), 材料不够明确报错
+  async function ensureChestItem (gen) {
+    if (invCount('chest') > 0) return { ok: true, detail: '背包里已有箱子' }
+    const tableId = bot.registry.blocksByName.crafting_table && bot.registry.blocksByName.crafting_table.id
+    let tableBlock = null
+    try { tableBlock = tableId != null ? bot.findBlock({ matching: tableId, maxDistance: 16 }) : null } catch {}
+    const needTable = !tableBlock && invCount('crafting_table') === 0
+    const needPlanks = 8 + (needTable ? 4 : 0)
+    const planksHave = () => aggregateItems(bot.inventory.items())
+      .filter(i => i.name.endsWith('_planks')).reduce((s, i) => s + i.count, 0)
+    if (planksHave() < needPlanks) {
+      const logs = aggregateItems(bot.inventory.items())
+        .filter(i => /(_log|_wood|_stem|_hyphae)$/.test(i.name) || i.name === 'bamboo_block')
+        .sort((x, y) => y.count - x.count)
+      const logTotal = logs.reduce((s, i) => s + i.count, 0)
+      const logsNeeded = Math.ceil((needPlanks - planksHave()) / 4)
+      if (logTotal < logsNeeded) {
+        return { ok: false, detail: `合成箱子材料不够: 需要 ${needPlanks} 木板(箱子8${needTable ? '+工作台4' : ''}), 现有木板 ${planksHave()}、原木 ${logTotal}, 还差约 ${logsNeeded - logTotal} 原木, 先 collect oak_log 砍树` }
+      }
+      const log = logs[0]
+      const plankName = log.name === 'bamboo_block' ? 'bamboo_planks'
+        : log.name.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks')
+      const made = await impl.craft({ item: plankName, count: needPlanks - planksHave() }, gen)
+      if (!made.ok) return { ok: false, detail: '锯木板失败: ' + made.detail }
+    }
+    if (!tableBlock) {
+      if (invCount('crafting_table') === 0) {
+        const made = await impl.craft({ item: 'crafting_table', count: 1 }, gen)
+        if (!made.ok) return { ok: false, detail: '合成工作台失败: ' + made.detail }
+      }
+      const spot = await findSafePlaceSpot(gen)
+      if (!spot) return { ok: false, detail: '找不到安全地点放工作台合成箱子' }
+      const placed = await placeBlockAt(spot, 'crafting_table')
+      if (!placed.ok) return { ok: false, detail: '工作台放不下: ' + placed.detail }
+      tableBlock = bot.blockAt(spot)
+    }
+    if (tableBlock && tableBlock.position) {
+      await gotoNear(tableBlock.position.x, tableBlock.position.y, tableBlock.position.z, 2, gen, 30000)
+    }
+    const made = await impl.craft({ item: 'chest', count: 1 }, gen)
+    if (!made.ok || invCount('chest') === 0) {
+      return { ok: false, detail: `合成箱子失败(需8木板+工作台, 现有木板 ${planksHave()}): ${made.detail}` }
+    }
+    return { ok: true, detail: '已用8木板合成箱子' }
+  }
+  async function openChestWindow (blk) {
+    const open = bot.openContainer || bot.openChest
+    if (!open) throw new Error('机器人不支持打开箱子(openContainer)')
+    return open.call(bot, blk)
+  }
+  function readContainerItems (win) {
+    if (!win) return []
+    if (typeof win.containerItems === 'function') return win.containerItems()
+    if (Array.isArray(win.slots)) return win.slots.slice(0, win.inventoryStart != null ? win.inventoryStart : 27).filter(Boolean)
+    return []
+  }
+  async function closeChestWindow (win) {
+    if (!win) return
+    try { if (typeof win.close === 'function') await win.close(); else if (bot.closeWindow) await bot.closeWindow(win) } catch {}
+  }
+  async function depositIntoChest (chestPos, args, gen) {
+    const blk = bot.blockAt(chestPos)
+    if (!blk) return { ok: false, detail: `箱子(${chestPos.x},${chestPos.y},${chestPos.z})不见了` }
+    let win = null
+    try {
+      win = await openChestWindow(blk)
+      const plan = depositPlan(bot.inventory.items(), args)
+      if (!plan.length) return { ok: false, detail: '打开箱子后发现没有可存的材料了' }
+      const before = aggregateToMap(bot.inventory.items())
+      const errors = []
+      for (const p of plan) {
+        if (gen !== generation) break
+        const type = p.type != null ? p.type
+          : (bot.registry.itemsByName[p.name] && bot.registry.itemsByName[p.name].id)
+        try { await win.deposit(type, null, p.count); await sleep(150) } catch (e) { errors.push(`${p.name}: ${e.message}`) }
+      }
+      await sleep(200)
+      const after = aggregateToMap(bot.inventory.items())
+      const deposited = {}
+      for (const p of plan) {
+        const n = (before[p.name] || 0) - (after[p.name] || 0)
+        if (n > 0) deposited[p.name] = n
+      }
+      // 打开箱子读实际内容更新记忆, 不靠自己记的账
+      const inside = aggregateToMap(readContainerItems(win))
+      updateChestMemory(chestPos, inside)
+      const total = Object.values(deposited).reduce((s, c) => s + c, 0)
+      if (!total) return { ok: false, detail: `没存进去(箱子可能满了)${errors.length ? ': ' + errors.join('; ') : ''}; 箱内: ${itemsText(inside)}` }
+      return { ok: true, detail: `存入 ${itemsText(deposited)} 到临时储物箱(${chestPos.x},${chestPos.y},${chestPos.z}); 箱内现有: ${itemsText(inside)}; 工具/食物/火把留随身${errors.length ? '; 部分失败: ' + errors.join('; ') : ''}` }
+    } catch (e) {
+      return { ok: false, detail: `打开/存入箱子(${chestPos.x},${chestPos.y},${chestPos.z})失败: ${e.message}` }
+    } finally { await closeChestWindow(win) }
+  }
+  async function digTimeout (blk, ms = 12000) {
+    let timer
+    try {
+      await Promise.race([bot.dig(blk), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('挖方块超时')), ms) })])
+    } catch (e) { try { bot.stopDigging() } catch {}; throw e } finally { clearTimeout(timer) }
   }
   function nearestHostile (maxDist) {
     let best = null, bd = maxDist
@@ -269,6 +879,19 @@ function attach (bot, opts = {}) {
   async function equipWeapon () {
     const w = bot.inventory.items().find(i => /sword|axe/.test(i.name))
     if (w) try { await bot.equip(w, 'hand') } catch {}
+  }
+  async function equipBestTool (blk) {
+    // 挖矿/砍树先换对工具, 空手挖煤慢 5 倍
+    try {
+      const tools = bot.inventory.items().filter(i => /pickaxe|axe|shovel/.test(i.name))
+      if (!tools.length) return
+      let best = null, bestTime = Infinity
+      for (const t of tools) {
+        const time = blk.digTime(t.type, false, false, false, [], bot.entity.effects)
+        if (time < bestTime) { bestTime = time; best = t }
+      }
+      if (best && (!bot.heldItem || bot.heldItem.type !== best.type)) await bot.equip(best, 'hand')
+    } catch {}
   }
 
   // ---------- 运行器: 新技能顶掉旧技能, 超时兜底, 结果结构化反馈 ----------
@@ -296,4 +919,6 @@ function attach (bot, opts = {}) {
   return { run, stop, state, catalog: CATALOG, current: () => current }
 }
 
-module.exports = { attach, CATALOG }
+module.exports = { attach, CATALOG,
+  _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
+    recordChestInMemory, findChestsForItem } }
