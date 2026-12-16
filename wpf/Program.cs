@@ -2107,9 +2107,7 @@ namespace BlockBuddy
             if (memListWired) return;
             memListWired = true;
             ListBox lb = F<ListBox>("MemList");
-            VirtualizingStackPanel.SetIsVirtualizing(lb, true);
-            VirtualizingStackPanel.SetVirtualizationMode(lb, VirtualizationMode.Recycling);
-            ScrollViewer.SetCanContentScroll(lb, true);
+            // 虚拟化在 XAML 里设: Measure 后代码里改 VirtualizationMode 会崩 (真机验出)
             FrameworkElementFactory sp = new FrameworkElementFactory(typeof(StackPanel));
             FrameworkElementFactory t = new FrameworkElementFactory(typeof(TextBlock));
             t.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispTitle"));
@@ -2187,7 +2185,7 @@ namespace BlockBuddy
             string mf = MemFile(), kf = KnowFile(), bf = BundledFile();
             string ms = FileStamp(mf), ks = FileStamp(kf), bs = FileStamp(bf);
             memMsgBase = "加载中…"; ApplyMemMsg();
-            Thread th = new Thread(delegate
+            Thread th = new Thread(new ThreadStart(delegate
             {
                 Dictionary<string, object> md = ReadJsonDoc(mf);
                 Dictionary<string, object> kd = ReadJsonDoc(kf);
@@ -2200,7 +2198,7 @@ namespace BlockBuddy
                     SetBundled(bd, bs);
                     RenderMemory(); // 按当前分类渲染(加载途中切分类也对)
                 }));
-            });
+            }));
             th.IsBackground = true; th.Start();
         }
         void RefreshMemorySync() { EnsureMemLoadedSync(); RenderMemory(); }
