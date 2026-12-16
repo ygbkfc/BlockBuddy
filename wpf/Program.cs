@@ -1052,12 +1052,12 @@ namespace BlockBuddy
                 label.Foreground = new SolidColorBrush(selected ? Color.FromRgb(0x3E, 0x75, 0x30) : Color.FromRgb(0x3A, 0x3D, 0x34));
                 label.FontWeight = selected ? FontWeights.Bold : FontWeights.Normal;
                 label.HorizontalAlignment = HorizontalAlignment.Center;
-                label.Margin = new Thickness(0, 9, 0, 2);
+                label.Margin = new Thickness(0, 10, 0, 3);
                 tile.Children.Add(label);
                 Button btn = new Button();
                 btn.Content = tile;
-                btn.Width = 272; btn.Padding = new Thickness(12, 12, 12, 10);
-                btn.Margin = new Thickness(0, 0, 14, 14);
+                btn.Width = 268; btn.Padding = new Thickness(13, 13, 13, 11);
+                btn.Margin = new Thickness(0, 0, 16, 16);
                 btn.Cursor = Cursors.Hand;
                 btn.Background = new SolidColorBrush(Color.FromRgb(0xFC, 0xFC, 0xF7));
                 btn.BorderBrush = new SolidColorBrush(selected ? Color.FromRgb(0x4E, 0x8F, 0x3C) : Color.FromRgb(0xDF, 0xDE, 0xCF));

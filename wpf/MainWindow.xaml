@@ -15,7 +15,7 @@
     <SolidColorBrush x:Key="AccentSoft" Color="#E6EFE0"/>
 
     <Style x:Key="NavBtn" TargetType="Button">
-      <Setter Property="Height" Value="42"/><Setter Property="Margin" Value="10,1.5"/>
+      <Setter Property="Height" Value="42"/><Setter Property="Margin" Value="10,2.5"/>
       <Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#C7CBC0"/>
       <Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="13.5"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/><Setter Property="Cursor" Value="Hand"/>
@@ -178,7 +178,7 @@
     </Style>
 
     <Style x:Key="SmallBtn" TargetType="Button">
-      <Setter Property="Height" Value="32"/><Setter Property="Padding" Value="14,0"/><Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Height" Value="33"/><Setter Property="Padding" Value="15,0"/><Setter Property="Margin" Value="0,0,10,0"/>
       <Setter Property="Background" Value="White"/><Setter Property="Foreground" Value="#33362E"/>
       <Setter Property="BorderBrush" Value="{StaticResource FieldLine}"/><Setter Property="BorderThickness" Value="1"/>
       <Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
@@ -204,7 +204,7 @@
 
     <!-- 记忆页分类按钮: 与侧栏同一语言, 选中浅绿底+左侧绿条 -->
     <Style x:Key="MemCatBtn" TargetType="Button">
-      <Setter Property="Height" Value="38"/><Setter Property="Margin" Value="0,0,0,4"/>
+      <Setter Property="Height" Value="38"/><Setter Property="Margin" Value="0,0,0,6"/>
       <Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#3A3D34"/>
       <Setter Property="BorderThickness" Value="0"/><Setter Property="FontSize" Value="13.5"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/><Setter Property="Cursor" Value="Hand"/>
@@ -225,7 +225,7 @@
         </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="MemItem" TargetType="ListBoxItem">
-      <Setter Property="Padding" Value="12,9"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Padding" Value="14,10"/><Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
         <Border x:Name="bd" Background="Transparent" BorderBrush="{StaticResource Line}"
                 BorderThickness="0,0,0,1" Padding="{TemplateBinding Padding}">
@@ -277,7 +277,7 @@
             </StackPanel>
           </StackPanel>
           <StackPanel DockPanel.Dock="Bottom" Margin="14,0,14,16">
-            <Border Background="#333A31" BorderBrush="#434B3F" BorderThickness="1" CornerRadius="8" Padding="14,12">
+            <Border Background="#333A31" BorderBrush="#434B3F" BorderThickness="1" CornerRadius="8" Padding="15,13">
               <StackPanel>
                 <StackPanel Orientation="Horizontal">
                   <Ellipse x:Name="SideDot" Width="8" Height="8" Fill="#8A8D7E" VerticalAlignment="Center"/>
@@ -387,22 +387,24 @@
         </Grid>
 
         <!-- 首页 -->
-        <Grid Grid.Row="1" x:Name="PageHome" Margin="24,2,24,14">
+        <Grid Grid.Row="1" x:Name="PageHome" Margin="24,4,24,16">
           <Grid.ColumnDefinitions><ColumnDefinition Width="352"/><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <Border Grid.Column="0" Background="#FCFCF7" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7">
             <Border.Effect><DropShadowEffect Color="#3A3D34" BlurRadius="10" ShadowDepth="2" Opacity="0.10"/></Border.Effect>
-            <DockPanel Margin="14">
-              <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
-                <TextBlock x:Name="SkinMsg" Foreground="#55584E" FontSize="12.5" TextWrapping="Wrap"
+            <DockPanel Margin="16,14,16,16">
+              <StackPanel DockPanel.Dock="Bottom" Margin="2,14,2,0">
+                <TextBlock x:Name="SkinMsg" Foreground="#55584E" FontSize="12.5" TextWrapping="Wrap" LineHeight="19"
                            Text="拖动旋转，滚轮缩放"/>
-                <WrapPanel Margin="0,10,0,0">
-                  <Button x:Name="BtnIdle" Style="{StaticResource SmallBtn}" Content="待机"/>
-                  <Button x:Name="BtnWalk" Style="{StaticResource SmallBtn}" Content="走路"/>
-                  <Button x:Name="BtnFront" Style="{StaticResource SmallBtn}" Content="正面"/>
-                  <Button x:Name="BtnBack" Style="{StaticResource SmallBtn}" Content="背面"/>
+                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                  <Button x:Name="BtnIdle" Style="{StaticResource SmallBtn}" Content="待机" MinWidth="64"/>
+                  <Button x:Name="BtnWalk" Style="{StaticResource SmallBtn}" Content="走路" MinWidth="64"/>
+                  <Button x:Name="BtnFront" Style="{StaticResource SmallBtn}" Content="正面" MinWidth="64"/>
+                  <Button x:Name="BtnBack" Style="{StaticResource SmallBtn}" Content="背面" MinWidth="64" Margin="0"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="2,13,0,1">
                   <CheckBox x:Name="ChkAutoRotate" Content="自动旋转" VerticalAlignment="Center" FontSize="13"/>
-                  <CheckBox x:Name="ChkCape" Content="披风" VerticalAlignment="Center" FontSize="13" Margin="10,0,0,0"/>
-                </WrapPanel>
+                  <CheckBox x:Name="ChkCape" Content="披风" VerticalAlignment="Center" FontSize="13" Margin="20,0,0,0"/>
+                </StackPanel>
               </StackPanel>
               <Border x:Name="ViewportHost" CornerRadius="6" ClipToBounds="True" Cursor="Hand"
                       BorderBrush="#CBD8BC" BorderThickness="1" Background="#DCE9CE">
@@ -444,14 +446,14 @@
 
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="服务器"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,4"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,6"/>
             <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="服务器地址"/>
-              <TextBox x:Name="TxtHost" Grid.Column="1" Style="{StaticResource Inp}" Tag="填你的服务器地址"/>
+              <TextBox x:Name="TxtHost" Grid.Column="1" Style="{StaticResource Inp}" Tag="冒号前，例如 play.example.com"/>
               <Button x:Name="BtnSaveHost" Grid.Column="3" Style="{StaticResource SmallBtn}" Content="保存" Margin="0" MinWidth="72"/>
             </Grid>
-            <TextBlock Style="{StaticResource Note}" Margin="104,5,0,0" Text="穿透地址是「域名:端口号」：冒号前填上面地址框，冒号后填下面端口框。整段粘贴到地址框会自动拆开。"/>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
+            <TextBlock Style="{StaticResource Note}" Margin="104,6,0,0" Text="穿透地址是「域名:端口号」：冒号前填上面地址框，冒号后填下面端口框。整段粘贴到地址框会自动拆开。"/>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="端口（冒号后）"/>
               <TextBox x:Name="TxtPort" Grid.Column="1" Style="{StaticResource Inp}" Tag="冒号后，例如 25565"/>
               <TextBlock Grid.Column="3" Style="{StaticResource RowLbl}" Text="游戏版本"/>
@@ -489,47 +491,47 @@
                 <ComboBoxItem Content="1.8.8"/>
               </ComboBox>
             </Grid>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="机器人名字"/>
               <TextBox x:Name="TxtBotName" Grid.Column="1" Style="{StaticResource Inp}"/>
               <TextBlock Grid.Column="3" Style="{StaticResource RowLbl}" Text="主人游戏名"/>
               <TextBox x:Name="TxtOwner" Grid.Column="4" Style="{StaticResource Inp}"/>
             </Grid>
-            <CheckBox x:Name="ChkVia" Content="用翻译工具进服（ViaProxy）" Margin="104,11,0,0"/>
-            <TextBlock x:Name="VersionHint" Style="{StaticResource Note}" Margin="104,6,0,0"/>
+            <CheckBox x:Name="ChkVia" Content="用翻译工具进服（ViaProxy）" Margin="104,13,0,0"/>
+            <TextBlock x:Name="VersionHint" Style="{StaticResource Note}" Margin="104,7,0,0"/>
 
-            <TextBlock Style="{StaticResource SecHead}" Text="状态" Margin="0,22,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,4"/>
-            <TextBlock x:Name="StatText" FontSize="13.5" Foreground="#3A3D34" LineHeight="25" Margin="0,4,0,0" Text="没运行"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="状态" Margin="0,24,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,6"/>
+            <TextBlock x:Name="StatText" FontSize="13.5" Foreground="#3A3D34" LineHeight="26" Margin="0,5,0,0" Text="没运行"/>
 
-            <TextBlock Style="{StaticResource SecHead}" Text="发话" Margin="0,20,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="发话" Margin="0,22,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBox x:Name="TxtSay" Style="{StaticResource Inp}"/>
               <Button x:Name="BtnSay" Grid.Column="2" Style="{StaticResource SmallBtn}" Content="发送" Margin="0"/>
             </Grid>
-            <WrapPanel Margin="0,11,0,0">
+            <WrapPanel Margin="0,12,0,0">
               <Button x:Name="BtnSurvival" Style="{StaticResource SmallBtn}" Content="自己生存"/>
               <Button x:Name="BtnStopCmd" Style="{StaticResource SmallBtn}" Content="停下"/>
               <Button x:Name="BtnSave1" Style="{StaticResource PrimaryBtn}" Content="保存设置"/>
             </WrapPanel>
-            <TextBlock x:Name="RunMsg" Margin="0,10,0,0" FontSize="13" Foreground="#55584E" TextWrapping="Wrap"/>
+            <TextBlock x:Name="RunMsg" Margin="0,11,0,0" FontSize="13" Foreground="#55584E" TextWrapping="Wrap"/>
             <TextBlock Style="{StaticResource Note}" Margin="0,14,0,0"
               Text="游戏里可以直接喊它：BlockBuddy 跟着我 / BlockBuddy 停下 / BlockBuddy 自己玩 / BlockBuddy 你在哪。没人在线时它不会对空气说话。"/>
           </StackPanel>
         </Grid>
 
         <!-- 皮肤页: 预览图网格 -->
-        <Grid Grid.Row="1" x:Name="PageSkin" Margin="24,2,24,14" Visibility="Collapsed">
+        <Grid Grid.Row="1" x:Name="PageSkin" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <WrapPanel x:Name="SkinList"/>
           </ScrollViewer>
-          <StackPanel Grid.Row="1" Margin="0,14,0,0">
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="0,13,0,0">
+          <StackPanel Grid.Row="1" Margin="0,16,0,0">
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="0,15,0,0">
               <Grid>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <TextBlock Style="{StaticResource RowLbl}" Text="手臂模型" Margin="0,0,10,0"/>
+                  <TextBlock Style="{StaticResource RowLbl}" Text="手臂模型" Margin="0,0,12,0"/>
                   <ComboBox x:Name="CmbSkinModel" Width="168">
                     <ComboBoxItem Content="自动识别" Tag="auto"/>
                     <ComboBoxItem Content="经典手臂（粗）" Tag="classic"/>
@@ -542,17 +544,17 @@
                 </WrapPanel>
               </Grid>
             </Border>
-            <TextBlock Style="{StaticResource Note}" Margin="0,11,0,0"
+            <TextBlock Style="{StaticResource Note}" Margin="0,12,0,0"
               Text="支持 64×64 新格式、64×32 旧格式（自动转换）和等倍放大的 HD 皮肤，导入后回首页看 3D。离线服里选的皮肤不会自动让所有人看见：用正版账号在官网换肤，或让服务器装 SkinsRestorer 插件，或把导出的文件发给服主配置。"/>
           </StackPanel>
         </Grid>
 
         <!-- 设置页: 两栏 -->
-        <Grid Grid.Row="1" x:Name="PageSettings" Margin="24,2,24,14" Visibility="Collapsed">
+        <Grid Grid.Row="1" x:Name="PageSettings" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0">
             <TextBlock Style="{StaticResource SecHead}" Text="性格"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="预设性格"/>
               <ComboBox x:Name="CmbPersonality" Grid.Column="1">
@@ -560,69 +562,69 @@
                 <ComboBoxItem Content="话痨陪聊" Tag="chatty"/><ComboBoxItem Content="安静发育" Tag="quiet"/>
               </ComboBox>
             </Grid>
-            <TextBlock Style="{StaticResource RowLbl}" Text="自定义性格描述（可空）" Margin="0,14,0,6"/>
+            <TextBlock Style="{StaticResource RowLbl}" Text="自定义性格描述（可空）" Margin="0,16,0,7"/>
             <TextBox x:Name="TxtPersonalityCustom" Style="{StaticResource Inp}" Height="76" Padding="8,6"
                      TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"/>
 
-            <TextBlock Style="{StaticResource SecHead}" Text="行为开关" Margin="0,24,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,6"/>
-            <CheckBox x:Name="ChkSurvivalFirst" Content="保命优先（血低饿了先躲先吃）" Margin="0,7,0,0"/>
-            <CheckBox x:Name="ChkAutoSurvival" Content="进服自动自主生存" Margin="0,10,0,0"/>
-            <CheckBox x:Name="ChkBuildHouse" Content="允许建房（没定家地点前建议关）" Margin="0,10,0,0"/>
-            <TextBlock Style="{StaticResource Note}" Margin="0,16,0,0"
+            <TextBlock Style="{StaticResource SecHead}" Text="行为开关" Margin="0,26,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,8"/>
+            <CheckBox x:Name="ChkSurvivalFirst" Content="保命优先（血低饿了先躲先吃）" Margin="0,8,0,0"/>
+            <CheckBox x:Name="ChkAutoSurvival" Content="进服自动自主生存" Margin="0,11,0,0"/>
+            <CheckBox x:Name="ChkBuildHouse" Content="允许建房（没定家地点前建议关）" Margin="0,11,0,0"/>
+            <TextBlock Style="{StaticResource Note}" Margin="0,17,0,0"
               Text="保命优先开着时，血量低、饥饿低或夜里怪多，它会先避险吃东西，任务往后放。没定固定家地点前不要开建房，免得到处搭烂尾。"/>
-            <TextBlock Style="{StaticResource SecHead}" Text="性格说明" Margin="0,24,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="性格说明" Margin="0,26,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
             <TextBlock Style="{StaticResource Note}"
               Text="活泼调皮：话多，偶尔轻拍玩家闹一下。沉稳可靠：少废话，先干活。话痨陪聊：主动找人聊天。安静发育：基本不主动说话，专心生存。自定义描述会盖过预设，写一句就行，比如“说话简短，喜欢挖矿”。"/>
           </StackPanel>
 
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="行为参数"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,4"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,6"/>
             <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="主动聊天频率（0-10）"/>
               <TextBox x:Name="TxtChatFreq" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="调皮频率（0-10）"/>
               <TextBox x:Name="TxtPrankFreq" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="跟随距离（格）"/>
               <TextBox x:Name="TxtFollow" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="发育阶段（1-5）"/>
               <TextBox x:Name="TxtStage" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
-            <TextBlock Style="{StaticResource Note}" Margin="150,7,0,0" Text="1 生存 → 2 农场 → 3 挖矿 → 4 机器 → 5 药水"/>
+            <TextBlock Style="{StaticResource Note}" Margin="150,8,0,0" Text="1 生存 → 2 农场 → 3 挖矿 → 4 机器 → 5 药水"/>
 
-            <TextBlock Style="{StaticResource SecHead}" Text="地点" Margin="0,22,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,4"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="地点" Margin="0,24,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,6"/>
             <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="家地点 X / Z"/>
               <TextBox x:Name="TxtHomeX" Grid.Column="1" Style="{StaticResource Inp}"/>
               <TextBox x:Name="TxtHomeZ" Grid.Column="3" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="标记地点 X / Z"/>
               <TextBox x:Name="TxtMarkX" Grid.Column="1" Style="{StaticResource Inp}"/>
               <TextBox x:Name="TxtMarkZ" Grid.Column="3" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,9,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="机器人核心目录"/>
-              <TextBox x:Name="TxtCoreDir" Grid.Column="1" Style="{StaticResource Inp}"/>
+              <TextBox x:Name="TxtCoreDir" Grid.Column="1" Style="{StaticResource Inp}" ToolTip="机器人核心目录完整路径，鼠标停留可看全"/>
             </Grid>
             <Button x:Name="BtnSave2" Style="{StaticResource PrimaryBtn}" Content="保存设置"
-                    HorizontalAlignment="Left" Margin="150,18,0,0"/>
-            <TextBlock Style="{StaticResource Note}" Margin="0,18,0,0"
+                    HorizontalAlignment="Left" Margin="150,20,0,0"/>
+            <TextBlock Style="{StaticResource Note}" Margin="0,19,0,0"
               Text="频率填 0 是关掉。调皮只会空手轻拍一下就跑，不连打、不追人，玩家说别闹它会记住。家地点没定就留空，标记地点是以后要去安家的位置，现在不会自己跑过去。"/>
           </StackPanel>
         </Grid>
 
         <!-- AI 页 -->
-        <Grid Grid.Row="1" x:Name="PageAi" Margin="24,2,24,14" Visibility="Collapsed">
+        <Grid Grid.Row="1" x:Name="PageAi" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="28"/><ColumnDefinition Width="252"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0">
             <CheckBox x:Name="ChkAi" Content="启用 AI 大脑（聊天理解、计划理解、需求表达）" Margin="0,2,0,0"/>
@@ -638,53 +640,53 @@
                 <ComboBoxItem Content="硅基流动" Tag="https://api.siliconflow.cn/v1"/>
               </ComboBox>
             </Grid>
-            <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="接口地址"/>
               <TextBox x:Name="TxtAiUrl" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="密钥"/>
               <PasswordBox x:Name="TxtAiKey" Grid.Column="1" Style="{StaticResource Pwd}"/>
             </Grid>
-            <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="模型名"/>
               <ComboBox x:Name="CmbAiModel" Grid.Column="1" IsEditable="True"/>
               <Button x:Name="BtnReadModels" Grid.Column="3" Style="{StaticResource SmallBtn}" Content="读取模型" Margin="0"/>
             </Grid>
-            <WrapPanel Margin="104,16,0,0">
+            <WrapPanel Margin="104,18,0,0">
               <Button x:Name="BtnTestAi" Style="{StaticResource SmallBtn}" Content="测试 AI 接口"/>
               <Button x:Name="BtnSave3" Style="{StaticResource PrimaryBtn}" Content="保存设置"/>
             </WrapPanel>
             <Border Background="#F0EFE2" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="6"
-                    Padding="12,10" Margin="104,16,0,0" MinHeight="44">
+                    Padding="14,12" Margin="104,18,0,0" MinHeight="44">
               <TextBlock x:Name="AiMsg" FontSize="13" Foreground="#55584E" TextWrapping="Wrap" LineHeight="20"
                          Text="密钥只存在这台电脑的 settings.json 里，不上传。"/>
             </Border>
-            <TextBlock Style="{StaticResource Note}" Margin="104,14,0,0"
+            <TextBlock Style="{StaticResource Note}" Margin="104,16,0,0"
               Text="AI 只走云端 API，不在本机运行模型，手机电脑都不用跑大模型。费用按服务商用量算；怕花钱就关掉 AI 大脑，基础模式照样能生存陪玩，只是聊天笨一点。"/>
           </StackPanel>
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="说明"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
             <TextBlock Style="{StaticResource Note}"
               Text="选服务商会自动填接口地址。填好密钥点「读取模型」，从列表里选一个模型名，不用手打。"/>
-            <TextBlock Style="{StaticResource Note}" Margin="0,10,0,0"
+            <TextBlock Style="{StaticResource Note}" Margin="0,12,0,0"
               Text="云端 AI 只负责理解和说话；走路、砍树、保命这些是机器人身体的基础生存逻辑，不是 AI 模型。没填密钥或连不上，就用基础模式，不会崩。"/>
-            <TextBlock Style="{StaticResource Note}" Margin="0,10,0,0"
+            <TextBlock Style="{StaticResource Note}" Margin="0,12,0,0"
               Text="DeepSeek 的密钥在开放平台创建，一般是 sk- 开头；模型选 deepseek-chat。"/>
-            <TextBlock Style="{StaticResource SecHead}" Text="常用模型" Margin="0,22,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
-            <TextBlock Style="{StaticResource Note}" LineHeight="23"
-              Text="DeepSeek：deepseek-chat&#10;通义千问：qwen-plus&#10;智谱：glm-4-flash&#10;Kimi：moonshot-v1-8k&#10;OpenAI：gpt-4o-mini"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="常用模型" Margin="0,26,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
+            <TextBlock Style="{StaticResource Note}" LineHeight="24"
+              Text="DeepSeek：deepseek-chat&#10;通义千问：qwen-plus&#10;智谱：glm-4-flash&#10;Kimi：moonshot-v1-8k&#10;豆包：在火山方舟创建推理接入点后填接入点 ID&#10;硅基流动：deepseek-ai/DeepSeek-V3&#10;OpenAI：gpt-4o-mini"/>
           </StackPanel>
         </Grid>
 
         <!-- 记忆页: 长期记忆分类管理, 数据在机器人核心 memory.json / knowledge.json -->
-        <Grid Grid.Row="1" x:Name="PageMemory" Margin="24,2,24,14" Visibility="Collapsed">
+        <Grid Grid.Row="1" x:Name="PageMemory" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0">
             <TextBlock Style="{StaticResource SecHead}" Text="长期记忆"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,7,0,10"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
             <Button x:Name="MemCatPlayers" Style="{StaticResource MemCatBtn}" Tag="on">
               <Grid><TextBlock Text="玩家"/><TextBlock x:Name="MemCntPlayers" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
             </Button>
@@ -700,7 +702,7 @@
             <Button x:Name="MemCatKnowledge" Style="{StaticResource MemCatBtn}">
               <Grid><TextBlock Text="知识要点"/><TextBlock x:Name="MemCntKnowledge" Text="0" HorizontalAlignment="Right" Foreground="{StaticResource Muted}"/></Grid>
             </Button>
-            <TextBlock Style="{StaticResource Note}" Margin="2,16,0,0"
+            <TextBlock Style="{StaticResource Note}" Margin="2,18,0,0"
               Text="它自己学到的会默默记在这里，不会汇报。你可以看、改、删，也可以手动给它加一条。"/>
             <TextBlock Style="{StaticResource Note}" Margin="2,10,0,0"
               Text="记忆存在机器人核心目录，重启不丢；清聊天日志不会动记忆。"/>
@@ -708,10 +710,10 @@
 
           <Grid Grid.Column="2">
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-            <Grid Margin="0,0,0,10">
+            <Grid Margin="0,0,0,12">
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <TextBlock x:Name="MemCatTitle" Style="{StaticResource SecHead}" Text="玩家"/>
-                <TextBlock x:Name="MemCatHint" Style="{StaticResource Note}" Margin="10,1,0,0"
+                <TextBlock x:Name="MemCatHint" Style="{StaticResource Note}" Margin="12,1,0,0"
                            Text="认识的玩家、喜好和规矩"/>
               </StackPanel>
               <Button x:Name="BtnMemRefresh" Style="{StaticResource SmallBtn}" Content="刷新"
@@ -727,20 +729,20 @@
                            Text="这一类还没有记忆。在下面填好，点「添加为新记忆」给它记一条。"/>
               </Grid>
             </Border>
-            <StackPanel Grid.Row="2" Margin="0,13,0,0">
+            <StackPanel Grid.Row="2" Margin="0,15,0,0">
               <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="86"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <TextBlock x:Name="MemTitleLbl" Style="{StaticResource RowLbl}" Text="名字"/>
                 <TextBox x:Name="MemTitle" Grid.Column="1" Style="{StaticResource Inp}"/>
               </Grid>
-              <Grid Margin="0,9,0,0">
+              <Grid Margin="0,11,0,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="86"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <TextBlock x:Name="MemBodyLbl" Style="{StaticResource RowLbl}" Text="喜好 / 规矩" VerticalAlignment="Top" Margin="0,7,0,0"/>
                 <TextBox x:Name="MemBody" Grid.Column="1" Style="{StaticResource Inp}" Height="62" Padding="8,6"
                          TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"
                          VerticalScrollBarVisibility="Auto"/>
               </Grid>
-              <Grid Margin="86,11,0,0">
+              <Grid Margin="86,13,0,0">
                 <WrapPanel>
                   <Button x:Name="BtnMemAdd" Style="{StaticResource PrimaryBtn}" Content="添加为新记忆"/>
                   <Button x:Name="BtnMemSave" Style="{StaticResource SmallBtn}" Content="保存修改"/>
@@ -754,19 +756,19 @@
         </Grid>
 
         <!-- 日志页 -->
-        <Grid Grid.Row="1" x:Name="PageLog" Margin="24,2,24,14" Visibility="Collapsed">
+        <Grid Grid.Row="1" x:Name="PageLog" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-          <Grid Margin="0,0,0,10">
+          <Grid Margin="0,0,0,12">
             <TextBlock Style="{StaticResource RowLbl}" Text="最近的游戏聊天和机器人日志，3 秒刷新一次"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-              <Button x:Name="BtnClearLog" Style="{StaticResource SmallBtn}" Content="清空日志" Margin="0,0,8,0"/>
+              <Button x:Name="BtnClearLog" Style="{StaticResource SmallBtn}" Content="清空日志" Margin="0,0,10,0"/>
               <Button x:Name="BtnCopyLog" Style="{StaticResource SmallBtn}" Content="复制日志" Margin="0"/>
             </StackPanel>
           </Grid>
           <Border Grid.Row="1" Background="#22241F" CornerRadius="7">
             <TextBox x:Name="TxtLog" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                      Background="Transparent" Foreground="#D8DBCE" FontFamily="Consolas" FontSize="13"
-                     Padding="14,12" BorderThickness="0"/>
+                     Padding="16,14" BorderThickness="0"/>
           </Border>
         </Grid>
 
@@ -774,10 +776,10 @@
         <Border Grid.Row="2" Background="#EFEFE3" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"
                 CornerRadius="0,0,12,0">
           <Grid Margin="24,0,24,0">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="10"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="12"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel VerticalAlignment="Center">
               <TextBlock x:Name="LaunchSub" Text="未填服务器地址" FontSize="13" Foreground="#3A3D34"/>
-              <TextBlock Text="启动前自动保存设置" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="0,3,0,0"/>
+              <TextBlock Text="启动前自动保存设置" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="0,4,0,0"/>
             </StackPanel>
             <Button x:Name="BtnLaunch" Grid.Column="1" Width="256" Height="52" Cursor="Hand" BorderThickness="0">
               <Button.Template><ControlTemplate TargetType="Button">
