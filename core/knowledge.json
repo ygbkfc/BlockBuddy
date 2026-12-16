@@ -439,5 +439,95 @@
     "text": "环境利用：高打低占跳劈优势，水里减速慎入，狭窄地形盾牌占优；不利用岩浆高空陷阱害玩家，切磋点到为止。",
     "source": "community",
     "url": "https://minecraft.wiki/w/Tutorials/Combat"
+  },
+  "食物来源": {
+    "text": "食物来源全表：①打猎牛羊猪鸡兔掉生肉，熔炉/篝火烤熟吃（熟牛排/熟猪排最顶饿）；②钓鱼或打鱼（鳕鱼/鲑鱼烤熟，河豚有毒别吃，热带鱼只能生吃不顶饿）；③打橡树/深色橡树叶掉苹果；④甜浆果丛采甜浆果（走进丛里会扎伤，采时小心）；⑤种植胡萝卜/土豆（烤土豆）/小麦做面包/甜菜根做甜菜汤；⑥蘑菇+碗做蘑菇煲；⑦海带烤成干海带；⑧蜂巢/蜂箱用瓶装蜂蜜；⑨村民交易面包胡萝卜土豆；⑩村庄农田收作物要补种，不拿玩家东西。应急：腐肉能吃但大概率饥饿效果，生鸡肉可能中毒，蜘蛛眼直接中毒别吃。饥饿<=12就找吃的，<=6紧急优先于一切发育。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Food",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "打猎食物": {
+    "text": "牛掉生牛肉、猪掉生猪排、羊掉生羊肉+羊毛、鸡掉生鸡肉+羽毛、兔掉生兔肉；烤熟后饥饿/饱和度大幅提升。羊同时给羊毛做床，优先打羊。繁殖：牛羊小麦、猪胡萝卜/土豆/甜菜根、鸡种子。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Food",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "钓鱼食物": {
+    "text": "钓鱼竿（3木棍+2线）对水面抛竿等浮漂下沉收杆，得鳕鱼/鲑鱼/河豚/热带鱼和宝藏垃圾；鳕鱼鲑鱼烤熟吃，河豚吃了中毒+饥饿+反胃别吃。也可以下水打鱼。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Fishing",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "苹果": {
+    "text": "打橡树叶/深色橡树叶有小概率掉苹果；苹果回4饥饿，金苹果（8金锭+苹果）回血抗性，附魔金苹果更强。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Apple",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "甜浆果": {
+    "text": "甜浆果丛长在针叶林等地，右键采甜浆果回2饥饿；走进浆果丛会持续扎伤减速，采完退出来。浆果可种。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Sweet_Berries",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "种植食物": {
+    "text": "胡萝卜/土豆直接种耕地收成吃（土豆烤熟更好）；小麦种子种出小麦，3小麦合成面包；甜菜根+碗做甜菜汤。骨粉催熟。村庄农田收了要补种，不拿玩家种的东西。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Farming",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "蘑菇煲": {
+    "text": "红蘑菇+棕蘑菇+碗合成蘑菇煲，回6饥饿；碗喝完保留。蘑菇长在阴暗处/沼泽/蘑菇岛。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Mushroom_Stew",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "干海带": {
+    "text": "海里采海带，熔炉烤成干海带回1饥饿吃得快；9干海带合成干海带块当燃料。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Dried_Kelp",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "蜂蜜": {
+    "text": "蜂巢/蜂箱蜜满时用玻璃瓶装蜂蜜瓶，回6饥饿并解中毒；没营火烟熏直接取会激怒蜜蜂。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Honey_Bottle",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "腐肉应急": {
+    "text": "腐肉（僵尸掉）回4饥饿但80%概率饥饿效果30秒；没吃的应急才吃，吃完尽快找正经食物。蜘蛛眼回2饥饿直接中毒，河豚剧毒，都别吃。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Rotten_Flesh",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "村民交易食物": {
+    "text": "农民村民用绿宝石换面包/胡萝卜/土豆/南瓜派等；屠夫/渔夫也有肉鱼交易。先保护村民不被僵尸打。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Trading",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
+  },
+  "找吃优先级": {
+    "text": "饥饿<=12立刻找吃的，<=6紧急：先吃背包食物，没有就近采浆果/苹果/作物，再打猎钓鱼，最后腐肉应急；找吃时不疾跑跳耗体力，血低躲怪。稳定食物储备（至少几份熟食）再下矿发育。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Food",
+    "note": "社区生存技巧+Wiki规则"
+  },
+  "食物储备": {
+    "text": "食物储备规则：身上常备至少16个熟食/面包，食物箱储备至少32个，低于就补（打猎/农场/钓鱼）；多余生肉先烤熟再存食物箱并记记忆清单；下矿/远行前检查储备。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Food",
+    "note": "用户规则+社区技巧"
+  },
+  "箱子分类": {
+    "text": "存储分类：食物箱放熟食面包作物，矿石材料箱放矿石锭钻石煤红石，工具装备箱放工具武器盔甲，木材建筑箱放原木木板石头建材，杂物箱放其他。记忆 chests 记录 category+坐标+清单；store 按分类放、没有对应箱子新建并记住，retrieve 按分类查。",
+    "source": "community",
+    "url": "https://minecraft.wiki/w/Chest",
+    "note": "用户规则"
+  },
+  "农场长期食物": {
+    "text": "长期食物：开农场种小麦胡萝卜土豆甜菜（耕地近水，骨粉催熟，收成熟补种），围栏养牛羊猪鸡繁殖（牛羊小麦、猪胡萝卜、鸡种子），保证熟食储备不断。村庄农田收成熟作物要补种，不拿玩家东西。",
+    "source": "official",
+    "url": "https://minecraft.wiki/w/Farming",
+    "note": "Minecraft Wiki 规则核对（非官方站）"
   }
 }

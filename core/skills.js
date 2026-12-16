@@ -34,11 +34,12 @@ const CATALOG = [
   { name: 'sleep', args: '{}', desc: '找附近的床睡觉(夜晚)' },
   { name: 'build', args: '{blueprint:"shelter"}', desc: '用背包方块搭临时小屋' },
   { name: 'organize', args: '{}', desc: '整理背包: 同类合并, 工具/食物/材料分区排序, 背包满自动存材料进箱子' },
-  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '把材料存进自己的箱子(没箱子用8木板合成并放安全地点), 记住箱子坐标和里面有什么, 工具/食物/火把留随身' },
+  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存箱子: 食物/矿石材料/工具装备/木材建筑/杂物各进各箱, 没有新建并记category+坐标+清单; 身上熟食常备16多余才存' },
   { name: 'retrieve', args: '{item,count}', desc: '按记忆找到存了该物品的箱子, 过去取出并更新记忆' },
   { name: 'hunt', args: '{count}', desc: '打猎找食物(猪牛羊鸡兔), 羊优先给羊毛做床, 打完吃东西回血; 血低/附近有怪先保命' },
   { name: 'smelt', args: '{item,count}', desc: '熔炉冶炼如 raw_iron->iron_ingot, 没熔炉用8圆石合成放旁边, 自动加燃料等出炉' },
   { name: 'develop', args: '{target:"stone|iron|diamond",minutes}', desc: '阶段发育: 保命+稳定食物第一, 再砍树->石工具->挖煤铁->熔炉->铁套->下探钻石; 夜里躲, 血低饿先吃/打猎, 不去标记地点建房' },
+  { name: 'farm', args: '{}', desc: '农场长期食物: 收成熟作物补种, 种种子/胡萝卜/土豆, 给动物喂食繁殖' },
   { name: 'wander', args: '{}', desc: '附近随便逛逛探索' },
   { name: 'idle', args: '{}', desc: '原地待机' },
   { name: 'stop', args: '{}', desc: '停下当前技能' }
@@ -56,7 +57,7 @@ const DROP_OF = { coal_ore: 'coal', deepslate_coal_ore: 'coal', iron_ore: 'raw_i
 // ---------- 背包整理/箱子记忆的纯逻辑(可单测, 不碰机器人) ----------
 const TOOL_RE = /(pickaxe|_axe|shovel|_hoe|sword|_bow|crossbow|trident|shield|fishing_rod|shears|flint_and_steel|compass|_helmet|_chestplate|_leggings|_boots|elytra)/
 const FOOD_RE = /(cooked_|golden_apple|enchanted_golden_apple|golden_carrot|dried_kelp|_stew|_soup|honey_bottle|chorus_fruit|glow_berries)/
-const KEEP_COUNTS = { torch: 16, soul_torch: 16, lantern: 4, soul_lantern: 4, stick: 8,
+const KEEP_COUNTS = { torch: 16, cooked_beef: 16, cooked_porkchop: 16, cooked_chicken: 16, cooked_mutton: 16, cooked_rabbit: 16, cooked_cod: 16, cooked_salmon: 16, bread: 16, baked_potato: 16, soul_torch: 16, lantern: 4, soul_lantern: 4, stick: 8,
   crafting_table: 1, furnace: 1, chest: 1, bucket: 1, water_bucket: 1, lava_bucket: 1,
   coal: 8, charcoal: 8, cobblestone: 16, dirt: 16 }
 const ESSENTIAL = new Set(['torch', 'soul_torch', 'lantern', 'soul_lantern', 'stick',
@@ -94,7 +95,8 @@ function depositPlan (items, args = {}) {
     return want > 0 ? [{ name: have.name, type: have.type, count: want }] : []
   }
   return agg
-    .filter(i => classifyItem(i.name) === 'material' || keepCount(i.name) > 0)
+    .filter(i => !args.category || chestCategory(i.name) === args.category)
+    .filter(i => classifyItem(i.name) === 'material' || keepCount(i.name) > 0 || chestCategory(i.name) === 'food')
     .map(i => ({ name: i.name, type: i.type, count: i.count - keepCount(i.name) }))
     .filter(i => i.count > 0)
     .sort((x, y) => y.count - x.count)
@@ -113,7 +115,7 @@ function inventorySummary (items, freeSlots) {
     text: `工具${zones.tool}/食物${zones.food}/随身${zones.essential}/材料${zones.material}, 空位${freeSlots}格: ${itemsText(counts, 12)}` }
 }
 // 把箱子写进记忆对象: chests 数组 + places 一条「临时储物箱」供记忆板块显示; 其他字段不动
-function recordChestInMemory (mem, chestPos, itemsMap, note) {
+function recordChestInMemory (mem, chestPos, itemsMap, note, category) {
   if (!mem || typeof mem !== 'object') mem = {}
   if (!Array.isArray(mem.chests)) mem.chests = []
   if (!Array.isArray(mem.places)) mem.places = []
@@ -124,22 +126,38 @@ function recordChestInMemory (mem, chestPos, itemsMap, note) {
   let entry = mem.chests.find(c => c.x === x && c.y === y && c.z === z)
   if (!entry) { entry = { x, y, z }; mem.chests.push(entry) }
   entry.items = items; entry.updatedAt = updatedAt
-  entry.note = note || '临时储物箱(自己放的, 不是建房)'
-  const placeNote = `y=${y}; 物品: ${itemsText(items)}`
-  let place = mem.places.find(p => p.name === '临时储物箱' && p.x === x && p.z === z)
-  if (!place) { place = { name: '临时储物箱', x, z }; mem.places.push(place) }
+  if (category && CHEST_CATEGORIES[category]) entry.category = category
+  if (!entry.category) {
+    const first = Object.keys(items)[0]
+    entry.category = first ? chestCategory(first) : 'misc'
+  }
+  entry.note = note || `${CHEST_CATEGORIES[entry.category]}(自己放的, 不是建房)`
+  const placeNote = `y=${y}; 分类=${CHEST_CATEGORIES[entry.category]}; 物品: ${itemsText(items)}`
+  const placeName = CHEST_CATEGORIES[entry.category]
+  let place = mem.places.find(p => p.name === placeName && p.x === x && p.z === z)
+  if (!place) { place = { name: placeName, x, z }; mem.places.push(place) }
   place.note = placeNote; place.at = updatedAt
   return entry
 }
+const CHEST_CATEGORIES = { food: '食物箱', ore: '矿石材料箱', tool: '工具装备箱', wood: '木材建筑箱', misc: '杂物箱' }
+function chestCategory (name) {
+  if (FOODS.includes(name) || FOOD_RE.test(name) || /^(wheat|carrot|potato|beetroot|sweet_berries|apple|melon|pumpkin|kelp|dried_kelp|honey_bottle|egg|milk_bucket|cocoa_beans|sugar)$/.test(name)) return 'food'
+  if (TOOL_RE.test(name) || /_(helmet|chestplate|leggings|boots)$/.test(name)) return 'tool'
+  if (/(_log|_wood|_planks|_stairs|_slab|_fence|_door|_trapdoor|_sign|stick|dirt|cobblestone|stone|granite|diorite|andesite|deepslate|sand|gravel|glass|_brick|terracotta|concrete|wool)$/.test(name) ||
+      /^(dirt|cobblestone|stone|sand|gravel|glass|stick)$/.test(name)) return 'wood'
+  if (/(_ore|raw_|_ingot|_nugget|diamond|emerald|coal|charcoal|redstone|lapis|quartz|amethyst|flint|obsidian|netherite)/.test(name)) return 'ore'
+  return 'misc'
+}
 function findChestsForItem (mem, item, fromPos) {
   const chests = (mem && Array.isArray(mem.chests)) ? mem.chests : []
+  const cat = chestCategory(item)
   return chests.filter(c => c.items && c.items[item] > 0)
-    .sort((a, b) => {
+    .sort((a, b) => ((b.category === cat) - (a.category === cat)) || (() => {
       if (!fromPos) return 0
       const da = (a.x - fromPos.x) ** 2 + (a.y - fromPos.y) ** 2 + (a.z - fromPos.z) ** 2
       const db = (b.x - fromPos.x) ** 2 + (b.y - fromPos.y) ** 2 + (b.z - fromPos.z) ** 2
       return da - db
-    })
+    })())
 }
 
 // ---------- 阶段发育纯逻辑(可单测): 保命+稳定食物第一, 再谈装备 ----------
@@ -162,10 +180,21 @@ function developPlan (st = {}) {
   // 1 保命: 血低先吃/躲, 饿了先找吃的, 夜里没装备躲着不送
   if (hp <= 8) return { action: foodItems ? 'eat' : 'hide', stage, reason: `血量${Math.round(hp)}低, 先${foodItems ? '吃东西回血' : '躲起来'}, 不打怪不下探` }
   if (food <= 10 && foodItems) return { action: 'eat', stage, reason: `饥饿${food}, 先吃东西` }
-  if (food <= 14 && !foodItems) return { action: 'hunt', stage, reason: `饥饿${food}且没食物储备, 先打猎解决稳定食物` }
+  if (food <= 12 && !foodItems) return { action: 'hunt', stage, reason: `饥饿${food}<=12且没食物, 立刻找吃的(浆果/作物/打猎/钓鱼)` }
   if (st.isNight && tier('sword') < 2) return { action: 'hide', stage, reason: '夜里装备不够, 躲到天亮不送' }
   if (st.hostileNear && hp < 14) return { action: 'flee', stage, reason: '附近有怪且血不满, 先避开' }
-  // 2 稳定食物储备: 没吃的先打猎一轮再发育(用户原则: 保命+稳定食物第一)
+  // 2 食物储备规则: 身上常备>=16熟食/面包, 箱子储备>=32, 低于就补; 多余生肉烤熟存食物箱
+  const cooked = countOf(inv, /^(cooked_|bread|baked_potato)/)
+  const rawMeat = countOf(inv, /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/)
+  const chestFood = st.chestFood || 0
+  if (rawMeat > 0 && (cooked < 16 || chestFood < 32)) {
+    const rawName = Object.keys(inv).find(n => /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/.test(n))
+    return { action: 'smelt', item: rawName, stage, reason: `生肉${rawName}烤熟补储备(身上熟食${cooked}/16 箱子${chestFood}/32)` }
+  }
+  if (cooked > 16 && chestFood < 32) return { action: 'store_food', stage, reason: `身上熟食${cooked}多余, 存食物箱补储备(${chestFood}/32)` }
+  if ((cooked < 16 || chestFood < 32) && food >= 14 && tier('sword') >= 1) {
+    return { action: 'hunt', stage, reason: `食物储备不足(身上熟食${cooked}/16 箱子${chestFood}/32), 打猎/农场补` }
+  }
   if (!foodItems && food < 18) return { action: 'hunt', stage, reason: '没有食物储备, 先打猎' }
   // 3 木阶段: 原木->木板/木棍/工作台/木镐木剑
   if (logs + planks < 12) return { action: 'collect_log', stage, reason: '原木木板不够, 先砍树' }
@@ -267,9 +296,9 @@ function attach (bot, opts = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, JSON.stringify(mem, null, 2))
   }
-  function updateChestMemory (chestPos, itemsMap, note) {
+  function updateChestMemory (chestPos, itemsMap, note, category) {
     const mem = loadMemory()
-    const entry = recordChestInMemory(mem, chestPos, itemsMap, note)
+    const entry = recordChestInMemory(mem, chestPos, itemsMap, note, category)
     saveMemory(mem)
     return entry
   }
@@ -277,14 +306,14 @@ function attach (bot, opts = {}) {
     const mem = loadMemory()
     const x = Math.round(chestPos.x), y = Math.round(chestPos.y), z = Math.round(chestPos.z)
     if (Array.isArray(mem.chests)) mem.chests = mem.chests.filter(c => !(c.x === x && c.y === y && c.z === z))
-    if (Array.isArray(mem.places)) mem.places = mem.places.filter(p => !(p.name === '临时储物箱' && p.x === x && p.z === z))
+    if (Array.isArray(mem.places)) mem.places = mem.places.filter(p => !(Object.values(CHEST_CATEGORIES).includes(p.name) && p.x === x && p.z === z))
     saveMemory(mem)
   }
   function chestSummary () {
     try {
       const mem = loadMemory()
       return (Array.isArray(mem.chests) ? mem.chests : []).slice(0, 10)
-        .map(c => ({ x: c.x, y: c.y, z: c.z, items: c.items || {}, updatedAt: c.updatedAt || null }))
+        .map(c => ({ x: c.x, y: c.y, z: c.z, category: c.category || 'misc', items: c.items || {}, updatedAt: c.updatedAt || null }))
     } catch { return [] }
   }
 
@@ -603,7 +632,21 @@ function attach (bot, opts = {}) {
             const r = await impl.collect({ block: 'sweet_berry_bush', count: 8 }, gen)
             if (r.ok) { await impl.eat({}, gen); return { ok: true, detail: '采浆果充饥: ' + r.detail + ` 饥饿${bot.food}` } }
           }
-          if (bot.food <= 6) return { ok: false, detail: '饥饿低且附近没猎物/浆果, 原地节能等待不乱跑耗体力' }
+          // 采食: 作物(胡萝卜/土豆/小麦/甜菜, 村庄农田收后补种)/橡树叶苹果/蘑菇/海带
+          for (const crop of ['carrots', 'potatoes', 'wheat', 'beetroots', 'oak_leaves', 'brown_mushroom', 'red_mushroom', 'kelp']) {
+            const cid = bot.registry.blocksByName[crop] && bot.registry.blocksByName[crop].id
+            if (cid == null) continue
+            if (!bot.findBlocks({ matching: cid, maxDistance: 40, count: 1 }).length) continue
+            const r = await impl.collect({ block: crop, count: crop === 'oak_leaves' ? 24 : 8 }, gen)
+            const gotFood = bot.inventory.items().find(i => FOODS.includes(i.name))
+            if (gotFood) { await impl.eat({}, gen); return { ok: true, detail: `采食${crop}充饥: ${r.detail} 饥饿${bot.food}` } }
+            if (crop === 'wheat' && invCount('wheat') >= 3) {
+              await impl.craft({ item: 'bread', count: 1 }, gen)
+              const e = await impl.eat({}, gen)
+              if (e.ok) return { ok: true, detail: '收小麦做面包吃: ' + e.detail }
+            }
+          }
+          if (bot.food <= 6 && round >= 2) return { ok: false, detail: '饥饿紧急但附近没猎物/浆果/作物, 节能等待并换方向慢走找' }
           const ang = Math.random() * Math.PI * 2
           const p0 = pos()
           log('[hunt] 附近没猎物, 短距离探索找吃的')
@@ -708,7 +751,10 @@ function attach (bot, opts = {}) {
           inventory: invMap(), hp: bot.health, food: bot.food, target,
           isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : false,
           hostileNear: !!nearestHostile(14),
-          tableNear: !!bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 16 })
+          tableNear: !!bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 16 }),
+          chestFood: chestSummary().filter(c => c.category === 'food')
+            .reduce((sum, c) => sum + Object.entries(c.items || {})
+              .filter(([n]) => /^(cooked_|bread|baked_potato)/.test(n)).reduce((x, [, v]) => x + v, 0), 0)
         })
         log(`[develop] 阶段${plan.stage} 下一步 ${plan.action}${plan.item ? ' ' + plan.item : ''}: ${plan.reason}`)
         steps.push(plan.action)
@@ -754,6 +800,11 @@ function attach (bot, opts = {}) {
             }
           } else if (plan.action === 'mine') r = await impl.mine({ ore: plan.ore, count: plan.count || 12 }, gen)
           else if (plan.action === 'smelt') r = await impl.smelt({ item: plan.item }, gen)
+          else if (plan.action === 'store_food') {
+            const cookedName = bot.inventory.items().find(i => /^(cooked_|bread|baked_potato)/.test(i.name))
+            r = cookedName ? await impl.store({ item: cookedName.name, count: 64 }, gen)
+              : { ok: false, detail: '没熟食可存' }
+          }
           else if (plan.action === 'mine_diamond') {
             // 下探: 阶梯向下到深层再找钻石矿, 岩浆/怪/血低立刻停
             const p = pos().floored()
@@ -774,6 +825,48 @@ function attach (bot, opts = {}) {
       return { ok: steps.length > 0,
         detail: `发育${Math.round((Date.now() - t0) / 1000)}秒 步骤[${steps.join('>')}] 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 血量${Math.round(bot.health)} 饥饿${bot.food} 钻石${inv.diamond || 0} 铁锭${inv.iron_ingot || 0} 背包:${itemsText(inv, 12)}` }
     },
+
+    async farm (a, gen) {
+      // 长期食物来源: 收成熟作物并补种 + 动物繁殖; 村庄农田只收成熟的并补种, 不拿玩家东西
+      let harvested = 0; let planted = 0; let bred = 0
+      for (const crop of ['wheat', 'carrots', 'potatoes', 'beetroots']) {
+        const id = bot.registry.blocksByName[crop] && bot.registry.blocksByName[crop].id
+        if (id == null) continue
+        const spots = bot.findBlocks({ matching: id, maxDistance: 32, count: 16 })
+        for (const spot of spots) {
+          if (gen !== generation) break
+          const blk = bot.blockAt(spot)
+          const age = blk && blk.getProperties ? blk.getProperties().age : null
+          if (age != null && age < 7) continue // 没熟不收
+          const go = await gotoNear(spot.x, spot.y, spot.z, 1, gen, 20000)
+          if (!go.ok) continue
+          try { await digTimeout(bot.blockAt(spot)); harvested++ } catch { continue }
+          await sleep(400)
+          const seedName = { wheat: 'wheat_seeds', carrots: 'carrot', potatoes: 'potato', beetroots: 'beetroot_seeds' }[crop]
+          const seed = bot.inventory.items().find(i => i.name === seedName)
+          const soil = bot.blockAt(spot.offset(0, -1, 0))
+          if (seed && soil && soil.name === 'farmland') {
+            try { await bot.equip(seed, 'hand'); await bot.placeBlock(soil, new Vec3(0, 1, 0)); planted++ } catch {}
+          }
+        }
+      }
+      // 繁殖: 牛羊喂小麦, 猪喂胡萝卜, 鸡喂种子(各喂两只)
+      const feedFor = { cow: 'wheat', sheep: 'wheat', pig: 'carrot', chicken: 'wheat_seeds' }
+      for (const [animal, feed] of Object.entries(feedFor)) {
+        const group = Object.values(bot.entities || {})
+          .filter(e => e && e.name === animal && e.position && e.position.distanceTo(pos()) < 24)
+        if (group.length < 2 || invCount(feed) < 2) continue
+        for (const e of group.slice(0, 2)) {
+          const item = bot.inventory.items().find(i => i.name === feed)
+          if (!item) break
+          await gotoNear(e.position.x, e.position.y, e.position.z, 2, gen, 20000)
+          try { await bot.equip(item, 'hand'); await bot.useOn(e); bred++ } catch {}
+          await sleep(400)
+        }
+      }
+      return { ok: harvested + planted + bred > 0,
+        detail: `农场: 收获${harvested} 补种${planted} 喂食繁殖${bred} 背包食物:${itemsText(Object.fromEntries(aggregateItems(bot.inventory.items()).filter(i => FOODS.includes(i.name)).map(i => [i.name, i.count])))}` }
+    },
     async wander (a, gen) {
       const p = pos()
       const x = p.x + (Math.random() * 48 - 24), z = p.z + (Math.random() * 48 - 24)
@@ -793,43 +886,51 @@ function attach (bot, opts = {}) {
       return { ok: true, detail, summary: r.summary }
     },
     async store (a, gen) {
-      const args = a.item ? { item: a.item, count: a.count } : { allMaterials: true }
-      const plan0 = depositPlan(bot.inventory.items(), args)
+      // 分类存储: 食物/矿石材料/工具装备/木材建筑/杂物各进各的箱子, 没有就新建并记 category+坐标+清单
+      const baseArgs = a.item ? { item: a.item, count: a.count } : { allMaterials: true }
+      const plan0 = depositPlan(bot.inventory.items(), baseArgs)
       if (!plan0.length) {
         return { ok: false, detail: a.item
-          ? `背包里没有 ${a.item}, 没东西可存`
-          : '没有可存的材料(工具/食物/火把等随身必需不存), 先 collect/mine 收集材料' }
+          ? `背包里没有 ${a.item} 或留作随身储备(熟食常备16), 没东西可存`
+          : '没有可存的(工具/随身熟食16/火把留随身, 多余的才存分类箱子)' }
       }
-      // 先用自己记住的箱子(不碰别人的箱子); 附近没有才合成新箱子放临时储物点
-      const mem = loadMemory()
-      const remembered = (Array.isArray(mem.chests) ? mem.chests : [])
-        .map(c => ({ c, d: Math.hypot(c.x - pos().x, c.y - pos().y, c.z - pos().z) }))
-        .filter(x => x.d <= 96).sort((x, y) => x.d - y.d)[0]
-      let chestPos = null
-      if (remembered) {
-        chestPos = new Vec3(remembered.c.x, remembered.c.y, remembered.c.z)
-        const go = await gotoNear(chestPos.x, chestPos.y, chestPos.z, 2, gen, 120000)
-        if (!go.ok) return { ok: false, detail: `走不到记住的箱子(${chestPos.x},${chestPos.y},${chestPos.z}): ${go.detail}` }
-        const blk = bot.blockAt(chestPos)
-        if (!blk || !/chest|barrel/.test(blk.name)) {
-          removeChestMemory(chestPos)
-          return { ok: false, detail: `记住的箱子(${chestPos.x},${chestPos.y},${chestPos.z})不见了, 已更新记忆, 再 store 一次会放新箱子` }
+      const cats = [...new Set(plan0.map(i => chestCategory(i.name)))]
+      const results = []
+      for (const cat of cats) {
+        if (gen !== generation) break
+        const args = { ...baseArgs, category: cat }
+        if (!depositPlan(bot.inventory.items(), args).length) continue
+        const mem = loadMemory()
+        const remembered = (Array.isArray(mem.chests) ? mem.chests : [])
+          .filter(c => !c.category || c.category === cat) // 旧箱子没分类: 首次按分类存时收编并写入category
+          .map(c => ({ c, d: Math.hypot(c.x - pos().x, c.y - pos().y, c.z - pos().z) }))
+          .filter(x => x.d <= 160).sort((x, y) => x.d - y.d)[0]
+        let chestPos = null
+        if (remembered) {
+          chestPos = new Vec3(remembered.c.x, remembered.c.y, remembered.c.z)
+          const go = await gotoNear(chestPos.x, chestPos.y, chestPos.z, 2, gen, 120000)
+          if (!go.ok) { results.push(`${CHEST_CATEGORIES[cat]}走不到: ${go.detail}`); continue }
+          const blk = bot.blockAt(chestPos)
+          if (!blk || !/chest|barrel/.test(blk.name)) {
+            removeChestMemory(chestPos)
+            results.push(`${CHEST_CATEGORIES[cat]}不见了已更新记忆, 再 store 新建`); continue
+          }
+        } else {
+          const made = await ensureChestItem(gen)
+          if (!made.ok) { results.push(`${CHEST_CATEGORIES[cat]}: ${made.detail}`); continue }
+          if (!depositPlan(bot.inventory.items(), args).length) continue
+          const spot = await findSafePlaceSpot(gen)
+          if (!spot) { results.push(`${CHEST_CATEGORIES[cat]}找不到安全放箱地点`); continue }
+          const placed = await placeBlockAt(spot, 'chest')
+          if (!placed.ok) { results.push(`${CHEST_CATEGORIES[cat]}放不下: ${placed.detail}`); continue }
+          chestPos = spot
+          log(`[skill] ${CHEST_CATEGORIES[cat]}放在 ${chestPos.x},${chestPos.y},${chestPos.z}`)
         }
-      } else {
-        const made = await ensureChestItem(gen)
-        if (!made.ok) return made
-        // 合成箱子/工作台用掉木板后重新算可存的, 都留随身了就不放空箱子
-        if (!depositPlan(bot.inventory.items(), args).length) {
-          return { ok: false, detail: '箱子已合成在背包里, 但材料都留作随身必需了, 暂时没东西可存' }
-        }
-        const spot = await findSafePlaceSpot(gen)
-        if (!spot) return { ok: false, detail: '附近找不到安全的放箱子地点(避开液体和玩家建筑), 换个空旷地方再 store' }
-        const placed = await placeBlockAt(spot, 'chest')
-        if (!placed.ok) return { ok: false, detail: '箱子放不下: ' + placed.detail }
-        chestPos = spot
-        log(`[skill] 临时储物箱放在 ${chestPos.x},${chestPos.y},${chestPos.z}`)
+        const r = await depositIntoChest(chestPos, args, gen, cat)
+        results.push(`${CHEST_CATEGORIES[cat]}(${chestPos.x},${chestPos.y},${chestPos.z}): ${r.detail}`)
       }
-      return depositIntoChest(chestPos, args, gen)
+      const ok = results.some(r => r.includes('存入'))
+      return { ok, detail: results.join(' | ') || '没存进去' }
     },
     async retrieve (a, gen) {
       if (!a.item) return { ok: false, detail: 'retrieve 要指定 item, 如 {"item":"oak_log","count":16}' }
@@ -873,7 +974,7 @@ function attach (bot, opts = {}) {
           await sleep(200)
           const after = readContainerItems(win)
           updateChestMemory(chestPos, aggregateToMap(after))
-          return { ok: true, detail: `从箱子(${c.x},${c.y},${c.z})取出 ${a.item}x${take}; 箱内剩余: ${itemsText(aggregateToMap(after))}` }
+          return { ok: true, detail: `从${CHEST_CATEGORIES[c.category || chestCategory(a.item)]}(${c.x},${c.y},${c.z})取出 ${a.item}x${take}; 箱内剩余: ${itemsText(aggregateToMap(after))}` }
         } catch (e) {
           lastDetail = `从箱子(${c.x},${c.y},${c.z})取 ${a.item} 失败: ${e.message}`
         } finally { await closeChestWindow(win) }
@@ -1095,7 +1196,7 @@ function attach (bot, opts = {}) {
     if (!win) return
     try { if (typeof win.close === 'function') await win.close(); else if (bot.closeWindow) await bot.closeWindow(win) } catch {}
   }
-  async function depositIntoChest (chestPos, args, gen) {
+  async function depositIntoChest (chestPos, args, gen, category) {
     const blk = bot.blockAt(chestPos)
     if (!blk) return { ok: false, detail: `箱子(${chestPos.x},${chestPos.y},${chestPos.z})不见了` }
     let win = null
@@ -1120,7 +1221,7 @@ function attach (bot, opts = {}) {
       }
       // 打开箱子读实际内容更新记忆, 不靠自己记的账
       const inside = aggregateToMap(readContainerItems(win))
-      updateChestMemory(chestPos, inside)
+      updateChestMemory(chestPos, inside, null, category)
       const total = Object.values(deposited).reduce((s, c) => s + c, 0)
       if (!total) return { ok: false, detail: `没存进去(箱子可能满了)${errors.length ? ': ' + errors.join('; ') : ''}; 箱内: ${itemsText(inside)}` }
       return { ok: true, detail: `存入 ${itemsText(deposited)} 到临时储物箱(${chestPos.x},${chestPos.y},${chestPos.z}); 箱内现有: ${itemsText(inside)}; 工具/食物/火把留随身${errors.length ? '; 部分失败: ' + errors.join('; ') : ''}` }
@@ -1188,4 +1289,4 @@ function attach (bot, opts = {}) {
 
 module.exports = { attach, CATALOG,
   _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
-    recordChestInMemory, findChestsForItem, developPlan } }
+    recordChestInMemory, findChestsForItem, developPlan, chestCategory, CHEST_CATEGORIES } }
