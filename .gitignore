@@ -15,3 +15,8 @@ skin3d-shot.png
 capture.*
 *.pfx
 *.cer
+knowledge.json
+*.bak-memorypage
+screenshots/
+fluency-test/
+settings.json.bak*

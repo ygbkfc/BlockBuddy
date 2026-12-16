@@ -354,7 +354,7 @@ namespace BlockBuddy
             Button btn = null;
             try { btn = F<Button>("BtnRefreshVersions"); } catch { }
             if (manual && btn != null) { btn.IsEnabled = false; btn.Content = "刷新中"; }
-            Thread th = new Thread(delegate
+            Thread th = new Thread(new ThreadStart(delegate
             {
                 string error = null; List<string> vs = null; string latest = "";
                 try
@@ -400,7 +400,7 @@ namespace BlockBuddy
                     }
                     // 启动自动检查失败不打扰: 保持缓存/内置列表和原提示
                 }));
-            });
+            }));
             th.IsBackground = true; th.Start();
         }
 
