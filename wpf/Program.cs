@@ -72,7 +72,7 @@ namespace BlockBuddy
 
         T F<T>(string name) where T : class { return win.FindName(name) as T; }
 
-        string startPage = "", shotPath = "", skinArg = "";
+        string startPage = "", shotPath = "", skinArg = "", themeArg = "";
         public MainWin(string[] args)
         {
             foreach (string a in args)
@@ -81,6 +81,7 @@ namespace BlockBuddy
                 if (a.StartsWith("--memcat=")) memCat = a.Substring(9);
                 if (a.StartsWith("--shot=")) shotPath = a.Substring(7);
                 if (a.StartsWith("--skin=")) skinArg = a.Substring(7);
+                if (a.StartsWith("--theme=")) themeArg = a.Substring(8);
                 if (a == "--front") { yaw = 0; pitch = 0.05; }
                 if (a == "--cape") capeOn = true;
                 if (a == "--bottom") { yaw = 0.4; pitch = -0.85; }
@@ -94,6 +95,7 @@ namespace BlockBuddy
             logFile = Path.Combine(runtimeDir, "bot.log");
             cmdFile = Path.Combine(runtimeDir, "commands.txt");
             LoadSettings();
+            if (themeArg != "") settings["theme"] = themeArg; // 验收截图指定主题, 本身不落盘
 
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("MainWindow.xaml"))
             {
@@ -113,6 +115,7 @@ namespace BlockBuddy
                 }
             }
             catch { }
+            ApplyTheme();
             WireUi();
             if (Array.IndexOf(args, "--memtest") >= 0) { MemSelfTest(); return; }
             if (capeOn) F<CheckBox>("ChkCape").IsChecked = true;
@@ -131,8 +134,12 @@ namespace BlockBuddy
             win.Opacity = 0;
             win.Loaded += delegate
             {
-                DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(420));
-                win.BeginAnimation(Window.OpacityProperty, fade);
+                if (SystemParameters.ClientAreaAnimation)
+                {
+                    DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200));
+                    win.BeginAnimation(Window.OpacityProperty, fade);
+                }
+                else win.Opacity = 1;
                 if (shotPath != "")
                 {
                     DispatcherTimer t = new DispatcherTimer();
@@ -220,7 +227,7 @@ namespace BlockBuddy
             d["coreDir"] = @"D:\ygb13\Documents\work\muse-bot";
             d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
             d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["role"] = "default"; d["personalityCustom"] = "";
-            d["behavior"] = b; d["skin"] = "卫衣少年.png";
+            d["behavior"] = b; d["skin"] = "卫衣少年.png"; d["theme"] = "system";
             return d;
         }
         void LoadSettings()
@@ -443,6 +450,15 @@ namespace BlockBuddy
             F<TextBox>("TxtPort").Text = port.Trim();
             return true;
         }
+        void WriteSettingsFile()
+        {
+            // 原子写: 先写临时文件再替换, 旧版留 .bak, 崩溃/断电不写坏 settings.json
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            string tmpFile = settingsFile + ".tmp";
+            File.WriteAllText(tmpFile, js.Serialize(settings), new UTF8Encoding(false));
+            if (File.Exists(settingsFile)) File.Replace(tmpFile, settingsFile, settingsFile + ".bak");
+            else File.Move(tmpFile, settingsFile);
+        }
         void SaveSettings()
         {
             SplitHostPort(F<TextBox>("TxtHost").Text);
@@ -487,12 +503,7 @@ namespace BlockBuddy
             b["homeX"] = F<TextBox>("TxtHomeX").Text.Trim(); b["homeZ"] = F<TextBox>("TxtHomeZ").Text.Trim();
             b["markX"] = ToInt(F<TextBox>("TxtMarkX").Text, 1337);
             b["markZ"] = ToInt(F<TextBox>("TxtMarkZ").Text, -1577);
-            JavaScriptSerializer js = new JavaScriptSerializer();
-            // 原子写: 先写临时文件再替换, 旧版留 .bak, 崩溃/断电不写坏 settings.json
-            string tmpFile = settingsFile + ".tmp";
-            File.WriteAllText(tmpFile, js.Serialize(settings), new UTF8Encoding(false));
-            if (File.Exists(settingsFile)) File.Replace(tmpFile, settingsFile, settingsFile + ".bak");
-            else File.Move(tmpFile, settingsFile);
+            WriteSettingsFile();
             F<PasswordBox>("TxtAiKey").Password = S("aiApiKey") != "" ? KeyMask : "";
             F<TextBlock>("RunMsg").Text = "设置已保存";
             F<TextBlock>("AiMsg").Text = keyRejected
@@ -540,6 +551,118 @@ namespace BlockBuddy
         }
 
         // ---------- 界面 ----------
+        // ---------- 十二节: 深色主题(默认跟随系统, 侧栏可切浅色/深色) ----------
+        // 颜色令牌与 MainWindow.xaml 的 DynamicResource 同名; 切换即整套替换资源, 绑定不动。
+        static readonly string[][] LightPalette =
+        {
+            new string[] { "Paper", "#F5F4ED" },
+            new string[] { "Surface", "#FCFCF7" },
+            new string[] { "SurfaceAlt", "#EFEFE3" },
+            new string[] { "Field", "#FDFDF9" },
+            new string[] { "Ink", "#272A21" },
+            new string[] { "Ink2", "#4A4D43" },
+            new string[] { "Muted", "#6E7163" },
+            new string[] { "Line", "#DFDECF" },
+            new string[] { "FieldLine", "#C8C8B6" },
+            new string[] { "FieldHover", "#A9AB9C" },
+            new string[] { "Accent", "#4E8F3C" },
+            new string[] { "AccentHover", "#579A45" },
+            new string[] { "AccentPressed", "#3B6E2D" },
+            new string[] { "AccentText", "#3B6E2D" },
+            new string[] { "AccentSoft", "#E6EFE0" },
+            new string[] { "Hover", "#F0F1E5" },
+            new string[] { "Pressed", "#E3E5D5" },
+            new string[] { "PillBg", "#ECEBE0" },
+            new string[] { "DangerText", "#B03A2E" },
+            new string[] { "DangerSoft", "#F7E9E6" },
+            new string[] { "LogBg", "#22241F" },
+            new string[] { "LogFg", "#D8DBCE" },
+            new string[] { "NavText", "#C7CBC0" },
+            new string[] { "NavTextOn", "#F2F3EC" },
+            new string[] { "NavHover", "#394036" },
+            new string[] { "NavPressed", "#2A2F27" },
+            new string[] { "NavOn", "#454E40" },
+            new string[] { "SidebarText", "#D8DBCE" },
+            new string[] { "SidebarMuted", "#9AA08F" },
+            new string[] { "SidebarFaint", "#7C8172" },
+            new string[] { "SidebarCard", "#333A31" },
+            new string[] { "SidebarCardLine", "#434B3F" },
+            new string[] { "SidebarBg", "#30362E,#272C25" }
+        };
+        static readonly string[][] DarkPalette =
+        {
+            new string[] { "Paper", "#1D201B" },
+            new string[] { "Surface", "#262A23" },
+            new string[] { "SurfaceAlt", "#22261F" },
+            new string[] { "Field", "#2A2E27" },
+            new string[] { "Ink", "#ECEEE4" },
+            new string[] { "Ink2", "#C9CCBE" },
+            new string[] { "Muted", "#A3A793" },
+            new string[] { "Line", "#363B31" },
+            new string[] { "FieldLine", "#454B3E" },
+            new string[] { "FieldHover", "#5A6152" },
+            new string[] { "Accent", "#5C9647" },
+            new string[] { "AccentHover", "#679A52" },
+            new string[] { "AccentPressed", "#4E7A3A" },
+            new string[] { "AccentText", "#A8D18F" },
+            new string[] { "AccentSoft", "#2E3D28" },
+            new string[] { "Hover", "#2E332B" },
+            new string[] { "Pressed", "#383E33" },
+            new string[] { "PillBg", "#2A2E27" },
+            new string[] { "DangerText", "#E89A8C" },
+            new string[] { "DangerSoft", "#3A2A26" },
+            new string[] { "LogBg", "#161915" },
+            new string[] { "LogFg", "#D8DBCE" },
+            new string[] { "NavText", "#C7CBC0" },
+            new string[] { "NavTextOn", "#F2F3EC" },
+            new string[] { "NavHover", "#333A30" },
+            new string[] { "NavPressed", "#2B3128" },
+            new string[] { "NavOn", "#454E40" },
+            new string[] { "SidebarText", "#D8DBCE" },
+            new string[] { "SidebarMuted", "#9AA08F" },
+            new string[] { "SidebarFaint", "#7C8172" },
+            new string[] { "SidebarCard", "#2B3128" },
+            new string[] { "SidebarCardLine", "#3A4134" },
+            new string[] { "SidebarBg", "#252A22,#1E231C" }
+        };
+        bool SystemDark()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    object v = k != null ? k.GetValue("AppsUseLightTheme") : null;
+                    return v is int && (int)v == 0;
+                }
+            }
+            catch { return false; }
+        }
+        void ApplyTheme()
+        {
+            string mode = S("theme");
+            if (mode != "light" && mode != "dark") mode = "system";
+            bool dark = mode == "dark" || (mode == "system" && SystemDark());
+            foreach (string[] kv in dark ? DarkPalette : LightPalette)
+            {
+                if (kv[0] == "SidebarBg")
+                {
+                    string[] stops = kv[1].Split(',');
+                    LinearGradientBrush g = new LinearGradientBrush(
+                        (Color)ColorConverter.ConvertFromString(stops[0]),
+                        (Color)ColorConverter.ConvertFromString(stops[1]), 90);
+                    g.Freeze(); win.Resources[kv[0]] = g;
+                }
+                else
+                {
+                    SolidColorBrush b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(kv[1]));
+                    b.Freeze(); win.Resources[kv[0]] = b;
+                }
+            }
+            try { F<TextBlock>("ThemeLabel").Text = mode == "system" ? "跟随系统" : mode == "light" ? "浅色" : "深色"; }
+            catch { }
+        }
+
         void ShowPage(string page, string title)
         {
             string[] pages = { "PageHome", "PageSkin", "PageSettings", "PageAi", "PageMemory", "PageLog" };
@@ -550,15 +673,20 @@ namespace BlockBuddy
                 if (on && el.Visibility != Visibility.Visible)
                 {
                     el.Visibility = Visibility.Visible;
-                    el.Opacity = 0;
-                    TranslateTransform tt = new TranslateTransform(0, 14);
-                    el.RenderTransform = tt;
-                    DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320));
-                    fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
-                    DoubleAnimation rise = new DoubleAnimation(14, 0, TimeSpan.FromMilliseconds(320));
-                    rise.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
-                    el.BeginAnimation(UIElement.OpacityProperty, fade);
-                    tt.BeginAnimation(TranslateTransform.YProperty, rise);
+                    // 十二节: 页面淡入 180ms + 8px 上浮; 系统关了动画就直接显示
+                    if (SystemParameters.ClientAreaAnimation)
+                    {
+                        el.Opacity = 0;
+                        TranslateTransform tt = new TranslateTransform(0, 8);
+                        el.RenderTransform = tt;
+                        DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180));
+                        fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                        DoubleAnimation rise = new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(180));
+                        rise.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                        el.BeginAnimation(UIElement.OpacityProperty, fade);
+                        tt.BeginAnimation(TranslateTransform.YProperty, rise);
+                    }
+                    else { el.Opacity = 1; el.RenderTransform = null; }
                 }
                 else if (!on) el.Visibility = Visibility.Collapsed;
             }
@@ -575,10 +703,11 @@ namespace BlockBuddy
             {
                 Button btn = F<Button>(navs[i]);
                 bool on = pages[i] == page;
-                btn.Background = on ? new SolidColorBrush(Color.FromRgb(0x45, 0x4E, 0x40)) : Brushes.Transparent;
-                btn.Foreground = on ? new SolidColorBrush(Color.FromRgb(0xF2, 0xF3, 0xEC)) : new SolidColorBrush(Color.FromRgb(0xC7, 0xCB, 0xC0));
+                if (on) btn.SetResourceReference(Button.BackgroundProperty, "NavOn");
+                else btn.Background = Brushes.Transparent;
+                btn.SetResourceReference(Button.ForegroundProperty, on ? "NavTextOn" : "NavText");
                 btn.Tag = on ? "on" : "";
-                btn.FontWeight = on ? FontWeights.Bold : FontWeights.Normal;
+                btn.FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
             }
         }
         void WireUi()
@@ -596,9 +725,31 @@ namespace BlockBuddy
             else if (startPage == "memory") { ShowPage("PageMemory", "记忆"); RefreshMemory(); }
             else if (startPage == "log") ShowPage("PageLog", "聊天与日志");
             F<Button>("BtnMin").Click += delegate { win.WindowState = WindowState.Minimized; };
+            F<Button>("BtnMax").Click += delegate
+            {
+                win.WindowState = win.WindowState == WindowState.Maximized
+                    ? WindowState.Normal : WindowState.Maximized;
+            };
             F<Button>("BtnClose").Click += delegate { win.Close(); };
-            F<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-            { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
+            // 拖动/边缘贴靠/双击最大化走 WindowChrome 系统标题区(顶栏 56), 不再 DragMove
+            win.StateChanged += delegate
+            {
+                bool max = win.WindowState == WindowState.Maximized;
+                F<Button>("BtnMax").Content = max ? "❐" : "□";
+                // 最大化时窗口比工作区大一圈 ResizeBorder, 根边框补 6 内边距防四边内容被裁
+                F<Border>("RootBorder").Margin = max ? new Thickness(6) : new Thickness(0);
+            };
+            F<Button>("BtnTheme").Click += delegate
+            {
+                string mode = S("theme");
+                settings["theme"] = mode == "system" ? "light" : mode == "light" ? "dark" : "system";
+                ApplyTheme();
+                try { WriteSettingsFile(); } catch { }
+            };
+            SystemEvents.UserPreferenceChanged += delegate
+            {
+                if (S("theme") == "system" || S("theme") == "") ApplyTheme();
+            };
             F<Button>("BtnSaveHost").Click += delegate
             {
                 SaveSettings();
@@ -872,7 +1023,7 @@ namespace BlockBuddy
                 AddPart(4.5, 12.5, 4.5, 0, 48, 2, 6, 0, 5, true, -1);
             }
             if (capeOn) AddPart(10, 16, 0.6, 0, 0, 0, 15, -2.6, 6, false, 0x8E2F35);
-            F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (wasLegacy ? " · 旧格式" : "") + "，拖动旋转，滚轮缩放";
+            F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (wasLegacy ? " · 旧格式" : "");
             lastAnimMs = 0;
             Animate3D();
         }
@@ -1323,15 +1474,15 @@ namespace BlockBuddy
                 StackPanel tile = new StackPanel();
                 Border previewHost = new Border();
                 previewHost.Background = new SolidColorBrush(Color.FromRgb(0xDE, 0xEA, 0xD0));
-                previewHost.CornerRadius = new CornerRadius(6);
+                previewHost.CornerRadius = new CornerRadius(8);
                 previewHost.Height = 152;
                 previewHost.ClipToBounds = true;
                 Grid scene = new Grid();
                 Border ground = new Border();
-                ground.Height = 26; ground.VerticalAlignment = VerticalAlignment.Bottom;
+                ground.Height = 24; ground.VerticalAlignment = VerticalAlignment.Bottom;
                 ground.Background = new SolidColorBrush(Color.FromRgb(0x8A, 0x6A, 0x4B));
                 ground.BorderBrush = new SolidColorBrush(Color.FromRgb(0x6F, 0xA6, 0x53));
-                ground.BorderThickness = new Thickness(0, 9, 0, 0);
+                ground.BorderThickness = new Thickness(0, 8, 0, 0);
                 scene.Children.Add(ground);
                 System.Windows.Shapes.Ellipse shadow = new System.Windows.Shapes.Ellipse();
                 shadow.Width = 72; shadow.Height = 13;
@@ -1353,18 +1504,18 @@ namespace BlockBuddy
                 TextBlock label = new TextBlock();
                 label.Text = name.Replace(".png", "") + (selected ? "  ·  使用中" : "");
                 label.FontSize = 13;
-                label.Foreground = new SolidColorBrush(selected ? Color.FromRgb(0x3E, 0x75, 0x30) : Color.FromRgb(0x3A, 0x3D, 0x34));
-                label.FontWeight = selected ? FontWeights.Bold : FontWeights.Normal;
+                label.SetResourceReference(TextBlock.ForegroundProperty, selected ? "AccentText" : "Ink");
+                label.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
                 label.HorizontalAlignment = HorizontalAlignment.Center;
-                label.Margin = new Thickness(0, 10, 0, 3);
+                label.Margin = new Thickness(0, 8, 0, 0);
                 tile.Children.Add(label);
                 Button btn = new Button();
                 btn.Content = tile;
-                btn.Width = 268; btn.Padding = new Thickness(13, 13, 13, 11);
+                btn.Width = 268; btn.Padding = new Thickness(12);
                 btn.Margin = new Thickness(0, 0, 16, 16);
                 btn.Cursor = Cursors.Hand;
-                btn.Background = new SolidColorBrush(Color.FromRgb(0xFC, 0xFC, 0xF7));
-                btn.BorderBrush = new SolidColorBrush(selected ? Color.FromRgb(0x4E, 0x8F, 0x3C) : Color.FromRgb(0xDF, 0xDE, 0xCF));
+                btn.SetResourceReference(Button.BackgroundProperty, "Surface");
+                btn.SetResourceReference(Button.BorderBrushProperty, selected ? "Accent" : "Line");
                 btn.BorderThickness = new Thickness(selected ? 2 : 1);
                 btn.Template = SkinTileTemplate();
                 string captured = name;
@@ -1375,13 +1526,13 @@ namespace BlockBuddy
         ControlTemplate SkinTileTemplate()
         {
             string xaml = "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">"
-                + "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"{TemplateBinding Background}\" "
+                + "<Border x:Name=\"bd\" CornerRadius=\"8\" Background=\"{TemplateBinding Background}\" "
                 + "BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" "
                 + "Padding=\"{TemplateBinding Padding}\" RenderTransformOrigin=\"0.5,0.5\">"
-                + "<Border.Effect><DropShadowEffect Color=\"#3A3D34\" BlurRadius=\"8\" ShadowDepth=\"1\" Opacity=\"0.10\"/></Border.Effect>"
+                + "<Border.Effect><DropShadowEffect Color=\"#3A3D34\" BlurRadius=\"12\" ShadowDepth=\"2\" Opacity=\"0.08\"/></Border.Effect>"
                 + "<ContentPresenter/></Border>"
                 + "<ControlTemplate.Triggers>"
-                + "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"#F4F6EE\"/></Trigger>"
+                + "<Trigger Property=\"IsMouseOver\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"Background\" Value=\"{DynamicResource Hover}\"/></Trigger>"
                 + "<Trigger Property=\"IsPressed\" Value=\"True\"><Setter TargetName=\"bd\" Property=\"RenderTransform\">"
                 + "<Setter.Value><ScaleTransform ScaleX=\"0.99\" ScaleY=\"0.985\"/></Setter.Value></Setter></Trigger>"
                 + "</ControlTemplate.Triggers></ControlTemplate>";
@@ -1780,6 +1931,17 @@ namespace BlockBuddy
             public string DispMeta { get { return Meta ?? ""; } }
             public Visibility BodyVis { get { return !string.IsNullOrEmpty(Body) && !string.IsNullOrEmpty(Title) ? Visibility.Visible : Visibility.Collapsed; } }
             public Visibility MetaVis { get { return !string.IsNullOrEmpty(Meta) ? Visibility.Visible : Visibility.Collapsed; } }
+            // 十二节记忆徽标: 来源/锁定一眼可辨, 普通条目不挂徽标免得满屏胶囊
+            public string BadgeText
+            {
+                get
+                {
+                    return Locked ? "默认锁定" : Source == "taught" ? "玩家教的"
+                        : Source == "knowledge" ? "知识库" : Source == "home" ? "家地点"
+                        : Source == "markedLocation" ? "标记地点" : Source == "routes" ? "路线" : "";
+                }
+            }
+            public Visibility BadgeVis { get { return BadgeText != "" ? Visibility.Visible : Visibility.Collapsed; } }
         }
         string memCat = "players";
         List<MemEntry> memEntries = new List<MemEntry>();
@@ -2092,7 +2254,7 @@ namespace BlockBuddy
             for (int i = 0; i < cats.Length; i++)
             {
                 F<Button>(btns[i]).Tag = cats[i] == memCat ? "on" : "";
-                F<Button>(btns[i]).FontWeight = cats[i] == memCat ? FontWeights.Bold : FontWeights.Normal;
+                F<Button>(btns[i]).FontWeight = cats[i] == memCat ? FontWeights.SemiBold : FontWeights.Normal;
                 F<TextBlock>(cnts[i]).Text = loaded ? CountMemEntries(cats[i]).ToString() : "·";
             }
             string[] meta = MemCatMeta(memCat);
@@ -2109,27 +2271,49 @@ namespace BlockBuddy
             ListBox lb = F<ListBox>("MemList");
             // 虚拟化在 XAML 里设: Measure 后代码里改 VirtualizationMode 会崩 (真机验出)
             FrameworkElementFactory sp = new FrameworkElementFactory(typeof(StackPanel));
+            FrameworkElementFactory head = new FrameworkElementFactory(typeof(StackPanel));
+            head.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
             FrameworkElementFactory t = new FrameworkElementFactory(typeof(TextBlock));
             t.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispTitle"));
-            t.SetValue(TextBlock.FontSizeProperty, 13.5);
-            t.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
-            t.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(Color.FromRgb(0x2F, 0x33, 0x2A)));
+            t.SetValue(TextBlock.FontSizeProperty, 14.0);
+            t.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+            t.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
             t.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-            sp.AppendChild(t);
+            t.SetValue(FrameworkElement.MaxWidthProperty, 480.0);
+            t.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            head.AppendChild(t);
+            FrameworkElementFactory badge = new FrameworkElementFactory(typeof(Border));
+            badge.SetBinding(UIElement.VisibilityProperty, new System.Windows.Data.Binding("BadgeVis"));
+            badge.SetResourceReference(Border.BackgroundProperty, "AccentSoft");
+            badge.SetValue(Border.CornerRadiusProperty, new CornerRadius(12));
+            badge.SetValue(Border.PaddingProperty, new Thickness(8, 4, 8, 4));
+            badge.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 0, 0, 0));
+            badge.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            FrameworkElementFactory bt = new FrameworkElementFactory(typeof(TextBlock));
+            bt.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("BadgeText"));
+            bt.SetValue(TextBlock.FontSizeProperty, 12.0);
+            bt.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+            bt.SetResourceReference(TextBlock.ForegroundProperty, "AccentText");
+            badge.AppendChild(bt);
+            head.AppendChild(badge);
+            sp.AppendChild(head);
             FrameworkElementFactory b = new FrameworkElementFactory(typeof(TextBlock));
             b.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispBody"));
             b.SetBinding(UIElement.VisibilityProperty, new System.Windows.Data.Binding("BodyVis"));
-            b.SetValue(TextBlock.FontSizeProperty, 12.5);
-            b.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(Color.FromRgb(0x5B, 0x5E, 0x53)));
+            b.SetValue(TextBlock.FontSizeProperty, 13.0);
+            b.SetResourceReference(TextBlock.ForegroundProperty, "Ink2");
             b.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
-            b.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+            b.SetValue(TextBlock.LineHeightProperty, 20.0);
+            b.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 4, 0, 0));
             sp.AppendChild(b);
             FrameworkElementFactory m = new FrameworkElementFactory(typeof(TextBlock));
             m.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispMeta"));
             m.SetBinding(UIElement.VisibilityProperty, new System.Windows.Data.Binding("MetaVis"));
-            m.SetValue(TextBlock.FontSizeProperty, 11.5);
-            m.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(Color.FromRgb(0x8A, 0x8D, 0x7E)));
-            m.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+            m.SetValue(TextBlock.FontSizeProperty, 12.0);
+            m.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+            m.SetValue(System.Windows.Documents.Typography.NumeralAlignmentProperty,
+                FontNumeralAlignment.Tabular);
+            m.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 4, 0, 0));
             sp.AppendChild(m);
             DataTemplate dt = new DataTemplate();
             dt.VisualTree = sp;

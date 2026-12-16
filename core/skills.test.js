@@ -310,6 +310,23 @@ async function main () {
     }
   }
 
+  // go_home冷却集成: 无家失败计数1 -> 同原因被冷却拦(计数不变) -> 异原因真重试(换原因计数1)
+  {
+    const { bot } = makeBot([])
+    const memory = { places: [] }
+    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
+    const r1 = await skills.run('go_home', { reason: '携带贵重物品4件, 回家入库防死亡掉落' })
+    assert(!r1.ok && r1.detail.includes('还没有家标记') && r1.detail.includes('失败第1次'), r1.detail)
+    assert.strictEqual(memory.goHomeFail.count, 1); assert.strictEqual(memory.goHomeFail.key, 'valuable')
+    const r2 = await skills.run('go_home', { reason: '携带贵重物品6件, 回家入库防死亡掉落' })
+    assert(!r2.ok && r2.detail.includes('回家冷却中') && r2.detail.includes('已失败1次'), r2.detail)
+    assert.strictEqual(memory.goHomeFail.count, 1, '冷却拦截不重复计数')
+    const r3 = await skills.run('go_home', { reason: '夜晚临近, 回家睡觉' })
+    assert(!r3.ok && r3.detail.includes('还没有家标记'), '异原因不冷却真重试: ' + r3.detail)
+    assert.strictEqual(memory.goHomeFail.key, 'night'); assert.strictEqual(memory.goHomeFail.count, 1)
+    console.log('ok go_home失败冷却5分钟同原因不重试+计数')
+  }
+
   console.log('ALL PASS')
   clearInterval(keepAlive)
 }
@@ -647,7 +664,9 @@ console.log('orePickable OK')
 // ---- P1 回家闭环/建房/home结构化/超时/打断收尾 ----
 {
   const { migrateHome, homeStatus, homeLoopDecision, houseMaterialGate, houseSiteCheck,
-    houseCompleteness, shelterGate, skillTimeoutMs, interruptWrapDecision, developPlan, recordPlace } = _test
+    houseCompleteness, shelterGate, skillTimeoutMs, interruptWrapDecision, developPlan, recordPlace,
+    goHomeReasonKey, goHomeCooldown, recordGoHomeFailure, clearGoHomeFailure, collectSearchRadius,
+    GO_HOME_COOLDOWN_MS, VALUABLE_HOME_MIN } = _test
   // 旧places/note迁移: y从note解析, dimension默认, door/bed空
   const old = migrateHome({ places: [{ name: '家', x: 10, z: -20, note: 'y=71; 固定家' }] })
   assert.deepStrictEqual([old.x, old.y, old.z, old.dimension, old.confirmed], [10, 71, -20, 'overworld', true])
@@ -657,7 +676,14 @@ console.log('orePickable OK')
   // 回家触发
   assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, timeOfDay: 12000 }).action, 'go_home', '夜临近回家')
   assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, emptySlots: 1 }).action, 'go_home', '背包满回家')
-  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 3 }).action, 'go_home', '贵重回家')
+  // 贵重阈值: >=4专程回家, 1~3件背包/补给不吃紧不回, 吃紧才顺路入库
+  assert.strictEqual(VALUABLE_HOME_MIN, 4)
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 4, emptySlots: 10, cooked: 16 }).action, 'go_home', '贵重>=4回家')
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 3, emptySlots: 10, cooked: 16 }), null, '贵重3件不吃紧不专程回家')
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 2, emptySlots: 10, cooked: 2, chestFood: 0 }).action, 'go_home', '贵重2件+补给吃紧回家')
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 2, emptySlots: 1, cooked: 16 }).action, 'go_home', '贵重2件+背包吃紧回家')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, inventory: { cooked_beef: 16, diamond: 2 }, hasHome: true, homeDist: 60, emptySlots: 10, valuable: 2 }).action === 'go_home', false, 'develop贵重2件不回家')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, inventory: { cooked_beef: 16, diamond: 4 }, hasHome: true, homeDist: 60, emptySlots: 10, valuable: 4 }).action, 'go_home', 'develop贵重4件回家')
   assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, cooked: 2, chestFood: 32 }).action, 'go_home', '补给低回家')
   assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 5, timeOfDay: 12000 }), null, '已在家不触发')
   assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, packedForTravel: true, timeOfDay: 12000 }), null, '赶路打包不回头')
@@ -684,10 +710,37 @@ console.log('orePickable OK')
   // 超时分档
   assert.strictEqual(skillTimeoutMs('collect'), 180000); assert.strictEqual(skillTimeoutMs('mine'), 180000)
   assert.strictEqual(skillTimeoutMs('travel'), 360000); assert.strictEqual(skillTimeoutMs('follow'), 0)
-  // 打断收尾
-  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 2 }, 'collect').action, 'go_home')
-  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 2 }, 'flee'), null, '保命不收尾')
+  // 打断收尾: 同贵重阈值, 1~3件不吃紧不收尾直接切换
+  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 4, emptySlots: 10, cooked: 16 }, 'collect').action, 'go_home', '贵重>=4打断先回家')
+  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 3, emptySlots: 10, cooked: 16 }, 'collect'), null, '贵重3件不吃紧不收尾')
+  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 2, emptySlots: 10, cooked: 2 }, 'collect').action, 'go_home', '贵重2件+补给吃紧收尾回家')
+  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 2, emptySlots: 1, cooked: 16 }, 'collect').action, 'go_home', '贵重2件+背包吃紧收尾回家')
+  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 4 }, 'flee'), null, '保命不收尾')
   assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, isNight: true }, 'hunt').action, 'go_home')
+  // go_home失败冷却: 同原因5分钟不重试+计数, 异原因可重试, 成功清零
+  assert.strictEqual(GO_HOME_COOLDOWN_MS, 300000, '冷却5分钟')
+  assert.strictEqual(goHomeReasonKey('携带贵重物品4件, 回家入库'), goHomeReasonKey('切换技能前先回家入库: 携带贵重物品9件'), '贵重件数不同算同原因')
+  assert.strictEqual(goHomeReasonKey('背包快满(空位1)'), goHomeReasonKey('背包快满(空位2)'), '空位数不同算同原因')
+  const memF = {}; const t0 = 1000000
+  const rec1 = recordGoHomeFailure(memF, '携带贵重物品4件, 回家入库', '路断', t0)
+  assert.strictEqual(rec1.count, 1); assert.strictEqual(rec1.cooldownUntil, t0 + 300000)
+  assert.ok(goHomeCooldown(memF.goHomeFail, '携带贵重物品7件, 回家入库', t0 + 60000), '同原因冷却中')
+  assert.strictEqual(goHomeCooldown(memF.goHomeFail, '夜晚临近, 回家睡觉', t0 + 60000), null, '异原因不冷却')
+  assert.strictEqual(goHomeCooldown(memF.goHomeFail, '携带贵重物品4件, 回家入库', t0 + 300000), null, '满5分钟可重试')
+  assert.strictEqual(recordGoHomeFailure(memF, '携带贵重物品5件, 回家入库', '又路断', t0 + 300000).count, 2, '同原因连败计数累加')
+  assert.strictEqual(recordGoHomeFailure(memF, '夜晚临近, 回家睡觉', '路断', t0 + 300001).count, 1, '换原因重新计数')
+  clearGoHomeFailure(memF); assert.strictEqual(memF.goHomeFail, null, '成功清零')
+  // 触发层吃冷却: 同原因不派go_home, 异原因(入夜)仍派
+  const failState = { key: 'valuable', count: 2, cooldownUntil: t0 + 300000, detail: '路断' }
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 5, emptySlots: 10, cooked: 16, goHomeFail: failState, now: t0 }), null, '贵重回家冷却中不派')
+  assert.ok(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 5, emptySlots: 10, cooked: 16, timeOfDay: 12000, goHomeFail: failState, now: t0 }).reason.includes('夜晚'), '贵重冷却中入夜仍回家')
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 5, emptySlots: 1, cooked: 16, goHomeFail: failState, now: t0 }), null, '贵重冷却中不换背包理由绕过')
+  assert.strictEqual(homeLoopDecision({ hasHome: true, homeDist: 50, valuable: 2, emptySlots: 10, cooked: 2, chestFood: 32, goHomeFail: failState, now: t0 }), null, '贵重冷却中不换补给理由绕过')
+  assert.strictEqual(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 5, emptySlots: 10, cooked: 16, goHomeFail: failState, now: t0 }, 'collect'), null, '打断收尾冷却中直接切换')
+  assert.ok(interruptWrapDecision({ hasHome: true, homeDist: 50, valuable: 5, emptySlots: 10, cooked: 16, isNight: true, goHomeFail: failState, now: t0 }, 'collect').reason.includes('夜里'), '打断收尾异原因仍回家')
+  // collect半径: 非矿石48->32, 矿石仍16
+  assert.strictEqual(collectSearchRadius('oak_log'), 32); assert.strictEqual(collectSearchRadius('stone'), 32)
+  assert.strictEqual(collectSearchRadius('diamond_ore'), 16); assert.strictEqual(collectSearchRadius('deepslate_diamond_ore'), 16)
   console.log('P1 home/build tests ok')
 }
 }
