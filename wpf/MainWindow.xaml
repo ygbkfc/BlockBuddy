@@ -438,7 +438,7 @@
                   </Grid>
                   <Ellipse Width="128" Height="20" HorizontalAlignment="Center" VerticalAlignment="Bottom"
                            Margin="0,0,0,40" Fill="#2E4023" Opacity="0.20"/>
-                  <Viewport3D x:Name="SkinViewport" SnapsToDevicePixels="True"/>
+                  <Image x:Name="SkinImage" Stretch="Fill" SnapsToDevicePixels="True"/>
                 </Grid>
               </Border>
             </DockPanel>
@@ -564,6 +564,12 @@
                 <ComboBoxItem Content="话痨陪聊" Tag="chatty"/><ComboBoxItem Content="安静发育" Tag="quiet"/>
               </ComboBox>
             </Grid>
+            <TextBlock Style="{StaticResource RowLbl}" Text="角色预设（知识与行为权重）" Margin="0,16,0,7"/>
+            <ComboBox x:Name="CmbRole">
+              <ComboBoxItem Content="默认陪玩" Tag="default"/><ComboBoxItem Content="建筑师" Tag="architect"/>
+              <ComboBoxItem Content="矿工（挖矿收集）" Tag="miner"/><ComboBoxItem Content="卫士（战斗保护）" Tag="guard"/>
+              <ComboBoxItem Content="生电专家（红石机器）" Tag="redstone"/>
+            </ComboBox>
             <TextBlock Style="{StaticResource RowLbl}" Text="自定义性格描述（可空）" Margin="0,16,0,7"/>
             <TextBox x:Name="TxtPersonalityCustom" Style="{StaticResource Inp}" Height="76" Padding="8,6"
                      TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"/>

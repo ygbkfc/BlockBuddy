@@ -31,3 +31,23 @@ setInterval(() => { if (bot.entity) console.log('[state] ' + JSON.stringify(skil
 - `hunt` 打猎（羊优先：肉+羊毛做床），血低/附近有怪先保命；`smelt` 熔炉冶炼自动加燃料等出炉。
 - `develop {target:"diamond",minutes:4}` 阶段循环：每轮 `developPlan` 决策——血低吃/躲、饿先打猎、夜里装备不够躲天亮，然后砍树→石镐石剑/熔炉→挖煤火把→挖铁冶炼→铁镐铁剑铁甲→吃饱回血才下探钻石。不去标记地点建房，没人不对空气说话。
 - 生存循环监督 develop，技能执行时生存循环让路（skillRunning 互斥），不抢合成窗口。
+
+## 拟人化批次 B（humanize.js，面板侧）
+- `core/humanize.js` 纯逻辑零依赖，不碰 skills.js；数据是 memory.json 新增字段：
+  `experience[]` 经历流（技能成败/玩家的话/发现/死亡，带标签+重要性+60 秒合并，上限 500）、
+  `reflections[]` 反思（重要性累积≥30 或跨日≥8 触发，本地规则合成 2~3 条、只依据真实事件带 sourceIds；
+  `buildReflectionPrompt/parseReflectionOutput` 留给可选模型反思）、
+  `skillLessons[]` 技能失败一句话教训（带 skill+原因标签，同类合并计数，≥2 次注入标硬规则；
+  与死亡教训 `lessons[]` 分开存）、
+  `learnedSkills[]` 成功路线/蓝图/组合经验库（成功率排序复用）、
+  `humanize{}` 反思水位/已选目标/技能结果去重。
+- 规划分层：本地依赖树（木镐→石套→熔炉/火把/床→营地→储备16+32→铁套→钻石，另农场/赶路）
+  按背包/地点/箱子算进度与下一步技能，模型只在决策 JSON 里用 `"goal"` 从候选 id 选目标，
+  选错/已完成回退本地最优先；skill 留空时本地执行下一步。
+- 检索注入：相关性（标签+词重合）+时近性+重要性三因子；决策提示词注入反思/同类教训/相关经历/规划，
+  聊天提示词只注入轻量相关记忆（不念规划规矩）。
+- server.js 最小接线：collectSkillResults 收集结果入经历流（去重，args 用最近派发补）、
+  玩家聊天入经历流、决策/聊天提示词注入、parseDecision 解析 goal。模块未同步时自动关闭不崩面板。
+- 单测：`node core/humanize.test.js`（零依赖隔离，不连机器人不写真实记忆）。
+- 待统一同步后接：死亡/发现等核心侧事件进经历流（需改 skills.js，本批避冲突未动）、
+  游戏内天数（现用自然日做跨日反思，阈值反思为主）、记忆页展示反思/经历（WPF 未动）。
