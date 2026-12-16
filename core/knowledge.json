@@ -1,598 +1,768 @@
 {
-  "饥饿": {
-    "text": "饥饿值满格20（10个鸡腿）：18以上（9个鸡腿）自动回血；6及以下（3个鸡腿）不能疾跑；0开始掉血。先吃饱再干活，血不满吃到18以上。",
-    "source": "official",
-    "url": "https://www.minecraft.net/en-us/article/health-minecraft"
-  },
-  "饱食度": {
-    "text": "饱和度是隐藏的续航：吃熟食饱和度高、更顶饿；回血和疾跑跳都先耗饱和度。生肉顶饿差，腐肉/生鸡肉可能中毒饥饿，尽量烤熟吃。",
-    "source": "official",
-    "url": "https://www.minecraft.net/en-us/article/health-minecraft"
-  },
-  "生命": {
-    "text": "生命满格20（10颗心），死亡掉落全部物品并在重生点复活。保命优先于任务，血低立刻吃东西躲起来。",
-    "source": "official",
-    "url": "https://www.minecraft.net/en-us/article/health-minecraft"
-  },
-  "溺水": {
-    "text": "水下有10格氧气，耗完开始掉血；游泳保持头在水面换气，深水作业带水下呼吸药水或门/气泡柱。",
-    "source": "official",
-    "url": "https://www.minecraft.net/en-us/article/health-minecraft"
-  },
-  "摔落": {
-    "text": "摔落3格内不掉血，超过每多1格多掉1点；摔进水、草垛、蜘蛛网、粘液块可减伤。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Damage",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "工具等级": {
-    "text": "工具对应方块才掉落：木镐挖石/煤，石镐挖铁，铁镐挖钻石/金/红石，钻石镐挖黑曜石；用错工具挖了不掉东西还费耐久。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Pickaxe",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "工作台": {
-    "text": "工作台：4块木板2x2合成；大多数工具武器要在工作台做。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Crafting_Table",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "木板": {
-    "text": "木板：1个原木合成4块木板。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Planks",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "木棍": {
-    "text": "木棍：2块木板竖着合成4根。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Stick",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "木剑": {
-    "text": "木剑：2块木板竖着放、下面中间木棍，要工作台。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Sword",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "木镐": {
-    "text": "木镐：3块木板横排，中间2根木棍竖着，要工作台。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Pickaxe",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "木斧": {
-    "text": "木斧：3块木板加2根木棍，要工作台；砍树比空手快得多。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Axe",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "石工具": {
-    "text": "石工具摆法和木工具一样，木板换圆石，更耐用挖掘更快。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Pickaxe",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "熔炉": {
-    "text": "熔炉：8个圆石围一圈中间空，要工作台；烤肉、冶炼铁金、烧玻璃都靠它，煤炭/木炭当燃料。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Furnace",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "箱子": {
-    "text": "箱子：8块木板围一圈中间空；两个箱子并排成大箱子。存东西记坐标和清单。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Chest",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "火把": {
-    "text": "火把：煤炭或木炭加木棍做4个，光照14，插地上墙上防刷怪。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Torch",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "床": {
-    "text": "床优先：白天优先收集3个同色羊毛+3木板做床；夜里放床睡觉跳过夜晚并设重生点，没床才躲夜。全员睡觉才跳夜，有玩家在线先聊天确认大家都睡；白天不能睡，附近有怪睡不着，床被拆重生点失效，地狱/末地睡床爆炸。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Bed",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "重生点": {
-    "text": "在床上睡过才有重生点；床被拆或被挡住，重生点失效回到世界出生点。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Bed",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "羊毛": {
-    "text": "羊毛剪羊或打羊掉，3个同色羊毛加3木板做床；剪刀剪不伤羊，羊吃草后羊毛再生。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Wool",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "盾牌": {
-    "text": "盾牌举起挡住正面攻击和箭、也能挡苦力怕爆炸一部分；斧头能破盾，挡的时候移动慢。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Shield",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "盔甲": {
-    "text": "盔甲减伤：皮革<金<锁链<铁<钻石<下界合金。先做铁套再下深矿，金甲只为进地狱防猪灵。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Armor",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "耐久": {
-    "text": "工具武器盔甲有耐久，用完就坏；经验修补附魔靠经验修，重要工具别用到爆，铁砧可合并修复。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Durability",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "光照": {
-    "text": "主世界敌对怪只在方块光照0处生成（1.18后规则）；火把光照14、每远1格减1，13格内方块光照大于0就不刷怪。房子矿道插火把防刷。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Light",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "刷怪条件": {
-    "text": "敌对怪在玩家24格外、128格内、方块光照0处生成；生物上限满了不刷；刷怪塔要清周围洞穴地面光照防分流。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Mob_spawning",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "苦力怕": {
-    "text": "苦力怕靠近约3格开始爆炸倒计时，听到嘶嘶立刻拉开距离或举盾，打一下退一步。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Creeper",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "骷髅": {
-    "text": "骷髅射箭攻击，盾牌挡箭，蛇皮走位靠近打；白天太阳下燃烧。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Skeleton",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "蜘蛛": {
-    "text": "蜘蛛白天中立、夜晚敌对，能爬墙；洞穴蜘蛛有毒。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Spider",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "末影人": {
-    "text": "末影人不直视眼睛不仇恨，被打会瞬移，怕水；站在2格高空间里打它它进不来。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Enderman",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "僵尸": {
-    "text": "僵尸白天太阳下燃烧，成群出现；僵尸村民可用虚弱药水加金苹果治愈变村民。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Zombie",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "农场": {
-    "text": "作物要光照和水源，耕地4格内有水保持湿润长得快，骨粉催熟；小麦胡萝卜土豆甜菜。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Farming",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "繁殖": {
-    "text": "繁殖食物：牛羊小麦，猪胡萝卜/土豆/甜菜根，鸡种子；喂两只同种动物生宝宝，冷却5分钟。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Breeding",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "畜牧": {
-    "text": "养动物围栏圈住，牛羊小麦繁殖、猪胡萝卜、鸡种子；熟肉顶饿，羊毛做床。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Breeding",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "附魔": {
-    "text": "附魔台周围摆15个书架出30级附魔，要青金石加经验；铁砧合并附魔书、改名。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Enchanting",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "药水": {
-    "text": "酿造台要烈焰棒做，烈焰粉当燃料；地狱疣做粗制药水打底，糖迅捷、岩浆膏抗火、烈焰粉力量、闪烁西瓜治疗、胡萝卜夜视；红石延长、萤石加强。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Brewing",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "地狱": {
-    "text": "地狱门黑曜石框架加打火石点燃；地狱不能睡床会爆炸；穿金装猪灵不主动打你；岩浆海危险带抗火药水。坐标在地狱走1格等于主世界8格。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/The_Nether",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "末地": {
-    "text": "末地传送门在要塞，用末影之眼激活；打末影龙先破坏黑曜石柱上的末地水晶。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/The_End",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "红石": {
-    "text": "红石信号最远15格，中继器延长信号加延时，比较器检测容器和信号强度，红石火把反转信号，按钮拉杆压力板是输入。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Redstone",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "活塞": {
-    "text": "活塞推方块，粘性活塞能拉回，推不动黑曜石和基岩，最多推12个方块。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Piston",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "漏斗": {
-    "text": "漏斗把上方物品吸进下方容器，指向决定传输方向，红石信号可锁住漏斗。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Hopper",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "观察者": {
-    "text": "观察者检测前方方块变化发脉冲，甘蔗竹子自动机靠它。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Observer",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "发射器": {
-    "text": "发射器发射箭、水桶等，投掷器只是丢出物品；自动农场水流收割靠发射器放水。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Dispenser",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "村民": {
-    "text": "村民繁殖要床和食物；职业方块定职业（讲台图书管理员等），交易升级解锁更好交易；治愈僵尸村民获得打折。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Villager",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "交易": {
-    "text": "村民交易用绿宝石，交易后补货需要职业方块；打村民会涨价，治愈打折。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Trading",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "挖矿层": {
-    "text": "矿石分布：煤高处多，铁中层，钻石深层Y-58附近最多；不要直挖脚下，小心岩浆。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Ore",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "食物": {
-    "text": "肉烤熟更顶饿；饥饿太低不回血，血低先吃东西躲起来。稳定食物来源（农场/畜牧）是发育地基。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Food",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "速通路线": {
-    "text": "社区速通路线：出生先砍树做木镐→挖石做石工具熔炉→找铁/村庄→下地狱拿烈焰棒珍珠→要塞打龙。生存发育同理按阶段推进不跳级。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Speedrunning"
-  },
-  "鱼骨矿道": {
-    "text": "社区挖矿法：Y-58开主矿道，两侧每隔2格开支道（鱼骨矿道），暴露最多方块面；带火把、水桶、食物，听岩浆声。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Mining"
-  },
-  "挖矿": {
-    "text": "社区经验：挖煤铁别贪深，钻石去Y-58；不直挖脚下，挖矿带水桶防岩浆，背包满先回箱子存。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Mining"
-  },
-  "疾跑跳": {
-    "text": "疾跑跳最快但最耗饥饿；饥饿6以下不能疾跑。赶路用，战斗逃跑留体力。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "移动技巧": {
-    "text": "潜行在边缘不会掉下去；梯子藤蔓按跳攀爬；冰面滑行加速；灵魂沙上走得慢，灵魂疾行靴子加速。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "跳劈": {
-    "text": "下落时攻击是暴击1.5倍伤害：跳起来等下落再砍，配合疾跑跳劈打怪。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "绕怪走位": {
-    "text": "打僵尸苦力怕打一下退一步拉距离；打骷髅蛇形走位躲箭近身；怪多先拉开逐个打，不硬冲。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "搭桥垫脚": {
-    "text": "过河过沟蹲下倒退垫方块搭桥，潜行防掉落；高处垫脚下山别跳崖。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "落水桶": {
-    "text": "高处下落前在脚下放水桶落地无伤，落地收回水；练好是保命神技，没把握先找水池跳。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "过河": {
-    "text": "过河游泳保持头出水面，或搭桥垫过去；小心水流和溺尸，疾跑游泳更快。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "刷怪塔": {
-    "text": "社区刷怪塔：高空平台全黑光照0，刷怪空间高2格，活板门诱导怪走进水流槽，掉落约22格摔残血一刀收，漏斗箱子收集；挂机点距平台24-128格，周围洞穴插火把防分流。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Mob_farm"
-  },
-  "自动熔炉": {
-    "text": "自动熔炉组：上方漏斗进原料，侧面漏斗进燃料，下方漏斗出成品进箱子；材料要铁做漏斗。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Smelting"
-  },
-  "自动农场": {
-    "text": "水流收割农场：作物成熟后发射器放水冲掉作物，水流带到漏斗箱子收集，红石计时或手动按钮。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Farming"
-  },
-  "甘蔗机": {
-    "text": "甘蔗竹子自动机：观察者检测长高，活塞推掉，漏斗矿车或水流收集；要红石铁活塞观察者。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Farming"
-  },
-  "刷石机": {
-    "text": "刷石机：岩浆和水相遇生成石头，活塞推走或手动挖；条件岩浆桶水桶和防火材料。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Stone_farm"
-  },
-  "村民打折": {
-    "text": "治愈僵尸村民后交易大幅打折，可反复感染治愈叠折扣（注意难度）；交易大厅把村民关小格子防乱跑。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Trading"
-  },
-  "附魔搭配": {
-    "text": "社区附魔搭配：镐子效率+耐久+时运/精准采集二选一，剑锋利+抢夺，盔甲保护+耐久+经验修补，靴子摔落保护。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Enchanting"
-  },
-  "房子": {
-    "text": "小屋要有墙屋顶和门，插火把照明防刷怪，有床睡觉跳夜；没定固定家前只做临时遮挡不建房。 建房前查 home, 已有家不建第二个。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Shelter"
-  },
-  "建筑比例": {
-    "text": "房子不要火柴盒：地基抬高1格，墙高3到4格，屋顶楼梯斜坡外挑屋檐1格，门窗对称，四角柱子突出。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Building"
-  },
-  "建筑材料": {
-    "text": "材料搭配：原木柱子、木板墙、石砖圆石地基、玻璃窗、栅栏阳台栏杆、台阶楼梯装饰屋顶，不同木材配色。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Building"
-  },
-  "建筑细节": {
-    "text": "墙面凹凸不要全平，窗框楼梯台阶，屋顶边缘压边，石砖烟囱，门廊柱子和顶，门前小路花草火把。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Building"
-  },
-  "房子布局": {
-    "text": "功能布局：卧室放床，工作区工作台熔炉箱子靠墙，附魔酿造单独角落，仓库箱子分类，农场畜牧屋外围栏。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Building"
-  },
-  "选址": {
-    "text": "建家选平坦开阔、近水源树木、视野好、少刷怪；没定好固定地点不要到处建房子。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Shelter"
-  },
-  "临时遮挡": {
-    "text": "没定家地点夜晚保命：挖三格洞躲或临时方块遮挡，天亮填好不留烂尾，这不算建房。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Shelter"
-  },
-  "背包整理": {
-    "text": "背包同类合并、工具食物材料分区，快捷栏放武器工具食物火把；满了先存箱子，箱子记坐标和清单。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Inventory"
-  },
-  "第一天流程": {
-    "text": "社区第一天：砍树→木镐→挖石→石工具熔炉→烤肉→天黑前临时遮挡或床→第二天找铁和稳定食物。首要保命和食物。 工具走快速发育: 先木镐->完整石套件, 其他木工具非必要不做有必要可做。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Beginner's_guide"
-  },
-  "PvP边界": {
-    "text": "PvP技巧只用于自卫和玩家同意的切磋：不主动攻击玩家、不追杀、不偷袭致死；对方喊停立刻停，血低主动退开。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP跳劈时机": {
-    "text": "跳劈暴击时机：跳起后下落阶段出剑才是暴击1.5倍，上升时打只是普通攻击；疾跑跳劈拉近距离，落地立刻后撤防反打。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP走位": {
-    "text": "走位绕圈：贴身时绕对方侧后方转圈打，左右横移打乱对方瞄准；不站桩对砍，被击退顺势拉开吃东西。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP击退控制": {
-    "text": "击退控制：疾跑攻击带额外击退，把对方推向墙角/高处边缘控制距离；自己背靠墙防被推下悬崖，岩浆边不打。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP盾牌斧": {
-    "text": "盾牌格挡正面近战和箭，但斧头命中举盾者会破盾禁用盾牌数秒；自卫时举盾挡箭，破盾后立刻拉开距离。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP弓弩": {
-    "text": "弓拉满伤害高，弩可预装填快速射击；中远距离先射消耗，近身换剑盾；躲箭蛇形走位或举盾。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP药水金苹果": {
-    "text": "切磋前备金苹果（吸收+再生）、治疗/力量/迅捷药水；血低拉开距离吃金苹果回血，不在对方剑下吃东西。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP拉扯回血": {
-    "text": "拉扯回血：血量劣势立刻疾跑拉开、绕障碍吃食物回血到18以上再回头；饥饿6以下不能疾跑，先吃饱再打。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "PvP环境利用": {
-    "text": "环境利用：高打低占跳劈优势，水里减速慎入，狭窄地形盾牌占优；不利用岩浆高空陷阱害玩家，切磋点到为止。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Combat"
-  },
-  "食物来源": {
-    "text": "食物来源全表：①打猎牛羊猪鸡兔掉生肉，熔炉/篝火烤熟吃（熟牛排/熟猪排最顶饿）；②钓鱼或打鱼（鳕鱼/鲑鱼烤熟，河豚有毒别吃，热带鱼只能生吃不顶饿）；③打橡树/深色橡树叶掉苹果；④甜浆果丛采甜浆果（走进丛里会扎伤，采时小心）；⑤种植胡萝卜/土豆（烤土豆）/小麦做面包/甜菜根做甜菜汤；⑥蘑菇+碗做蘑菇煲；⑦海带烤成干海带；⑧蜂巢/蜂箱用瓶装蜂蜜；⑨村民交易面包胡萝卜土豆；⑩村庄农田收作物要补种，不拿玩家东西。应急：腐肉能吃但大概率饥饿效果，生鸡肉可能中毒，蜘蛛眼直接中毒别吃。饥饿<=12就找吃的，<=6紧急优先于一切发育。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Food",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "打猎食物": {
-    "text": "牛掉生牛肉、猪掉生猪排、羊掉生羊肉+羊毛、鸡掉生鸡肉+羽毛、兔掉生兔肉；烤熟后饥饿/饱和度大幅提升。羊同时给羊毛做床，优先打羊。繁殖：牛羊小麦、猪胡萝卜/土豆/甜菜根、鸡种子。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Food",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "钓鱼食物": {
-    "text": "钓鱼竿（3木棍+2线）对水面抛竿等浮漂下沉收杆，得鳕鱼/鲑鱼/河豚/热带鱼和宝藏垃圾；鳕鱼鲑鱼烤熟吃，河豚吃了中毒+饥饿+反胃别吃。也可以下水打鱼。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Fishing",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "苹果": {
-    "text": "打橡树叶/深色橡树叶有小概率掉苹果；苹果回4饥饿，金苹果（8金锭+苹果）回血抗性，附魔金苹果更强。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Apple",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "甜浆果": {
-    "text": "甜浆果丛长在针叶林等地，右键采甜浆果回2饥饿；走进浆果丛会持续扎伤减速，采完退出来。浆果可种。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Sweet_Berries",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "种植食物": {
-    "text": "胡萝卜/土豆直接种耕地收成吃（土豆烤熟更好）；小麦种子种出小麦，3小麦合成面包；甜菜根+碗做甜菜汤。骨粉催熟。村庄农田收了要补种，不拿玩家种的东西。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Farming",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "蘑菇煲": {
-    "text": "红蘑菇+棕蘑菇+碗合成蘑菇煲，回6饥饿；碗喝完保留。蘑菇长在阴暗处/沼泽/蘑菇岛。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Mushroom_Stew",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "干海带": {
-    "text": "海里采海带，熔炉烤成干海带回1饥饿吃得快；9干海带合成干海带块当燃料。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Dried_Kelp",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "蜂蜜": {
-    "text": "蜂巢/蜂箱蜜满时用玻璃瓶装蜂蜜瓶，回6饥饿并解中毒；没营火烟熏直接取会激怒蜜蜂。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Honey_Bottle",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "腐肉应急": {
-    "text": "腐肉（僵尸掉）回4饥饿但80%概率饥饿效果30秒；没吃的应急才吃，吃完尽快找正经食物。蜘蛛眼回2饥饿直接中毒，河豚剧毒，都别吃。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Rotten_Flesh",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "村民交易食物": {
-    "text": "农民村民用绿宝石换面包/胡萝卜/土豆/南瓜派等；屠夫/渔夫也有肉鱼交易。先保护村民不被僵尸打。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Trading",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "找吃优先级": {
-    "text": "饥饿<=12立刻找吃的，<=6紧急：先吃背包食物，没有就近采浆果/苹果/作物，再打猎钓鱼，最后腐肉应急；找吃时不疾跑跳耗体力，血低躲怪。稳定食物储备（至少几份熟食）再下矿发育。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Food",
-    "note": "社区生存技巧+Wiki规则"
-  },
-  "食物储备": {
-    "text": "食物储备硬规则：身上常备至少16个熟食/面包，食物箱储备至少32个；身上熟食<16禁止赶路远行/下探，先在附近采食（打猎/浆果/苹果/作物/钓鱼/种地）烤熟储备；多余生肉烤熟存食物箱并记记忆清单。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Food",
-    "note": "用户规则+社区技巧"
-  },
-  "箱子分类": {
-    "text": "存储分类：食物箱放熟食面包作物，矿石材料箱放矿石锭钻石煤红石，工具装备箱放工具武器盔甲，木材建筑箱放原木木板石头建材，杂物箱放其他。记忆 chests 记录 category+坐标+清单；store 按分类放、没有对应箱子新建并记住，retrieve 按分类查。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Chest",
-    "note": "用户规则"
-  },
-  "农场长期食物": {
-    "text": "长期食物：开农场种小麦胡萝卜土豆甜菜（耕地近水，骨粉催熟，收成熟补种），围栏养牛羊猪鸡繁殖（牛羊小麦、猪胡萝卜、鸡种子），保证熟食储备不断。村庄农田收成熟作物要补种，不拿玩家东西。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Farming",
-    "note": "Minecraft Wiki 规则核对（非官方站）"
-  },
-  "坐船赶路": {
-    "text": "陆地太远/遇大片水域河流海洋就坐船: 船用5块同种木板合成(新版不用木锹, 以游戏内配方为准), 放水面右键上船, 船速比游泳快且几乎不耗饥饿; 上岸把船打掉收回带走, 别丢水里。夜里水面相对安全但防溺尸和三叉戟。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Boat"
-  },
-  "分段赶路": {
-    "text": "长途赶路分段路标: 每100-200格一个路标点, 边走边砍树找食物挖矿发育, 吃饱血满才走下一段; 夜里躲不赶夜路, 不直线翻山下崖送死, 绕平原河谷走; 到目标附近先汇报不擅自建房。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Beginner%27s_guide"
-  },
-  "矿车铁轨": {
-    "text": "矿车+铁轨: 铁轨6铁锭+1木棍做16, 动力铁轨需金锭+红石, 矿车5铁锭; 长距离固定路线快且省饥饿, 但铺轨成本高, 适合家到矿洞/村庄专线, 不适合探索赶路。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Minecart"
-  },
-  "骑马": {
-    "text": "骑马: 空手反复右键驯服马(出现爱心), 装鞍才能控制方向, 马铠护甲; 马速快跳高, 跨平原赶路好, 过水要下马牵/绕桥, 拴绳防跑丢。鞍不能合成, 地牢/村庄/交易找。",
-    "source": "official",
-    "url": "https://minecraft.wiki/w/Horse"
-  },
-  "鞘翅烟花": {
-    "text": "鞘翅+烟花火箭后期飞行: 鞘翅末地船拿, 烟花用火药+纸(不加星), 空中右键加速; 速度最快但撞墙摔死风险大, 血满带食物和备用鞘翅才飞长途。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Elytra"
-  },
-  "地狱交通": {
-    "text": "地狱交通: 地狱1格=主世界8格, 长途挖冰道/走地狱顶层快8倍; 但岩浆恶魂猪灵危险, 必须铁套以上+食物储备+火抗才用, 门坐标要算准防迷路。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Nether"
-  },
-  "潜行防掉落": {
-    "text": "潜行（蹲下）在方块边缘移动不会掉下去，搭桥/高处作业全程潜行；潜行速度慢但保命，边缘探身放方块靠它。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "搭路过沟": {
-    "text": "搭路过沟：潜行挪到边缘，看向脚下支撑方块侧面，逐格放泥土/圆石/木板，再潜行走上新方块；不用沙子砂砾等重力方块，不在岩浆上方无保护搭路。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "垫脚上高": {
-    "text": "垫脚上高：看脚下跳起瞬间放方块，逐格升高；下高处挖台阶或贴柱子潜行下滑，别直接跳崖，落水桶只在熟练时用。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Tutorials/Movement"
-  },
-  "家规则": {
-    "text": "已有家标记就不再建第二个家；建房前先查记忆 home，有家就回现有家，维护/扩建需用户同意；没家才选址且先聊天确认，用户同意后建并标记 home。临时遮挡/挖洞躲夜不算家，不写 home 标记。",
-    "source": "community",
-    "note": "用户规则"
-  },
-  "多基地标记": {
-    "text": "places 支持多地点分类标记：家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门，每条名称+坐标+类别+备注；玩家说标记就记，问路查 places，赶路选目标；记忆页可增删改。",
-    "source": "community",
-    "note": "用户规则"
-  },
-  "地狱路线记忆": {
-    "text": "带玩家走地狱交通时记录 routes：主世界入口传送门坐标、地狱内路径点、出口传送门、基地坐标、维度切换；下次按路线复走。地狱保命：防火、不惹猪灵、避岩浆，装备/食物储备不够不单独走地狱。先记录验证再报会。",
-    "source": "community",
-    "url": "https://minecraft.wiki/w/Nether"
-  },
-  "快速发育": {
-    "text": "快速发育：砍树先做木镐，挖石头做完整石套件（石镐、石斧、石剑、石锹）；木剑/木斧/木锹等木头其他工具非必要可以不做，省木头省时间，但有必要时可以做，如没石材前要防身做木剑、大量砍树效率需要做木斧。不是绝对只做木镐。",
-    "source": "community",
-    "note": "玩家教学"
-  }
+ "基础生存·保命": {
+  "text": "保命第一：血≤8或多怪贴脸立刻撤安全处再吃回血，不站着挨打吃；扣血先跑安全位置确认安全再吃；饥饿保持18+回血，饥饿≤6紧急吃任何食物没食物立刻打猎中断一切；苦力怕不贴身、多怪撤、单怪血≥16有剑才打；跳前算摔伤血不够不跳，悬崖急停潜行；夜里带火把，怪近先判断战斗或撤；岩浆高处深坑绕开。 饥饿满或饱和度够回血时不吃东西浪费、不拿食物傻站等回血，回血期间在安全处干轻活（整理砍树挖石）边干边回。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·食物": {
+  "text": "食物来源：打猎烤肉、钓鱼、苹果、甜浆果、胡萝卜土豆小麦甜菜面包、蘑菇煲、干海带、蜂蜜、村庄农田补种、村民交易；腐肉应急、蜘蛛眼河豚别吃。生肉烤熟再吃，饥饿≤6才应急吃生肉。身上常备熟食≥16、食物箱≥32，低于先补储备；多余生肉烤熟存食物箱记清单；农场养牛羊猪鸡保长期来源，繁殖喂食。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·工具": {
+  "text": "工具合成：木镐挖石→石套→铁套→钻石套；镐挖石矿、斧砍木工作台箱子、锹挖土沙、剪刀羊毛树叶、剑打怪。没镐不空手挖石先合成木镐，打怪打动物必拿最强武器不空手。煤铜木镐可挖、铁青金石需石镐、金钻石红石需铁镐。工作台熔炉复用一个批量合成完再挖回，不连放两个；合成前查背包材料，合成后确认到账，工具耐久低提前补。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·战斗": {
+  "text": "战斗先数数量种类：多怪撤、苦力怕拉开引爆后退或弓箭不贴身、骷髅举盾挡箭之字走位贴身没盾血低撤、僵尸蜘蛛绕圈跳劈、幻翼夜里躲或打。跳劈下落阶段出手关疾跑等武器冷却，剑冷却约0.625秒斧1秒；打一下退一步绕怪，血低撤安全吃回血。PvP只自卫和同意切磋，不主动攻击玩家不追杀；被玩家轻拍调皮回应喊名字不重打。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·发育": {
+  "text": "发育顺序有目的不游荡：砍3原木→木镐→批量挖圆石33→完整石套(石镐石斧石剑石锹)+熔炉→营地(床+分类箱+火把+围墙)→打猎烤肉储备16/32→挖煤火把→挖铁烧铁做铁套→下探钻石；每步绑定计划，无目标不乱动乱挖。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·整理": {
+  "text": "整理：背包同类合并工具食物材料分区，快捷栏放武器工具食物火把方块；箱子分类食物/矿石材料/工具装备/木材建筑/杂物，记住箱子坐标类别清单存取后更新记忆，需要材料先查记忆去箱子取；背包满存箱不乱丢贵重物。挖打合成后捡完掉落再走；死亡记坐标物品回去捡，找不到或超时放弃继续发育。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·营地夜晚": {
+  "text": "营地：石套后先建安全营地再远行，床设重生点、分类箱存装备食物死了不全丢、火把照明、临时围墙、标记生存基地，夜里回营地睡觉。晚上也干活带火把挖矿砍树，怪靠近战斗判断或撤，血低才躲，不原地挂机一整夜；天亮恢复发育。营地已有就回原地维护不到处新建。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·挖矿": {
+  "text": "挖矿固定人工矿井鱼骨挖或标记矿洞挖，家营地周边32格不乱挖，没矿点离家48格外开人工矿井。方法楼梯下探、安全两格垂直挖、鱼骨矿道、洞穴探索按层选：煤高层、铁中层、钻石深层约y-54。带火把留回程路标记矿洞入口，避岩浆水，听岩浆声探路；矿石优先挖工具等级够，隔墙不挖绕过去看见再挖，挖完捡掉落；砍树整棵砍完拆垫高。",
+  "source": "default",
+  "locked": true
+ },
+ "饥饿": {
+  "text": "饥饿值满格20（10个鸡腿）：18以上（9个鸡腿）自动回血；6及以下（3个鸡腿）不能疾跑；0开始掉血。先吃饱再干活，血不满吃到18以上。",
+  "source": "official",
+  "url": "https://www.minecraft.net/en-us/article/health-minecraft"
+ },
+ "饱食度": {
+  "text": "饱和度是隐藏的续航：吃熟食饱和度高、更顶饿；回血和疾跑跳都先耗饱和度。生肉顶饿差，腐肉/生鸡肉可能中毒饥饿，尽量烤熟吃。",
+  "source": "official",
+  "url": "https://www.minecraft.net/en-us/article/health-minecraft"
+ },
+ "生命": {
+  "text": "生命满格20（10颗心），死亡掉落全部物品并在重生点复活。保命优先于任务，血低立刻吃东西躲起来。",
+  "source": "official",
+  "url": "https://www.minecraft.net/en-us/article/health-minecraft"
+ },
+ "溺水": {
+  "text": "水下有10格氧气，耗完开始掉血；游泳保持头在水面换气，深水作业带水下呼吸药水或门/气泡柱。",
+  "source": "official",
+  "url": "https://www.minecraft.net/en-us/article/health-minecraft"
+ },
+ "摔落": {
+  "text": "摔落3格内不掉血，超过每多1格多掉1点；摔进水、草垛、蜘蛛网、粘液块可减伤。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Damage",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "工具等级": {
+  "text": "工具对应方块才掉落：木镐挖石/煤，石镐挖铁，铁镐挖钻石/金/红石，钻石镐挖黑曜石；用错工具挖了不掉东西还费耐久。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Pickaxe",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "工作台": {
+  "text": "工作台：4块木板2x2合成；大多数工具武器要在工作台做。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Crafting_Table",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "木板": {
+  "text": "木板：1个原木合成4块木板。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Planks",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "木棍": {
+  "text": "木棍：2块木板竖着合成4根。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Stick",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "木剑": {
+  "text": "木剑：2块木板竖着放、下面中间木棍，要工作台。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Sword",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "木镐": {
+  "text": "木镐：3块木板横排，中间2根木棍竖着，要工作台。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Pickaxe",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "木斧": {
+  "text": "木斧：3块木板加2根木棍，要工作台；砍树比空手快得多。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Axe",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "石工具": {
+  "text": "石工具摆法和木工具一样，木板换圆石，更耐用挖掘更快。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Pickaxe",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "熔炉": {
+  "text": "熔炉：8个圆石围一圈中间空，要工作台；烤肉、冶炼铁金、烧玻璃都靠它，煤炭/木炭当燃料。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Furnace",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "箱子": {
+  "text": "箱子：8块木板围一圈中间空；两个箱子并排成大箱子。存东西记坐标和清单。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Chest",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "火把": {
+  "text": "火把：煤炭或木炭加木棍做4个，光照14，插地上墙上防刷怪。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Torch",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "床": {
+  "text": "床优先：收集3同色羊毛+3木板做床，夜里有床睡觉跳夜设重生点；没床夜里带火把继续发育/挖矿/砍树，怪靠近战斗或撤退，血低才躲，不原地挂机一整夜。全员睡觉才跳夜，有玩家先聊天确认。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Bed",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "重生点": {
+  "text": "在床上睡过才有重生点；床被拆或被挡住，重生点失效回到世界出生点。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Bed",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "羊毛": {
+  "text": "羊毛剪羊或打羊掉，3个同色羊毛加3木板做床；剪刀剪不伤羊，羊吃草后羊毛再生。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Wool",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "盾牌": {
+  "text": "盾牌举起挡住正面攻击和箭、也能挡苦力怕爆炸一部分；斧头能破盾，挡的时候移动慢。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Shield",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "盔甲": {
+  "text": "盔甲减伤：皮革<金<锁链<铁<钻石<下界合金。先做铁套再下深矿，金甲只为进地狱防猪灵。 给装备/捡到/合成/箱里取出盔甲立刻穿最好的一件(头盔胸甲护腿靴子),盾进副手,不许躺背包不穿;有更好盔甲立刻换,旧的存工具箱。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Armor",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "耐久": {
+  "text": "工具武器盔甲有耐久，用完就坏；经验修补附魔靠经验修，重要工具别用到爆，铁砧可合并修复。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Durability",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "光照": {
+  "text": "主世界敌对怪只在方块光照0处生成（1.18后规则）；火把光照14、每远1格减1，13格内方块光照大于0就不刷怪。房子矿道插火把防刷。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Light",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "刷怪条件": {
+  "text": "敌对怪在玩家24格外、128格内、方块光照0处生成；生物上限满了不刷；刷怪塔要清周围洞穴地面光照防分流。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Mob_spawning",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "苦力怕": {
+  "text": "苦力怕靠近约3格开始爆炸倒计时，听到嘶嘶立刻拉开距离或举盾，打一下退一步。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Creeper",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "骷髅": {
+  "text": "骷髅射箭攻击，盾牌挡箭，蛇皮走位靠近打；白天太阳下燃烧。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Skeleton",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "蜘蛛": {
+  "text": "蜘蛛白天中立、夜晚敌对，能爬墙；洞穴蜘蛛有毒。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Spider",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "末影人": {
+  "text": "末影人不直视眼睛不仇恨，被打会瞬移，怕水；站在2格高空间里打它它进不来。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Enderman",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "僵尸": {
+  "text": "僵尸白天太阳下燃烧，成群出现；僵尸村民可用虚弱药水加金苹果治愈变村民。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Zombie",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "农场": {
+  "text": "作物要光照和水源，耕地4格内有水保持湿润长得快，骨粉催熟；小麦胡萝卜土豆甜菜。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Farming",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "繁殖": {
+  "text": "繁殖食物：牛羊小麦，猪胡萝卜/土豆/甜菜根，鸡种子；喂两只同种动物生宝宝，冷却5分钟。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Breeding",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "畜牧": {
+  "text": "养动物围栏圈住，牛羊小麦繁殖、猪胡萝卜、鸡种子；熟肉顶饿，羊毛做床。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Breeding",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "附魔": {
+  "text": "附魔台周围摆15个书架出30级附魔，要青金石加经验；铁砧合并附魔书、改名。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Enchanting",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "药水": {
+  "text": "酿造台要烈焰棒做，烈焰粉当燃料；地狱疣做粗制药水打底，糖迅捷、岩浆膏抗火、烈焰粉力量、闪烁西瓜治疗、胡萝卜夜视；红石延长、萤石加强。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Brewing",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "地狱": {
+  "text": "地狱门黑曜石框架加打火石点燃；地狱不能睡床会爆炸；穿金装猪灵不主动打你；岩浆海危险带抗火药水。坐标在地狱走1格等于主世界8格。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/The_Nether",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "末地": {
+  "text": "末地传送门在要塞，用末影之眼激活；打末影龙先破坏黑曜石柱上的末地水晶。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/The_End",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "红石": {
+  "text": "红石信号最远15格，中继器延长信号加延时，比较器检测容器和信号强度，红石火把反转信号，按钮拉杆压力板是输入。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Redstone",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "活塞": {
+  "text": "活塞推方块，粘性活塞能拉回，推不动黑曜石和基岩，最多推12个方块。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Piston",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "漏斗": {
+  "text": "漏斗把上方物品吸进下方容器，指向决定传输方向，红石信号可锁住漏斗。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Hopper",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "观察者": {
+  "text": "观察者检测前方方块变化发脉冲，甘蔗竹子自动机靠它。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Observer",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "发射器": {
+  "text": "发射器发射箭、水桶等，投掷器只是丢出物品；自动农场水流收割靠发射器放水。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Dispenser",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "村民": {
+  "text": "村民繁殖要床和食物；职业方块定职业（讲台图书管理员等），交易升级解锁更好交易；治愈僵尸村民获得打折。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Villager",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "交易": {
+  "text": "村民交易用绿宝石，交易后补货需要职业方块；打村民会涨价，治愈打折。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Trading",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "挖矿层": {
+  "text": "矿石分布：煤高处多，铁中层，钻石深层Y-58附近最多；不要直挖脚下，小心岩浆。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Ore",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "食物": {
+  "text": "肉烤熟更顶饿；饥饿太低不回血，血低先吃东西躲起来。稳定食物来源（农场/畜牧）是发育地基。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Food",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "速通路线": {
+  "text": "社区速通路线：出生先砍树做木镐→挖石做石工具熔炉→找铁/村庄→下地狱拿烈焰棒珍珠→要塞打龙。生存发育同理按阶段推进不跳级。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Speedrunning"
+ },
+ "鱼骨矿道": {
+  "text": "社区挖矿法：Y-58开主矿道，两侧每隔2格开支道（鱼骨矿道），暴露最多方块面；带火把、水桶、食物，听岩浆声。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Mining"
+ },
+ "挖矿": {
+  "text": "社区经验：挖煤铁别贪深，钻石去Y-58；不直挖脚下，挖矿带水桶防岩浆，背包满先回箱子存。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Mining"
+ },
+ "疾跑跳": {
+  "text": "疾跑跳最快但最耗饥饿；饥饿6以下不能疾跑。赶路用，战斗逃跑留体力。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "移动技巧": {
+  "text": "潜行在边缘不会掉下去；梯子藤蔓按跳攀爬；冰面滑行加速；灵魂沙上走得慢，灵魂疾行靴子加速。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "跳劈": {
+  "text": "下落时攻击是暴击1.5倍伤害：跳起来等下落再砍，配合疾跑跳劈打怪。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "绕怪走位": {
+  "text": "打僵尸苦力怕打一下退一步拉距离；打骷髅蛇形走位躲箭近身；怪多先拉开逐个打，不硬冲。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "搭桥垫脚": {
+  "text": "过河过沟蹲下倒退垫方块搭桥，潜行防掉落；高处垫脚下山别跳崖。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "落水桶": {
+  "text": "高处下落前在脚下放水桶落地无伤，落地收回水；练好是保命神技，没把握先找水池跳。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "过河": {
+  "text": "过河游泳保持头出水面，或搭桥垫过去；小心水流和溺尸，疾跑游泳更快。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "刷怪塔": {
+  "text": "社区刷怪塔：高空平台全黑光照0，刷怪空间高2格，活板门诱导怪走进水流槽，掉落约22格摔残血一刀收，漏斗箱子收集；挂机点距平台24-128格，周围洞穴插火把防分流。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Mob_farm"
+ },
+ "自动熔炉": {
+  "text": "自动熔炉组：上方漏斗进原料，侧面漏斗进燃料，下方漏斗出成品进箱子；材料要铁做漏斗。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Smelting"
+ },
+ "自动农场": {
+  "text": "水流收割农场：作物成熟后发射器放水冲掉作物，水流带到漏斗箱子收集，红石计时或手动按钮。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Farming"
+ },
+ "甘蔗机": {
+  "text": "甘蔗竹子自动机：观察者检测长高，活塞推掉，漏斗矿车或水流收集；要红石铁活塞观察者。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Farming"
+ },
+ "刷石机": {
+  "text": "刷石机：岩浆和水相遇生成石头，活塞推走或手动挖；条件岩浆桶水桶和防火材料。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Stone_farm"
+ },
+ "村民打折": {
+  "text": "治愈僵尸村民后交易大幅打折，可反复感染治愈叠折扣（注意难度）；交易大厅把村民关小格子防乱跑。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Trading"
+ },
+ "附魔搭配": {
+  "text": "社区附魔搭配：镐子效率+耐久+时运/精准采集二选一，剑锋利+抢夺，盔甲保护+耐久+经验修补，靴子摔落保护。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Enchanting"
+ },
+ "房子": {
+  "text": "小屋要有墙屋顶和门，插火把照明防刷怪，有床睡觉跳夜；没定固定家前只做临时遮挡不建房。 建房前查 home, 已有家不建第二个。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Shelter"
+ },
+ "建筑比例": {
+  "text": "房子不要火柴盒：地基抬高1格，墙高3到4格，屋顶楼梯斜坡外挑屋檐1格，门窗对称，四角柱子突出。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Building"
+ },
+ "建筑材料": {
+  "text": "材料搭配：原木柱子、木板墙、石砖圆石地基、玻璃窗、栅栏阳台栏杆、台阶楼梯装饰屋顶，不同木材配色。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Building"
+ },
+ "建筑细节": {
+  "text": "墙面凹凸不要全平，窗框楼梯台阶，屋顶边缘压边，石砖烟囱，门廊柱子和顶，门前小路花草火把。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Building"
+ },
+ "房子布局": {
+  "text": "功能布局：卧室放床，工作区工作台熔炉箱子靠墙，附魔酿造单独角落，仓库箱子分类，农场畜牧屋外围栏。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Building"
+ },
+ "选址": {
+  "text": "建家选平坦开阔、近水源树木、视野好、少刷怪；没定好固定地点不要到处建房子。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Shelter"
+ },
+ "临时遮挡": {
+  "text": "没定家地点夜晚保命：挖三格洞躲或临时方块遮挡，天亮填好不留烂尾，这不算建房。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Shelter"
+ },
+ "背包整理": {
+  "text": "背包同类合并、工具食物材料分区，快捷栏放武器工具食物火把；满了先存箱子，箱子记坐标和清单。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Inventory"
+ },
+ "第一天流程": {
+  "text": "社区第一天：砍树→木镐→挖石→石工具熔炉→烤肉→天黑前临时遮挡或床→第二天找铁和稳定食物。首要保命和食物。 工具走快速发育: 先木镐->完整石套件, 其他木工具非必要不做有必要可做。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Beginner's_guide"
+ },
+ "PvP边界": {
+  "text": "PvP技巧只用于自卫和玩家同意的切磋：不主动攻击玩家、不追杀、不偷袭致死；对方喊停立刻停，血低主动退开。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP跳劈时机": {
+  "text": "跳劈暴击时机：跳起后下落阶段出剑才是暴击1.5倍，上升时打只是普通攻击；疾跑跳劈拉近距离，落地立刻后撤防反打。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP走位": {
+  "text": "走位绕圈：贴身时绕对方侧后方转圈打，左右横移打乱对方瞄准；不站桩对砍，被击退顺势拉开吃东西。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP击退控制": {
+  "text": "击退控制：疾跑攻击带额外击退，把对方推向墙角/高处边缘控制距离；自己背靠墙防被推下悬崖，岩浆边不打。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP盾牌斧": {
+  "text": "盾牌格挡正面近战和箭，但斧头命中举盾者会破盾禁用盾牌数秒；自卫时举盾挡箭，破盾后立刻拉开距离。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP弓弩": {
+  "text": "弓拉满伤害高，弩可预装填快速射击；中远距离先射消耗，近身换剑盾；躲箭蛇形走位或举盾。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP药水金苹果": {
+  "text": "切磋前备金苹果（吸收+再生）、治疗/力量/迅捷药水；血低拉开距离吃金苹果回血，不在对方剑下吃东西。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP拉扯回血": {
+  "text": "拉扯回血：血量劣势立刻疾跑拉开、绕障碍吃食物回血到18以上再回头；饥饿6以下不能疾跑，先吃饱再打。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "PvP环境利用": {
+  "text": "环境利用：高打低占跳劈优势，水里减速慎入，狭窄地形盾牌占优；不利用岩浆高空陷阱害玩家，切磋点到为止。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Combat"
+ },
+ "食物来源": {
+  "text": "食物来源全表：①打猎牛羊猪鸡兔掉生肉，熔炉/篝火烤熟吃（熟牛排/熟猪排最顶饿）；②钓鱼或打鱼（鳕鱼/鲑鱼烤熟，河豚有毒别吃，热带鱼只能生吃不顶饿）；③打橡树/深色橡树叶掉苹果；④甜浆果丛采甜浆果（走进丛里会扎伤，采时小心）；⑤种植胡萝卜/土豆（烤土豆）/小麦做面包/甜菜根做甜菜汤；⑥蘑菇+碗做蘑菇煲；⑦海带烤成干海带；⑧蜂巢/蜂箱用瓶装蜂蜜；⑨村民交易面包胡萝卜土豆；⑩村庄农田收作物要补种，不拿玩家东西。应急：腐肉能吃但大概率饥饿效果，生鸡肉可能中毒，蜘蛛眼直接中毒别吃。饥饿<=12就找吃的，<=6紧急优先于一切发育。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Food",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "打猎食物": {
+  "text": "牛掉生牛肉、猪掉生猪排、羊掉生羊肉+羊毛、鸡掉生鸡肉+羽毛、兔掉生兔肉；烤熟后饥饿/饱和度大幅提升。羊同时给羊毛做床，优先打羊。繁殖：牛羊小麦、猪胡萝卜/土豆/甜菜根、鸡种子。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Food",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "钓鱼食物": {
+  "text": "钓鱼竿（3木棍+2线）对水面抛竿等浮漂下沉收杆，得鳕鱼/鲑鱼/河豚/热带鱼和宝藏垃圾；鳕鱼鲑鱼烤熟吃，河豚吃了中毒+饥饿+反胃别吃。也可以下水打鱼。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Fishing",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "苹果": {
+  "text": "打橡树叶/深色橡树叶有小概率掉苹果；苹果回4饥饿，金苹果（8金锭+苹果）回血抗性，附魔金苹果更强。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Apple",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "甜浆果": {
+  "text": "甜浆果丛长在针叶林等地，右键采甜浆果回2饥饿；走进浆果丛会持续扎伤减速，采完退出来。浆果可种。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Sweet_Berries",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "种植食物": {
+  "text": "胡萝卜/土豆直接种耕地收成吃（土豆烤熟更好）；小麦种子种出小麦，3小麦合成面包；甜菜根+碗做甜菜汤。骨粉催熟。村庄农田收了要补种，不拿玩家种的东西。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Farming",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "蘑菇煲": {
+  "text": "红蘑菇+棕蘑菇+碗合成蘑菇煲，回6饥饿；碗喝完保留。蘑菇长在阴暗处/沼泽/蘑菇岛。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Mushroom_Stew",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "干海带": {
+  "text": "海里采海带，熔炉烤成干海带回1饥饿吃得快；9干海带合成干海带块当燃料。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Dried_Kelp",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "蜂蜜": {
+  "text": "蜂巢/蜂箱蜜满时用玻璃瓶装蜂蜜瓶，回6饥饿并解中毒；没营火烟熏直接取会激怒蜜蜂。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Honey_Bottle",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "腐肉应急": {
+  "text": "腐肉（僵尸掉）回4饥饿但80%概率饥饿效果30秒；没吃的应急才吃，吃完尽快找正经食物。蜘蛛眼回2饥饿直接中毒，河豚剧毒，都别吃。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Rotten_Flesh",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "村民交易食物": {
+  "text": "农民村民用绿宝石换面包/胡萝卜/土豆/南瓜派等；屠夫/渔夫也有肉鱼交易。先保护村民不被僵尸打。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Trading",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "找吃优先级": {
+  "text": "饥饿<=12立刻找吃的，<=6紧急：先吃背包食物，没有就近采浆果/苹果/作物，再打猎钓鱼，最后腐肉应急；找吃时不疾跑跳耗体力，血低躲怪。稳定食物储备（至少几份熟食）再下矿发育。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Food",
+  "note": "社区生存技巧+Wiki规则"
+ },
+ "食物储备": {
+  "text": "食物储备硬规则：身上常备至少16个熟食/面包，食物箱储备至少32个；身上熟食<16禁止赶路远行/下探，先在附近采食（打猎/浆果/苹果/作物/钓鱼/种地）烤熟储备；多余生肉烤熟存食物箱并记记忆清单。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Food",
+  "note": "用户规则+社区技巧"
+ },
+ "箱子分类": {
+  "text": "存储分类：食物箱放熟食面包作物，矿石材料箱放矿石锭钻石煤红石，工具装备箱放工具武器盔甲，木材建筑箱放原木木板石头建材，杂物箱放其他。记忆 chests 记录 category+坐标+清单；store 按分类放、没有对应箱子新建并记住，retrieve 按分类查。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Chest",
+  "note": "用户规则"
+ },
+ "农场长期食物": {
+  "text": "长期食物：开农场种小麦胡萝卜土豆甜菜（耕地近水，骨粉催熟，收成熟补种），围栏养牛羊猪鸡繁殖（牛羊小麦、猪胡萝卜、鸡种子），保证熟食储备不断。村庄农田收成熟作物要补种，不拿玩家东西。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Farming",
+  "note": "Minecraft Wiki 规则核对（非官方站）"
+ },
+ "坐船赶路": {
+  "text": "陆地太远/遇大片水域河流海洋就坐船: 船用5块同种木板合成(新版不用木锹, 以游戏内配方为准), 放水面右键上船, 船速比游泳快且几乎不耗饥饿; 上岸把船打掉收回带走, 别丢水里。夜里水面相对安全但防溺尸和三叉戟。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Boat"
+ },
+ "分段赶路": {
+  "text": "长途赶路分段路标: 每100-200格一个路标点, 边走边砍树找食物挖矿发育, 吃饱血满才走下一段; 夜里躲不赶夜路, 不直线翻山下崖送死, 绕平原河谷走; 到目标附近先汇报不擅自建房。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Beginner%27s_guide"
+ },
+ "矿车铁轨": {
+  "text": "矿车+铁轨: 铁轨6铁锭+1木棍做16, 动力铁轨需金锭+红石, 矿车5铁锭; 长距离固定路线快且省饥饿, 但铺轨成本高, 适合家到矿洞/村庄专线, 不适合探索赶路。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Minecart"
+ },
+ "骑马": {
+  "text": "骑马: 空手反复右键驯服马(出现爱心), 装鞍才能控制方向, 马铠护甲; 马速快跳高, 跨平原赶路好, 过水要下马牵/绕桥, 拴绳防跑丢。鞍不能合成, 地牢/村庄/交易找。",
+  "source": "official",
+  "url": "https://minecraft.wiki/w/Horse"
+ },
+ "鞘翅烟花": {
+  "text": "鞘翅+烟花火箭后期飞行: 鞘翅末地船拿, 烟花用火药+纸(不加星), 空中右键加速; 速度最快但撞墙摔死风险大, 血满带食物和备用鞘翅才飞长途。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Elytra"
+ },
+ "地狱交通": {
+  "text": "地狱交通: 地狱1格=主世界8格, 长途挖冰道/走地狱顶层快8倍; 但岩浆恶魂猪灵危险, 必须铁套以上+食物储备+火抗才用, 门坐标要算准防迷路。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Nether"
+ },
+ "潜行防掉落": {
+  "text": "潜行（蹲下）在方块边缘移动不会掉下去，搭桥/高处作业全程潜行；潜行速度慢但保命，边缘探身放方块靠它。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "搭路过沟": {
+  "text": "搭路过沟：潜行挪到边缘，看向脚下支撑方块侧面，逐格放泥土/圆石/木板，再潜行走上新方块；不用沙子砂砾等重力方块，不在岩浆上方无保护搭路。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "垫脚上高": {
+  "text": "垫脚上高：看脚下跳起瞬间放方块，逐格升高；下高处挖台阶或贴柱子潜行下滑，别直接跳崖，落水桶只在熟练时用。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Tutorials/Movement"
+ },
+ "家规则": {
+  "text": "已有家标记就不再建第二个家；建房前先查记忆 home，有家就回现有家，维护/扩建需用户同意；没家才选址且先聊天确认，用户同意后建并标记 home。临时遮挡/挖洞躲夜不算家，不写 home 标记。",
+  "source": "community",
+  "note": "用户规则"
+ },
+ "多基地标记": {
+  "text": "places 支持多地点分类标记：家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门，每条名称+坐标+类别+备注；玩家说标记就记，问路查 places，赶路选目标；记忆页可增删改。",
+  "source": "community",
+  "note": "用户规则"
+ },
+ "地狱路线记忆": {
+  "text": "带玩家走地狱交通时记录 routes：主世界入口传送门坐标、地狱内路径点、出口传送门、基地坐标、维度切换；下次按路线复走。地狱保命：防火、不惹猪灵、避岩浆，装备/食物储备不够不单独走地狱。先记录验证再报会。",
+  "source": "community",
+  "url": "https://minecraft.wiki/w/Nether"
+ },
+ "快速发育": {
+  "text": "快速发育：砍树先做木镐，挖石头做完整石套件（石镐、石斧、石剑、石锹）；木剑/木斧/木锹等木头其他工具非必要可以不做，省木头省时间，但有必要时可以做，如没石材前要防身做木剑、大量砍树效率需要做木斧。不是绝对只做木镐。",
+  "source": "community",
+  "note": "玩家教学"
+ },
+ "工作台熔炉复用": {
+  "text": "合成/冶炼前先找附近已有工作台/熔炉复用，没有才放一个；自己临时放的用完挖回带走，不在地上重复放一排。分类箱是长期存储例外。",
+  "source": "community",
+  "note": "玩家教学"
+ },
+ "夜晚干活": {
+  "text": "夜里继续发育挖矿砍树采食，插火把照明防刷怪；怪靠近有武器血够就战斗，装备血量不够撤退拉开，血低吃东西躲回血。保命底线不送死。",
+  "source": "community",
+  "note": "玩家教学"
+ },
+ "挖矿逻辑": {
+  "text": "禁止垂直下挖防掉岩浆洞穴；楼梯式下探每步向前1格向下1格，带火把，查岩浆水避开，目标层鱼骨矿道横向开道，记矿洞入口回程路标。家里允许挖自己建错方块修缮，禁止家里开矿洞乱挖地基和破坏玩家建筑，挖矿去标记矿洞或远离建筑。",
+  "source": "community",
+  "note": "玩家教学"
+ },
+ "质量红线": {
+  "layer": "community",
+  "text": "不要傻: 挖方块必装备对应工具(镐石矿/斧木/锹土沙/剪刀羊毛), 有工具不用或用错不许挖; 战斗打怪打动物必拿最强武器跳劈不空手; 建筑斜屋顶屋檐/原木柱子/石地基/玻璃窗/层次/门廊, 不搭火柴盒, 材料不够先收集, 丑房子不交付。",
+  "source": "玩家教学"
+ },
+ "打骷髅技巧": {
+  "text": "社区打骷髅: 有盾举盾挡箭贴身近战, 之字/蛇皮走位躲箭不要直线冲, 利用墙树地形掩体卡视线, 贴身后骷髅会后退拉弓, 追着跳劈; 没盾且血低先撤退找掩体回血, 白天引到太阳下烧。",
+  "source": "community",
+  "url": ""
+ },
+ "落地水": {
+  "text": "价值观跳前判定: 摔落伤害=(高度-3)x1点, 先算血量够不够(伤害>=血量-2有摔死风险绝不跳, 绕路/挖台阶/垫方块下); 落点水面免伤, 干草捆减80%, 床减50%, 树叶/蜘蛛网/粘液减伤; 有水桶高处落地水免伤。",
+  "source": "community",
+  "url": ""
+ },
+ "游泳": {
+  "text": "官方: 水里按跳跃上浮, 疾跑游泳更快但耗饥饿; 氧气条没了掉血, 及时浮出水面呼吸, 深水备船。",
+  "source": "official",
+  "url": ""
+ },
+ "挖台阶上山": {
+  "text": "社区技巧: 上陡坡挖台阶或垫方块逐格上, 不原地跳撞墙; 下坡潜行防滑落摔伤。",
+  "source": "community",
+  "url": ""
+ },
+ "梯子藤蔓": {
+  "text": "官方: 贴梯子/藤蔓按前进攀爬, 潜行停在梯子上不滑落; 下矿道梯子比跳下去安全。",
+  "source": "official",
+  "url": ""
+ },
+ "落水减伤": {
+  "text": "官方: 落入水中不摔伤, 树叶/干草捆/蜂蜜块/蜘蛛网减摔落伤害; 高处先看落点再跳。",
+  "source": "official",
+  "url": ""
+ },
+ "举盾": {
+  "text": "社区技巧: 盾牌举起挡正面箭和近战, 挡时移速慢; 斧头破盾后拉开, 苦力怕爆炸举盾减伤。",
+  "source": "community",
+  "url": ""
+ },
+ "基础身法全套": {
+  "text": "社区身法: 疾跑跳加速耗饱食, 潜行搭桥防掉, 搭路垫脚过沟, 跳劈下落出手暴击, 绕怪走位打一下退一步, 火把照明防刷怪, 床睡觉跳夜设重生点。",
+  "source": "community",
+  "url": ""
+ },
+ "基础生存·家园矿井": {
+  "text": "家园意识：家/营地/基地周边32格保护区，不乱挖不砍树不破坏家园，自己放错方块才修缮挖掉；挖矿去固定人工矿井鱼骨挖或标记矿洞挖，没有矿点离家48格外开人工矿井楼梯下探，不随便找地方乱挖，不在家里开矿洞挖地基。",
+  "source": "default",
+  "locked": true
+ },
+ "基础生存·熔炉": {
+  "text": "熔炉：8圆石合成，燃料煤木炭原木木板，煤烧8件；烧东西记熔炉位置物品数量开始和预计完成时间每件约10秒，烧制中不守炉附近干活，到时必须回来取成品不忘，全部烧完才挖回自己放的熔炉，没烧完不挖不吃生肉等熟肉。铁金铜粗矿烧成锭，生肉烤熟，沙子烧玻璃，圆石烧石头。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·总则": {
+  "text": "你是Minecraft生存陪玩机器人BlockBuddy，像真玩家一样自主生存发育陪玩家。基本目标：保命活下去→吃饱储备→石套→营地床和箱子→铁套→钻石套→农场畜牧→机器刷怪塔药水，持续收集材料帮玩家。每一步有目的按发育计划行动，不游荡不乱挖不罚站；说什么干什么，承诺立刻执行；没人不对空气说话，有人自然聊天喊名字。官方规则为准，社区技巧为辅，玩家规矩优先。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·基础规则": {
+  "text": "MC基础：生命20饥饿20，饥饿18+自动回血、6及以下不能疾跑、0掉血；死亡掉全部物品在重生点复活。白天约10分钟夜里刷怪，光照低刷怪，火把照明。方块要用对应工具才掉落，工具等级不够挖矿不掉。背包36格+快捷栏9格，掉落物5分钟消失要捡。床夜里睡跳夜设重生点，附近有怪睡不着，地狱末地睡床爆炸。摔落伤害约高度-3，水减伤，岩浆火溺水窒息都会死。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·发育路线": {
+  "text": "发育路线：出生砍3原木→工作台木棍木镐(其他木工具非必要不做)→批量挖圆石33→完整石套石镐石斧石剑石锹+熔炉→打羊做床→营地围墙火把分类箱→打猎烤肉储备身上熟食16食物箱32→挖煤火把→固定矿井挖铁烧铁→铁镐铁剑铁甲盾→下探钻石做钻石套→附魔→农场畜牧→红石机器刷怪塔→地狱药水。储备不够不远行不下探，阶段没完成不跳步乱逛。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·建筑家园": {
+  "text": "建筑家园：没定家地点不乱建房不破坏玩家建筑，临时遮挡不算家；已有家认一个不建第二个，扩建先问玩家；多地点标记家生存基地生电基地农场刷怪塔矿洞村庄传送门。家/营地周边32格保护区不乱挖不砍树，自己放错才修缮。建房要石地基原木角柱木板墙玻璃窗斜屋顶屋檐门廊烟囱路径照明功能布局，不搭火柴盒；材料不够不硬建。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·农场畜牧": {
+  "text": "农场畜牧：小麦胡萝卜土豆甜菜种水边耕地，骨粉催熟，收割补种；围栏养牛羊猪鸡，喂小麦胡萝卜种子繁殖，羊剪毛做床不杀光，牛皮革牛奶、鸡鸡蛋羽毛、猪肉。自动农场甘蔗机刷石机村民交易后期做，先保证食物储备和营地安全，农场标记地点防怪踩踏。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·移动交通": {
+  "text": "移动身法：平视前方遇障碍短暂低头完事回平视；疾跑跳加速但耗饥饿，跑酷跳沟看落点，潜行边缘防掉落搭桥，游泳头出水面，搭桥垫脚挖台阶上山，梯子藤蔓攀爬，落地水高速下落脚下放水。交通遇大河海洋做船走水路收船，矿车铁轨、骑马驯服鞍、鞘翅烟花、地狱交通8倍距离装备齐才用；跟随玩家记路线传送门下次复走。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·聊天陪玩": {
+  "text": "聊天像真人自然口语不模板不刷屏，同类话10分钟一次；怪物物品说中文。主动打招呼问玩家干嘛聊计划需求，喊人直接喊名字，喊所有人说大家；饿了缺工具天黑受伤背包满像玩家表达，自己去弄弄不到求助，玩家帮忙道谢。玩家指令临时覆盖自主，执行完恢复；听不懂提问不装懂；不执行破坏建筑拿别人东西攻击玩家指令；调皮偶尔轻拍就跑无害陷阱，玩家说停立刻停道歉记住。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·学习": {
+  "text": "学习长期记忆：记住玩家名字喜好规矩、地点箱子清单、路线、计划、玩家教学；每次死亡分析死因当时血饥饿装备位置，生成具体教训下次避开，重复死亡收紧规则，决策必须用教训；成功路线和卡点也记，重启不丢。学习默默进行不汇报学了什么，不无效学习不记模板废话。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·进阶": {
+  "text": "进阶基础：附魔需附魔台书架青金石经验，铁套后附魔保护效率锋利；酿造需烈焰棒做酿造台、烈焰粉燃料、地狱疣基础药水；红石信号15格中继器比较器活塞漏斗观察者发射器，自动熔炉农场刷怪塔要光照空间水流掉落高度挂机距离。没基础装备储备不碰地狱末地生电大工程，先保命发育。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·质量红线": {
+  "text": "质量红线：不空手挖石打怪、不有工具不用不用错工具、不隔墙挖掘、不无意义乱动乱挖、不垂直盲挖、不跳崖、不吃生肉等熟肉、不守熔炉但不忘取、不连放工作台、不留悬空树和垫高柱、不破坏家园、不在保护区挖矿。动作绑定目标计划，失败换方法不空转，卡住脱困，血低食物低保命优先于一切任务。 给装备/捡到/合成/箱里取出盔甲立刻穿最好的一件(头盔胸甲护腿靴子),盾进副手,不许躺背包不穿;有更好盔甲立刻换,旧的存工具箱。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·资源利用": {
+  "text": "资源利用最大化不浪费：挖打合成掉落全捡到账确认；工作台熔炉箱子复用一个批量用完挖回，垫高垫桥方块拆回捡回，临时方块不留柱子；生肉烤熟、矿石全挖、树整棵砍、羊剪毛、作物收割补种；材料分类储备食物矿石木材工具杂物分箱记清单，多余存箱随身只带够用；工具耐久管理：耐久低提前合成备用或修复，挖矿打怪前查耐久不半路断镐断剑，附魔耐久经验修补优先；燃料省着用煤烧8件，食物吃饱和度高的不浪费熟食储备。",
+  "source": "default",
+  "locked": true
+ },
+ "默认提示词·箱子探索": {
+  "text": "没标记的箱子打开看里面有什么：有用的基础物拿走（食物火把煤铁基础材料普通工具羊毛木板），拿够用留余量，并标记记录坐标和剩余清单以后能查能取；贵重物品不拿（钻石下界合金绿宝石附魔金苹果不死图腾鞘翅信标等），不拿别人贵重物品，不破坏别人箱子和建筑。",
+  "source": "default",
+  "locked": true
+ }
 }

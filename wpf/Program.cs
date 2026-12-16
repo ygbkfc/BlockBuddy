@@ -38,8 +38,8 @@ namespace BlockBuddy
         [STAThread]
         public static void Main(string[] args)
         {
-            // 部分显卡驱动下 WPF 硬件加速 3D 会把模型渲染成几条线, 强制软件渲染保 3D 皮肤正常
-            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+            // 界面硬件加速; 人物不用 WPF 3D (驱动下塌线), 自研光栅贴图, 见 RenderCharacter
+            RenderOptions.ProcessRenderMode = RenderMode.Default;
             try
             {
                 App app = new App();
@@ -60,13 +60,8 @@ namespace BlockBuddy
         string appDir, settingsFile, skinDir, runtimeDir, logFile, cmdFile;
         Dictionary<string, object> settings;
         Process botProc, viaProc;
-        // 3D
-        Viewport3D viewport;
-        Model3DGroup rootGroup, headGroup, armR, armL, legR, legL;
-        PerspectiveCamera camera;
         double yaw = 0.5, pitch = 0.12, camDist = 58, yawTarget = double.NaN;
         double squash = 0, squashVel = 0, dragDist = 0; bool capeOn = false;
-        Model3DGroup capeGroup;
         string animMode = "idle";
         bool dragging; Point lastMouse;
         string curSkin = "卫衣少年.png";
@@ -82,10 +77,12 @@ namespace BlockBuddy
             foreach (string a in args)
             {
                 if (a.StartsWith("--page=")) startPage = a.Substring(7);
+                if (a.StartsWith("--memcat=")) memCat = a.Substring(9);
                 if (a.StartsWith("--shot=")) shotPath = a.Substring(7);
                 if (a.StartsWith("--skin=")) skinArg = a.Substring(7);
                 if (a == "--front") { yaw = 0; pitch = 0.05; }
                 if (a == "--cape") capeOn = true;
+                if (a == "--bottom") { yaw = 0.4; pitch = -0.85; }
             }
             appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             // exe 放在软件根目录时 settings/skins/runtime 就在旁边
@@ -195,8 +192,8 @@ namespace BlockBuddy
                         try
                         {
                             File.WriteAllText(Path.Combine(appDir, "shot-diag.txt"),
-                                "skin=" + curSkin + " viewport=" + viewport.ActualWidth + "x" + viewport.ActualHeight +
-                                " bounds=" + rootGroup.Bounds + " children=" + rootGroup.Children.Count +
+                                "skin=" + curSkin + " quads=" + skinQuads.Count +
+                                " frameMs=" + frameMsAvg.ToString("0.00") +
                                 " yaw=" + yaw + " pitch=" + pitch + " camDist=" + camDist);
                         }
                         catch { }
@@ -221,7 +218,7 @@ namespace BlockBuddy
             d["useViaProxy"] = true; d["viaProxyPort"] = 25568; d["botName"] = "BlockBuddy"; d["ownerName"] = "";
             d["coreDir"] = @"D:\ygb13\Documents\work\muse-bot";
             d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
-            d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["personalityCustom"] = "";
+            d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["role"] = "default"; d["personalityCustom"] = "";
             d["behavior"] = b; d["skin"] = "卫衣少年.png";
             return d;
         }
@@ -257,11 +254,12 @@ namespace BlockBuddy
         Dictionary<string, object> Beh() { return (Dictionary<string, object>)settings["behavior"]; }
         string BS(string k) { object v; return Beh().TryGetValue(k, out v) && v != null ? v.ToString() : ""; }
         bool BB(string k) { object v; return Beh().TryGetValue(k, out v) && v is bool && (bool)v; }
+        const string KeyMask = "••••••••••••••••"; // 已保存掩码: 显示圆点让玩家看出已连接; CleanKey 会去掉圆点, 保存时变空不覆盖真密钥
         string CleanKey(string k)
         {
             if (k == null) return "";
             k = k.Trim().Trim('"', '\'', '“', '”');
-            k = Regex.Replace(k, @"[\s\u200B-\u200D\uFEFF]", "");
+            k = Regex.Replace(k, @"[\s\u0000-\u001F\u007F\u200B-\u200D\uFEFF•·]", "");
             return k;
         }
         int ToInt(string s, int def) { int n; return int.TryParse((s ?? "").Trim(), out n) ? n : def; }
@@ -452,13 +450,23 @@ namespace BlockBuddy
             settings["aiEnabled"] = F<CheckBox>("ChkAi").IsChecked == true;
             settings["aiBaseUrl"] = F<TextBox>("TxtAiUrl").Text.Trim();
             string key = CleanKey(F<PasswordBox>("TxtAiKey").Password);
-            if (key != "") settings["aiApiKey"] = key;
+            string oldKey = CleanKey(S("aiApiKey"));
+            bool keyRejected = false;
+            if (key != "")
+            {
+                // 防截断/脱敏串覆盖完整密钥: 太短、或明显比已保存完整密钥短一半以上, 不覆盖
+                if (key.Length < 20 || (oldKey.Length >= 40 && key.Length < oldKey.Length / 2))
+                    keyRejected = true;
+                else settings["aiApiKey"] = key;
+            }
             settings["aiModel"] = F<ComboBox>("CmbAiModel").Text.Trim();
             ComboBoxItem prov = F<ComboBox>("CmbAiProvider").SelectedItem as ComboBoxItem;
             settings["aiProvider"] = prov != null ? prov.Content.ToString() : "DeepSeek";
             ComboBoxItem item = F<ComboBox>("CmbPersonality").SelectedItem as ComboBoxItem;
             settings["personality"] = item != null ? item.Tag.ToString() : "playful";
             settings["personalityCustom"] = F<TextBox>("TxtPersonalityCustom").Text.Trim();
+            var roleItem = F<ComboBox>("CmbRole").SelectedItem as ComboBoxItem;
+            settings["role"] = roleItem != null ? roleItem.Tag.ToString() : "default";
             settings["skin"] = curSkin;
             Dictionary<string, object> b = Beh();
             b["survivalFirst"] = F<CheckBox>("ChkSurvivalFirst").IsChecked == true;
@@ -473,7 +481,11 @@ namespace BlockBuddy
             b["markZ"] = ToInt(F<TextBox>("TxtMarkZ").Text, -1577);
             JavaScriptSerializer js = new JavaScriptSerializer();
             File.WriteAllText(settingsFile, js.Serialize(settings), new UTF8Encoding(false));
+            F<PasswordBox>("TxtAiKey").Password = S("aiApiKey") != "" ? KeyMask : "";
             F<TextBlock>("RunMsg").Text = "设置已保存";
+            F<TextBlock>("AiMsg").Text = keyRejected
+                ? "刚才填的密钥太短像被截断，已保留原完整密钥（长度 " + CleanKey(S("aiApiKey")).Length + "），没有覆盖。"
+                : (S("aiApiKey") != "" ? "已保存密钥 ●●●●（长度 " + CleanKey(S("aiApiKey")).Length + "），已连接云端 AI。掩码不用改，填新密钥会覆盖。" : "还没保存密钥。");
         }
         void FillUi()
         {
@@ -487,8 +499,9 @@ namespace BlockBuddy
             F<TextBox>("TxtCoreDir").Text = S("coreDir");
             F<CheckBox>("ChkAi").IsChecked = B("aiEnabled");
             F<TextBox>("TxtAiUrl").Text = S("aiBaseUrl");
+            F<PasswordBox>("TxtAiKey").Password = S("aiApiKey") != "" ? KeyMask : "";
             if (S("aiApiKey") != "")
-                F<TextBlock>("AiMsg").Text = "已保存密钥（长度 " + CleanKey(S("aiApiKey")).Length + "），留空不改，填新密钥会覆盖。";
+                F<TextBlock>("AiMsg").Text = "已保存密钥 ●●●●（长度 " + CleanKey(S("aiApiKey")).Length + "），已连接云端 AI。掩码不用改，填新密钥会覆盖。";
             string aiModel = S("aiModel");
             if (aiModel == "deepseek" || aiModel == "") aiModel = S("aiBaseUrl").Contains("deepseek") ? "deepseek-chat" : aiModel;
             F<ComboBox>("CmbAiModel").Text = aiModel;
@@ -498,6 +511,8 @@ namespace BlockBuddy
             foreach (ComboBoxItem it in F<ComboBox>("CmbPersonality").Items)
                 if (it.Tag.ToString() == S("personality")) F<ComboBox>("CmbPersonality").SelectedItem = it;
             F<TextBox>("TxtPersonalityCustom").Text = S("personalityCustom");
+            foreach (ComboBoxItem it in F<ComboBox>("CmbRole").Items)
+                if (it.Tag.ToString() == (S("role") == "" ? "default" : S("role"))) F<ComboBox>("CmbRole").SelectedItem = it;
             F<CheckBox>("ChkSurvivalFirst").IsChecked = BB("survivalFirst");
             F<CheckBox>("ChkAutoSurvival").IsChecked = BB("autoSurvival");
             F<CheckBox>("ChkBuildHouse").IsChecked = BB("buildHouse");
@@ -674,111 +689,237 @@ namespace BlockBuddy
             { camDist = Math.Max(34, Math.Min(110, camDist - e.Delta * 0.05)); };
         }
 
-        // ---------- 3D 皮肤 ----------
+        // ---------- 人物渲染 (自研光栅, FCL 式) ----------
+        // 不用 WPF Viewport3D: 这台显卡驱动下硬件加速 3D 把人物塌成一条线,
+        // 全软件渲染又单核吃满掉帧。改为 CPU 光栅化到 WriteableBitmap 再贴图:
+        // 界面其余部分走硬件加速, 人物每帧只算几千个面片, 30fps 不卡也不塌。
+        int RW = 384, RH = 456; // 缓冲按宿主实际像素尺寸动态定, 1:1 显示不缩放不模糊不拉长
+        Image skinImage;
+        WriteableBitmap skinBmp;
+        int[] framePx;
+        float[] depthBuf;
+        byte[] skinPx;
+        int skinImgH = 64;
+        double frameMsAvg = 0;
+        int prevMinX = 0, prevMinY = 0, prevMaxX = -1, prevMaxY = -1;
+        class SkinQuad
+        {
+            public double[] P = new double[12]; // 4 顶点 xyz (模型坐标, y 向上 0..32)
+            public double[] U = new double[4];  // 皮肤像素坐标
+            public double[] V = new double[4];
+            public double Nx, Ny, Nz;
+            public int Group;                   // 0身体 1头 2右臂 3左臂 4右腿 5左腿 6披风
+            public double Shade = 1;
+            public bool Cull = true;
+            public int Solid = -1;              // >=0 时纯色 (披风), 0xRRGGBB
+        }
+        List<SkinQuad> skinQuads = new List<SkinQuad>();
+
         void Build3D()
         {
-            viewport = F<Viewport3D>("SkinViewport");
-            RenderOptions.SetBitmapScalingMode(viewport, BitmapScalingMode.NearestNeighbor);
-            camera = new PerspectiveCamera(new Point3D(0, 17, camDist), new Vector3D(0, 0, -1), new Vector3D(0, 1, 0), 42);
-            camera.NearPlaneDistance = 1; camera.FarPlaneDistance = 300;
-            viewport.Camera = camera;
-            Model3DGroup lights = new Model3DGroup();
-            lights.Children.Add(new AmbientLight(Color.FromRgb(232, 232, 232)));
-            lights.Children.Add(new DirectionalLight(Color.FromRgb(90, 90, 90), new Vector3D(-0.4, -0.8, -1)));
-            viewport.Children.Add(new ModelVisual3D { Content = lights });
-            rootGroup = new Model3DGroup();
-            viewport.Children.Add(new ModelVisual3D { Content = rootGroup });
+            skinImage = F<Image>("SkinImage");
+            skinBmp = new WriteableBitmap(RW, RH, 96, 96, PixelFormats.Bgra32, null);
+            framePx = new int[RW * RH];
+            depthBuf = new float[RW * RH];
+            skinImage.Source = skinBmp;
+            RenderOptions.SetBitmapScalingMode(skinImage, BitmapScalingMode.NearestNeighbor);
+            Border host = F<Border>("ViewportHost");
+            host.SizeChanged += delegate { ResizeSkinBuffer(host); };
+            ResizeSkinBuffer(host);
             CompositionTarget.Rendering += delegate { Animate3D(); };
         }
-        MeshGeometry3D BoxMesh(double w, double h, double d, double u, double v, double imgH, BitmapSource alphaBmp, double pw, double ph, double pd)
+
+        void ResizeSkinBuffer(Border host)
         {
-            double x = w / 2, y = h / 2, z = d / 2;
-            double[][] uv = new double[][]
+            if (host.ActualWidth < 50 || host.ActualHeight < 50) return;
+            double dpi = 1.0;
+            try
             {
-                Rect(u + pd, v, pw, pd, imgH), Rect(u + pd + pw, v, pw, pd, imgH),
-                Rect(u, v + pd, pd, ph, imgH), Rect(u + pd, v + pd, pw, ph, imgH),
-                Rect(u + pd + pw, v + pd, pd, ph, imgH), Rect(u + pd + pw + pd, v + pd, pw, ph, imgH)
-            };
-            Point3D[][] faces = new Point3D[][]
-            {
-                new[]{ P(-x,-y,z),P(x,-y,z),P(x,y,z),P(-x,y,z) },
-                new[]{ P(x,-y,-z),P(-x,-y,-z),P(-x,y,-z),P(x,y,-z) },
-                new[]{ P(-x,-y,z),P(-x,-y,-z),P(-x,y,-z),P(-x,y,z) },
-                new[]{ P(x,-y,-z),P(x,y,-z),P(x,y,z),P(x,-y,z) },
-                new[]{ P(-x,y,z),P(x,y,z),P(x,y,-z),P(-x,y,-z) },
-                new[]{ P(-x,-y,-z),P(x,-y,-z),P(x,-y,z),P(-x,-y,z) }
-            };
-            int[] order = { 3, 5, 4, 2, 0, 1 };
-            MeshGeometry3D mesh = new MeshGeometry3D();
-            byte[] alpha = null;
-            if (alphaBmp != null)
-            {
-                alpha = new byte[64 * (int)imgH * 4];
-                new FormatConvertedBitmap(alphaBmp, PixelFormats.Bgra32, null, 0).CopyPixels(alpha, 64 * 4, 0);
+                PresentationSource ps = PresentationSource.FromVisual(win);
+                if (ps != null) dpi = ps.CompositionTarget.TransformToDevice.M11;
             }
+            catch { }
+            int nw = Math.Max(200, (int)Math.Round(host.ActualWidth * dpi));
+            int nh = Math.Max(200, (int)Math.Round(host.ActualHeight * dpi));
+            if (nw == RW && nh == RH && skinBmp != null) return;
+            RW = nw; RH = nh;
+            skinBmp = new WriteableBitmap(RW, RH, 96, 96, PixelFormats.Bgra32, null);
+            framePx = new int[RW * RH];
+            depthBuf = new float[RW * RH];
+            skinImage.Source = skinBmp;
+            lastAnimMs = 0;
+        }
+
+        // 一个方块部件: 基础层整面贴图, 外层逐像素体素化 (每像素凸起小方块, 学 FCL)
+        void AddPart(double w, double h, double d, double u, double v,
+                     double cx, double cy, double cz, int group, bool overlay, int solid)
+        {
+            double pw = overlay ? w - 0.5 : w, ph = overlay ? h - 0.5 : h, pd = overlay ? d - 0.5 : d;
+            double x = w / 2, y = h / 2, z = d / 2;
+            // 6 个面: 法线 / 4 角 (从面外看左下,右下,右上,左上) / 贴图矩形 / 明暗
+            double[][] normals = new double[][] {
+                new[]{0.0,0,1}, new[]{0.0,0,-1}, new[]{-1.0,0,0},
+                new[]{1.0,0,0}, new[]{0.0,1,0}, new[]{0.0,-1,0} };
+            double[][][] corners = new double[][][] {
+                new[]{ new[]{-x,-y,z}, new[]{x,-y,z}, new[]{x,y,z}, new[]{-x,y,z} },       // 前
+                new[]{ new[]{x,-y,-z}, new[]{-x,-y,-z}, new[]{-x,y,-z}, new[]{x,y,-z} },   // 后
+                new[]{ new[]{-x,-y,-z}, new[]{-x,-y,z}, new[]{-x,y,z}, new[]{-x,y,-z} },   // 左
+                new[]{ new[]{x,-y,z}, new[]{x,-y,-z}, new[]{x,y,-z}, new[]{x,y,z} },       // 右
+                new[]{ new[]{-x,y,z}, new[]{x,y,z}, new[]{x,y,-z}, new[]{-x,y,-z} },       // 顶
+                new[]{ new[]{-x,-y,-z}, new[]{x,-y,-z}, new[]{x,-y,z}, new[]{-x,-y,z} } }; // 底 (脚底面也在)
+            double[][] rects = new double[][] {
+                new[]{u+pd, v+pd, pw, ph}, new[]{u+pd+pw+pd, v+pd, pw, ph},
+                new[]{u, v+pd, pd, ph}, new[]{u+pd+pw, v+pd, pd, ph},
+                new[]{u+pd, v, pw, pd}, new[]{u+pd+pw, v, pw, pd} };
+            double[] shades = { 1.0, 0.88, 0.80, 0.80, 1.06, 0.62 };
             for (int f = 0; f < 6; f++)
             {
-                double[] r = uv[order[f]];
-                Vector3D n = Vector3D.CrossProduct(faces[f][1] - faces[f][0], faces[f][2] - faces[f][0]);
-                n.Normalize();
-                if (alpha == null)
+                double[] r = rects[f];
+                if (!overlay)
                 {
-                    Point[] quadUv = { new Point(r[0], r[3]), new Point(r[2], r[3]), new Point(r[2], r[1]), new Point(r[0], r[1]) };
-                    int baseIdx = mesh.Positions.Count;
-                    for (int i = 0; i < 4; i++) { mesh.Positions.Add(faces[f][i]); mesh.TextureCoordinates.Add(quadUv[i]); mesh.Normals.Add(n); }
-                    foreach (int i in new[] { 0, 1, 2, 0, 2, 3 }) mesh.TriangleIndices.Add(baseIdx + i);
+                    SkinQuad q = new SkinQuad();
+                    q.Group = group; q.Shade = shades[f]; q.Cull = false; q.Solid = solid;
+                    q.Nx = normals[f][0]; q.Ny = normals[f][1]; q.Nz = normals[f][2];
+                    double[] fu = { 0, 1, 1, 0 }, fv = { 1, 1, 0, 0 };
+                    for (int i = 0; i < 4; i++)
+                    {
+                        q.P[i * 3] = cx + corners[f][i][0];
+                        q.P[i * 3 + 1] = cy + corners[f][i][1];
+                        q.P[i * 3 + 2] = cz + corners[f][i][2];
+                        q.U[i] = r[0] + fu[i] * r[2];
+                        q.V[i] = r[1] + fv[i] * r[3];
+                    }
+                    skinQuads.Add(q);
                 }
                 else
                 {
-                    int cols = (int)Math.Round((r[2] - r[0]) * 64);
-                    int rows = (int)Math.Round((r[3] - r[1]) * imgH);
-                    int px0 = (int)Math.Round(r[0] * 64), py0 = (int)Math.Round(r[1] * imgH);
-                    for (int cy = 0; cy < rows; cy++)
-                        for (int cx = 0; cx < cols; cx++)
+                    int cols = (int)Math.Round(r[2]), rows = (int)Math.Round(r[3]);
+                    if (cols <= 0 || rows <= 0) continue;
+                    for (int cyy = 0; cyy < rows; cyy++)
+                        for (int cxx = 0; cxx < cols; cxx++)
                         {
-                            if (px0 + cx >= 64 || py0 + cy >= (int)imgH) continue;
-                            if (alpha[((py0 + cy) * 64 + px0 + cx) * 4 + 3] < 10) continue;
-                            double fx0 = (double)cx / cols, fx1 = (double)(cx + 1) / cols;
-                            double fy0 = (double)cy / rows, fy1 = (double)(cy + 1) / rows;
-                            Func<double, double, Point3D> at = delegate(double fx, double fy)
-                            {
-                                Point3D top = Lerp(faces[f][3], faces[f][2], fx);
-                                Point3D bot = Lerp(faces[f][0], faces[f][1], fx);
-                                return Lerp(top, bot, fy);
-                            };
-                            Point3D[] quad = { at(fx0, fy1), at(fx1, fy1), at(fx1, fy0), at(fx0, fy0) };
-                            double u0 = r[0] + (r[2] - r[0]) * fx0, u1 = r[0] + (r[2] - r[0]) * fx1;
-                            double v0 = r[1] + (r[3] - r[1]) * fy0, v1 = r[1] + (r[3] - r[1]) * fy1;
-                            Point[] quadUv = { new Point(u0, v1), new Point(u1, v1), new Point(u1, v0), new Point(u0, v0) };
-                            // 第二层体素化 (学 FCL): 每像素不是平面面片, 是向外凸起的小方块,
-                            // 正面贴该像素, 侧面取像素中心色, 转到侧面能看到头发/衣服的厚度
-                            double depth = 0.45;
-                            Point3D[] back = new Point3D[4];
+                            int tx = (int)r[0] + cxx, ty = (int)r[1] + cyy;
+                            if (tx < 0 || tx >= 64 || ty < 0 || ty >= skinImgH) continue;
+                            if (skinPx[(ty * 64 + tx) * 4 + 3] < 10) continue;
+                            double fx0 = (double)cxx / cols, fx1 = (double)(cxx + 1) / cols;
+                            double fb0 = 1.0 - (double)(cyy + 1) / rows, fb1 = 1.0 - (double)cyy / rows;
+                            double[][] cell = new double[4][];
+                            double[][] fr = { new[]{fx0, fb0}, new[]{fx1, fb0}, new[]{fx1, fb1}, new[]{fx0, fb1} };
                             for (int i = 0; i < 4; i++)
-                                back[i] = new Point3D(quad[i].X - n.X * depth, quad[i].Y - n.Y * depth, quad[i].Z - n.Z * depth);
-                            Point centerUv = new Point((u0 + u1) / 2, (v0 + v1) / 2);
-                            AddQuad(mesh, quad, quadUv, n);
+                            {
+                                cell[i] = new double[3];
+                                for (int a = 0; a < 3; a++)
+                                {
+                                    double bot = corners[f][0][a] + (corners[f][1][a] - corners[f][0][a]) * fr[i][0];
+                                    double top = corners[f][3][a] + (corners[f][2][a] - corners[f][3][a]) * fr[i][0];
+                                    cell[i][a] = bot + (top - bot) * fr[i][1];
+                                }
+                            }
+                            SkinQuad q = new SkinQuad();
+                            q.Group = group; q.Shade = shades[f]; q.Cull = true;
+                            q.Nx = normals[f][0]; q.Ny = normals[f][1]; q.Nz = normals[f][2];
+                            double[] uu = { tx, tx + 1, tx + 1, tx }, vv = { ty + 1, ty + 1, ty, ty };
+                            for (int i = 0; i < 4; i++)
+                            {
+                                q.P[i * 3] = cx + cell[i][0];
+                                q.P[i * 3 + 1] = cy + cell[i][1];
+                                q.P[i * 3 + 2] = cz + cell[i][2];
+                                q.U[i] = uu[i]; q.V[i] = vv[i];
+                            }
+                            skinQuads.Add(q);
+                            // 体素侧面: 向内收 0.45, 侧面取像素中心色, 转侧面看得到厚度
+                            double depth = 0.45;
+                            double[][] back = new double[4][];
+                            for (int i = 0; i < 4; i++)
+                                back[i] = new[] {
+                                    cell[i][0] - normals[f][0] * depth,
+                                    cell[i][1] - normals[f][1] * depth,
+                                    cell[i][2] - normals[f][2] * depth };
                             for (int e = 0; e < 4; e++)
                             {
                                 int e2 = (e + 1) % 4;
-                                Point3D[] side = { quad[e], quad[e2], back[e2], back[e] };
-                                Point[] sideUv = { centerUv, centerUv, centerUv, centerUv };
-                                Vector3D sn = Vector3D.CrossProduct(side[1] - side[0], side[2] - side[0]);
-                                if (sn.Length > 0) sn.Normalize();
-                                AddQuad(mesh, side, sideUv, sn);
+                                double[][] side = { cell[e], cell[e2], back[e2], back[e] };
+                                double e1x = side[1][0] - side[0][0], e1y = side[1][1] - side[0][1], e1z = side[1][2] - side[0][2];
+                                double e2x = side[2][0] - side[0][0], e2y = side[2][1] - side[0][1], e2z = side[2][2] - side[0][2];
+                                double snx = e1y * e2z - e1z * e2y, sny = e1z * e2x - e1x * e2z, snz = e1x * e2y - e1y * e2x;
+                                double len = Math.Sqrt(snx * snx + sny * sny + snz * snz);
+                                if (len < 1e-9) continue;
+                                SkinQuad sq = new SkinQuad();
+                                sq.Group = group; sq.Shade = shades[f] * 0.78; sq.Cull = true;
+                                sq.Nx = snx / len; sq.Ny = sny / len; sq.Nz = snz / len;
+                                for (int i = 0; i < 4; i++)
+                                {
+                                    sq.P[i * 3] = cx + side[i][0];
+                                    sq.P[i * 3 + 1] = cy + side[i][1];
+                                    sq.P[i * 3 + 2] = cz + side[i][2];
+                                    sq.U[i] = tx + 0.5; sq.V[i] = ty + 0.5;
+                                }
+                                skinQuads.Add(sq);
                             }
                         }
                 }
             }
-            return mesh;
         }
-        void AddQuad(MeshGeometry3D mesh, Point3D[] quad, Point[] quadUv, Vector3D n)
+
+        void LoadSkin(string file)
         {
-            int baseIdx = mesh.Positions.Count;
-            for (int i = 0; i < 4; i++) { mesh.Positions.Add(quad[i]); mesh.TextureCoordinates.Add(quadUv[i]); mesh.Normals.Add(n); }
-            foreach (int i in new[] { 0, 1, 2, 0, 2, 3 }) mesh.TriangleIndices.Add(baseIdx + i);
+            if (skinImage == null) return;
+            string path = Path.Combine(skinDir, file);
+            if (!File.Exists(path)) { F<TextBlock>("SkinMsg").Text = "皮肤文件不存在: " + file; return; }
+            BitmapImage bmp = new BitmapImage();
+            bmp.BeginInit(); bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.UriSource = new Uri(path); bmp.EndInit(); bmp.Freeze();
+            BitmapSource src = bmp;
+            if (bmp.PixelHeight == 32) src = ConvertLegacy(bmp);
+            // 统一到 64 宽像素数组 (HD 皮肤整数倍缩小, 最近邻保像素)
+            int sw = src.PixelWidth, sh = src.PixelHeight;
+            byte[] raw = new byte[sw * sh * 4];
+            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(raw, sw * 4, 0);
+            skinImgH = Math.Max(32, sh * 64 / Math.Max(1, sw));
+            skinPx = new byte[64 * skinImgH * 4];
+            for (int yy = 0; yy < skinImgH; yy++)
+                for (int xx = 0; xx < 64; xx++)
+                {
+                    int sx = Math.Min(sw - 1, xx * sw / 64), sy = Math.Min(sh - 1, yy * sh / skinImgH);
+                    Array.Copy(raw, (sy * sw + sx) * 4, skinPx, (yy * 64 + xx) * 4, 4);
+                }
+            bool legacy = false; bool wasLegacy = bmp.PixelHeight == 32; // 旧格式已转 64x64, 按现代布局渲染
+            bool slim = DetectSlim(bmp);
+            string modelPref = S("skinModel");
+            if (modelPref == "slim") slim = true;
+            else if (modelPref == "classic") slim = false;
+            double armW = slim ? 3 : 4;
+            double armX = slim ? 5.5 : 6;
+            skinQuads.Clear();
+            // 身体+衣服层 (中心 y=18, 跨 12..24)
+            AddPart(8, 12, 4, 16, 16, 0, 18, 0, 0, false, -1);
+            if (!legacy) AddPart(8.5, 12.5, 4.5, 16, 32, 0, 18, 0, 0, true, -1);
+            // 头+帽子层 (中心 y=28, 跨 24..32)
+            AddPart(8, 8, 8, 0, 0, 0, 28, 0, 1, false, -1);
+            AddPart(8.5, 8.5, 8.5, 32, 0, 0, 28, 0, 1, true, -1);
+            // 手臂+袖子 (枢轴 y=22, 中心 y=18)
+            AddPart(armW, 12, 4, 40, 16, -armX, 18, 0, 2, false, -1);
+            AddPart(armW, 12, 4, legacy ? 40 : 32, legacy ? 16 : 48, armX, 18, 0, 3, false, -1);
+            if (!legacy)
+            {
+                AddPart(armW + 0.5, 12.5, 4.5, 40, 32, -armX, 18, 0, 2, true, -1);
+                AddPart(armW + 0.5, 12.5, 4.5, 48, 48, armX, 18, 0, 3, true, -1);
+            }
+            // 腿+裤子 (枢轴 y=12, 中心 y=6, 脚底 y=0 贴地)
+            AddPart(4, 12, 4, 4, 16, -2, 6, 0, 4, false, -1);
+            AddPart(4, 12, 4, legacy ? 4 : 16, legacy ? 16 : 48, 2, 6, 0, 5, false, -1);
+            if (!legacy)
+            {
+                AddPart(4.5, 12.5, 4.5, 4, 32, -2, 6, 0, 4, true, -1);
+                AddPart(4.5, 12.5, 4.5, 0, 48, 2, 6, 0, 5, true, -1);
+            }
+            if (capeOn) AddPart(10, 16, 0.6, 0, 0, 0, 15, -2.6, 6, false, 0x8E2F35);
+            F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (wasLegacy ? " · 旧格式" : "") + "，拖动旋转，滚轮缩放";
+            lastAnimMs = 0;
+            Animate3D();
         }
-        // 逐像素最近邻整数倍放大: 每像素复制成 factor x factor 实色块, 边缘锐利不插值
+
+        // 逐像素最近邻整数倍放大 (皮肤页预览图用)
         BitmapSource NearestUpscale(BitmapSource src, int factor)
         {
             int w = src.PixelWidth, h = src.PixelHeight;
@@ -802,122 +943,23 @@ namespace BlockBuddy
             wb.Freeze();
             return wb;
         }
-        double[] Rect(double rx, double ry, double rw, double rh, double imgH)
-        { return new double[] { rx / 64, ry / imgH, (rx + rw) / 64, (ry + rh) / imgH }; }
-        Point3D P(double x, double y, double z) { return new Point3D(x, y, z); }
-        Point3D Lerp(Point3D a, Point3D b, double t)
-        { return new Point3D(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t, a.Z + (b.Z - a.Z) * t); }
 
-        Model3DGroup Part(Brush brush, double w, double h, double d, double u, double v, double imgH,
-                          double px, double py, double cy)
-        { return Part(brush, w, h, d, u, v, imgH, px, py, cy, null); }
-        Model3DGroup Part(Brush brush, double w, double h, double d, double u, double v, double imgH,
-                          double px, double py, double cy, BitmapSource alphaBmp)
-        {
-            GeometryModel3D geo = new GeometryModel3D();
-            geo.Geometry = BoxMesh(w, h, d, u, v, imgH, alphaBmp, alphaBmp == null ? w : w - 0.5, alphaBmp == null ? h : h - 0.5, alphaBmp == null ? d : d - 0.5);
-            MaterialGroup mat = new MaterialGroup();
-            mat.Children.Add(new DiffuseMaterial(brush));
-            geo.Material = mat; geo.BackMaterial = mat;
-            Model3DGroup inner = new Model3DGroup();
-            inner.Children.Add(geo);
-            inner.Transform = new TranslateTransform3D(0, cy, 0);
-            Model3DGroup pivot = new Model3DGroup();
-            pivot.Children.Add(inner);
-            pivot.Transform = new TranslateTransform3D(px, py, 0);
-            pivot.SetValue(FrameworkElement.TagProperty, new double[] { px, py });
-            return pivot;
-        }
-        void LoadSkin(string file)
-        {
-            if (rootGroup == null) return;
-            string path = Path.Combine(skinDir, file);
-            if (!File.Exists(path)) { F<TextBlock>("SkinMsg").Text = "皮肤文件不存在: " + file; return; }
-            BitmapImage bmp = new BitmapImage();
-            bmp.BeginInit(); bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.UriSource = new Uri(path); bmp.EndInit(); bmp.Freeze();
-            double imgH = bmp.PixelHeight;
-            bool legacy = imgH == 32;
-            bool slim = DetectSlim(bmp);
-            string modelPref = S("skinModel");
-            if (modelPref == "slim") slim = true;
-            else if (modelPref == "classic") slim = false;
-            double armW = slim ? 3 : 4;
-            double armX = slim ? 5.5 : 6;
-            Brush brush;
-            if (Environment.GetCommandLineArgs().ToString().Contains("solid3d") ||
-                string.Join(" ", Environment.GetCommandLineArgs()).Contains("--solid3d"))
-                brush = new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E));
-            else
-            {
-                // 皮肤逐像素最近邻放大 16 倍 (学 FCL 的 GL_NEAREST):
-                // 不能用 TransformedBitmap, 它默认双线性插值, 放大时贴图就先糊了,
-                // 事后设 BitmapScalingMode 也救不回来。手动复制像素保证每格都是实色方块。
-                BitmapSource big = NearestUpscale(bmp, 16);
-                ImageBrush ib = new ImageBrush(big);
-                ib.Stretch = Stretch.Fill;
-                ib.TileMode = TileMode.None;
-                ib.ViewportUnits = BrushMappingMode.Absolute;
-                ib.Viewport = new Rect(0, 0, 1, 1);
-                RenderOptions.SetBitmapScalingMode(ib, BitmapScalingMode.NearestNeighbor);
-                brush = ib;
-            }
-            rootGroup.Children.Clear();
-            // 身体+外层
-            rootGroup.Children.Add(Part(brush, 8, 12, 4, 16, 16, imgH, 0, 12, 6));
-            if (!legacy) rootGroup.Children.Add(Part(brush, 8.5, 12.5, 4.5, 16, 32, imgH, 0, 12, 6, bmp));
-            // 头+帽子
-            headGroup = new Model3DGroup();
-            headGroup.Children.Add(Part(brush, 8, 8, 8, 0, 0, imgH, 0, 0, 4));
-            headGroup.Children.Add(Part(brush, 8.5, 8.5, 8.5, 32, 0, imgH, 0, 0, 4, bmp));
-            headGroup.Transform = new TranslateTransform3D(0, 24, 0);
-            rootGroup.Children.Add(headGroup);
-            // 手臂+袖子 (外层挂同一枢轴, 走路一起摆)
-            armR = Part(brush, armW, 12, 4, 40, 16, imgH, -armX, 22, -4);
-            armL = Part(brush, armW, 12, 4, legacy ? 40 : 32, legacy ? 16 : 48, imgH, armX, 22, -4);
-            if (!legacy)
-            {
-                armR.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 40, 32, imgH, 0, 0, -4, bmp));
-                armL.Children.Add(Part(brush, armW + 0.5, 12.5, 4.5, 48, 48, imgH, 0, 0, -4, bmp));
-            }
-            rootGroup.Children.Add(armR); rootGroup.Children.Add(armL);
-            // 腿+裤子
-            legR = Part(brush, 4, 12, 4, 4, 16, imgH, -2, 12, -6);
-            legL = Part(brush, 4, 12, 4, legacy ? 4 : 16, legacy ? 16 : 48, imgH, 2, 12, -6);
-            if (!legacy)
-            {
-                legR.Children.Add(Part(brush, 4.5, 12.5, 4.5, 4, 32, imgH, 0, 0, -6, bmp));
-                legL.Children.Add(Part(brush, 4.5, 12.5, 4.5, 0, 48, imgH, 0, 0, -6, bmp));
-            }
-            rootGroup.Children.Add(legR); rootGroup.Children.Add(legL);
-            // 披风 (可选): 背后一块, 颜色取皮肤衣服主色, 走路时摆动
-            capeGroup = null;
-            if (capeOn)
-            {
-                SolidColorBrush capeBrush = new SolidColorBrush(Color.FromRgb(0x8E, 0x2F, 0x35));
-                capeGroup = Part(capeBrush, 10, 16, 0.6, 0, 0, imgH, 0, 23, -8);
-                capeGroup.Transform = new TranslateTransform3D(0, 23, -2.6);
-                rootGroup.Children.Add(capeGroup);
-            }
-            F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (legacy ? " · 旧格式" : "") + "，拖动旋转，滚轮缩放";
-        }
-        void SetSwing(Model3DGroup part, double angle)
-        {
-            if (part == null) return;
-            double[] t = (double[])part.GetValue(FrameworkElement.TagProperty);
-            Transform3DGroup g = new Transform3DGroup();
-            g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0), angle * 180 / Math.PI)));
-            g.Children.Add(new TranslateTransform3D(t[0], t[1], 0));
-            part.Transform = g;
-        }
+        double lastAnimMs = 0; CheckBox chkAutoRotate;
         void Animate3D()
         {
-            if (rootGroup == null || camera == null) return;
+            if (skinImage == null || skinQuads.Count == 0) return;
+            double nowMs = DateTime.Now.TimeOfDay.TotalMilliseconds;
+            bool active = animMode == "walk" || dragging || !double.IsNaN(yawTarget) ||
+                (chkAutoRotate != null && chkAutoRotate.IsChecked == true);
+            if (nowMs - lastAnimMs < (active ? 33 : 50)) return; // 活动30fps, 待机20fps, 不跟165Hz空转
+            if (win.WindowState == WindowState.Minimized || !skinImage.IsVisible) return;
+            lastAnimMs = nowMs;
             double s = DateTime.Now.TimeOfDay.TotalSeconds;
             bool walk = animMode == "walk";
             double swing = walk ? Math.Sin(s * 7) * 0.75 : Math.Sin(s * 1.6) * 0.05;
-            double bob = walk ? Math.Abs(Math.Sin(s * 7)) * 0.7 : Math.Sin(s * 1.6) * 0.18;
-            if (F<CheckBox>("ChkAutoRotate").IsChecked == true) yaw += 0.012;
+            double bob = walk ? Math.Abs(Math.Sin(s * 7)) * 0.25 : 0; // 待机不浮, 脚底贴地
+            if (chkAutoRotate == null) chkAutoRotate = F<CheckBox>("ChkAutoRotate");
+            if (chkAutoRotate != null && chkAutoRotate.IsChecked == true) yaw += 0.012;
             if (!double.IsNaN(yawTarget))
             {
                 double diff = yawTarget - yaw;
@@ -926,37 +968,163 @@ namespace BlockBuddy
                 yaw += diff * 0.12;
                 if (Math.Abs(diff) < 0.01) { yaw = yawTarget; yawTarget = double.NaN; }
             }
-            // 压扁弹簧: 点击给初速度, 阻尼振荡回弹
-            squashVel += (-squash * 90 - squashVel * 7) * 0.016;
-            squash += squashVel * 0.016;
+            squashVel += (-squash * 90 - squashVel * 7) * 0.033;
+            squash += squashVel * 0.033;
             if (Math.Abs(squash) > 0.22) squash = Math.Sign(squash) * 0.22;
-            double breathe = walk ? 0 : Math.Sin(s * 1.6) * 0.006; // 待机呼吸
-            Transform3DGroup g = new Transform3DGroup();
-            g.Children.Add(new TranslateTransform3D(0, -16 + bob, 0));
-            g.Children.Add(new ScaleTransform3D(1 - squash * 0.55 + breathe, 1 + squash, 1 - squash * 0.55 + breathe));
-            g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(0, 1, 0), yaw * 180 / Math.PI)));
-            g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0), pitch * 180 / Math.PI)));
-            g.Children.Add(new TranslateTransform3D(0, 16, 0));
-            rootGroup.Transform = g;
-            if (capeGroup != null)
+            double breathe = walk ? 0 : Math.Sin(s * 1.6) * 0.006;
+            double headYaw = walk ? 0 : Math.Sin(s * 0.7) * 0.22;
+            double capeAngle = (walk ? 14 + Math.Sin(s * 7) * 5 : 5 + Math.Sin(s * 1.6) * 2) * Math.PI / 180;
+            RenderCharacter(swing, bob, breathe, headYaw, capeAngle);
+        }
+
+        void RenderCharacter(double swing, double bob, double breathe, double headYaw, double capeAngle)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            Array.Clear(framePx, 0, framePx.Length);
+            for (int i = 0; i < depthBuf.Length; i++) depthBuf[i] = -1e9f;
+            double sxScale = 1 - squash * 0.55 + breathe, syScale = 1 + squash;
+            double cosYaw = Math.Cos(yaw), sinYaw = Math.Sin(yaw);
+            double cosPitch = Math.Cos(pitch), sinPitch = Math.Sin(pitch);
+            double[] groupAngle = { 0, headYaw, swing, -swing, -swing, swing, capeAngle };
+            double[][] pivot = {
+                new[]{0.0,0,0}, new[]{0.0,24,0}, new[]{-6.0,22,0}, new[]{6.0,22,0},
+                new[]{-2.0,12,0}, new[]{2.0,12,0}, new[]{0.0,23,-2.6} };
+            // 手臂枢轴 x 随经典/纤细略变, 用固定 ±6 近似摆动轴不影响外观
+            double k = RW / 384.0;
+            double focal = 520 * k, cx = RW / 2.0, cy = RH - 200 * k; // 脚底落在草地上, 比例不拉长
+            double[] vx = new double[4], vy = new double[4], vz = new double[4];
+            int curMinX = RW, curMinY = RH, curMaxX = -1, curMaxY = -1;
+            foreach (SkinQuad q in skinQuads)
             {
-                Transform3DGroup cg = new Transform3DGroup();
-                cg.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0),
-                    (walk ? 14 + Math.Sin(s * 7) * 5 : 5 + Math.Sin(s * 1.6) * 2))));
-                cg.Children.Add(new TranslateTransform3D(0, 23, -2.6));
-                capeGroup.Transform = cg;
+                double ang = groupAngle[q.Group];
+                double cosA = Math.Cos(ang), sinA = Math.Sin(ang);
+                double[] pv = pivot[q.Group];
+                // 法线变换 (只判朝向): 组旋转 -> yaw -> pitch
+                double nx = q.Nx, ny = q.Ny, nz = q.Nz;
+                if (q.Group == 1) { double t = nx * cosA + nz * sinA; nz = -nx * sinA + nz * cosA; nx = t; }
+                else if (q.Group >= 2) { double t = ny * cosA - nz * sinA; nz = ny * sinA + nz * cosA; ny = t; }
+                { double t = nx * cosYaw + nz * sinYaw; nz = -nx * sinYaw + nz * cosYaw; nx = t; }
+                { double t = ny * cosPitch - nz * sinPitch; nz = ny * sinPitch + nz * cosPitch; ny = t; }
+                if (q.Cull && nz <= 0.02) continue;
+                bool behind = false;
+                for (int i = 0; i < 4; i++)
+                {
+                    double px = q.P[i * 3], py = q.P[i * 3 + 1], pz = q.P[i * 3 + 2];
+                    if (q.Group == 1)
+                    {
+                        double dx = px - pv[0], dz = pz - pv[2];
+                        px = pv[0] + dx * cosA + dz * sinA;
+                        pz = pv[2] - dx * sinA + dz * cosA;
+                    }
+                    else if (q.Group >= 2)
+                    {
+                        double dy = py - pv[1], dz = pz - pv[2];
+                        py = pv[1] + dy * cosA - dz * sinA;
+                        pz = pv[2] + dy * sinA + dz * cosA;
+                    }
+                    px *= sxScale; py = py * syScale + bob; pz *= sxScale;
+                    py -= 16;
+                    double tx = px * cosYaw + pz * sinYaw;
+                    double tz = -px * sinYaw + pz * cosYaw;
+                    double ty = py * cosPitch - tz * sinPitch;
+                    tz = py * sinPitch + tz * cosPitch;
+                    double denom = camDist - tz;
+                    if (denom < 6) { behind = true; break; }
+                    vx[i] = cx + tx * focal / denom;
+                    vy[i] = cy - ty * focal / denom;
+                    vz[i] = tz;
+                }
+                if (behind) continue;
+                for (int i = 0; i < 4; i++)
+                {
+                    if (vx[i] < curMinX) curMinX = (int)Math.Floor(vx[i]);
+                    if (vx[i] > curMaxX) curMaxX = (int)Math.Ceiling(vx[i]);
+                    if (vy[i] < curMinY) curMinY = (int)Math.Floor(vy[i]);
+                    if (vy[i] > curMaxY) curMaxY = (int)Math.Ceiling(vy[i]);
+                }
+                RasterTri(q, 0, 1, 2, vx, vy, vz);
+                RasterTri(q, 0, 2, 3, vx, vy, vz);
             }
-            camera.Position = new Point3D(0, 17, camDist);
-            SetSwing(armR, swing); SetSwing(armL, -swing);
-            SetSwing(legR, -swing); SetSwing(legL, swing);
-            // 外层袖子/裤子跟随 (root 子项顺序固定, 简单同步角度)
-            if (headGroup != null)
+            // 只把人物所在区域交给 WPF 合成, 不整图上传
+            int dMinX = Math.Max(0, Math.Min(curMinX, prevMaxX >= 0 ? prevMinX : curMinX));
+            int dMinY = Math.Max(0, Math.Min(curMinY, prevMaxY >= 0 ? prevMinY : curMinY));
+            int dMaxX = Math.Min(RW - 1, Math.Max(curMaxX, prevMaxX));
+            int dMaxY = Math.Min(RH - 1, Math.Max(curMaxY, prevMaxY));
+            if (dMaxX >= dMinX && dMaxY >= dMinY)
+                skinBmp.WritePixels(new Int32Rect(dMinX, dMinY, dMaxX - dMinX + 1, dMaxY - dMinY + 1),
+                    framePx, RW * 4, dMinY * RW + dMinX);
+            prevMinX = curMinX; prevMinY = curMinY; prevMaxX = curMaxX; prevMaxY = curMaxY;
+            sw.Stop();
+            frameMsAvg = frameMsAvg == 0 ? sw.Elapsed.TotalMilliseconds
+                : frameMsAvg * 0.9 + sw.Elapsed.TotalMilliseconds * 0.1;
+        }
+
+        void RasterTri(SkinQuad q, int i0, int i1, int i2, double[] vx, double[] vy, double[] vz)
+        {
+            double x0 = vx[i0], y0 = vy[i0], x1 = vx[i1], y1 = vy[i1], x2 = vx[i2], y2 = vy[i2];
+            double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if (Math.Abs(area) < 1e-9) return;
+            int minX = Math.Max(0, (int)Math.Floor(Math.Min(x0, Math.Min(x1, x2))));
+            int maxX = Math.Min(RW - 1, (int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))));
+            int minY = Math.Max(0, (int)Math.Floor(Math.Min(y0, Math.Min(y1, y2))));
+            int maxY = Math.Min(RH - 1, (int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))));
+            double u0 = q.U[i0], u1 = q.U[i1], u2 = q.U[i2];
+            double v0 = q.V[i0], v1 = q.V[i1], v2 = q.V[i2];
+            double z0 = vz[i0], z1 = vz[i1], z2 = vz[i2];
+            // 重心坐标增量递推, 内循环不做除法
+            double dw0x = (y1 - y2) / area, dw0y = (x2 - x1) / area;
+            double dw1x = (y2 - y0) / area, dw1y = (x0 - x2) / area;
+            double dux = dw0x * (u0 - u2) + dw1x * (u1 - u2);
+            double dvx = dw0x * (v0 - v2) + dw1x * (v1 - v2);
+            double dzx = dw0x * (z0 - z2) + dw1x * (z1 - z2);
+            for (int yy = minY; yy <= maxY; yy++)
             {
-                Transform3DGroup hg = new Transform3DGroup();
-                hg.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(0, 1, 0),
-                    (walk ? 0 : Math.Sin(s * 0.7) * 0.22) * 180 / Math.PI)));
-                hg.Children.Add(new TranslateTransform3D(0, 24, 0));
-                headGroup.Transform = hg;
+                double px = minX + 0.5, py = yy + 0.5;
+                double w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) / area;
+                double w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) / area;
+                double uu = u2 + w0 * (u0 - u2) + w1 * (u1 - u2);
+                double vv = v2 + w0 * (v0 - v2) + w1 * (v1 - v2);
+                double zz = z2 + w0 * (z0 - z2) + w1 * (z1 - z2);
+                int rowIdx = yy * RW;
+                for (int xx = minX; xx <= maxX; xx++, w0 += dw0x, w1 += dw1x, uu += dux, vv += dvx, zz += dzx)
+                {
+                    if (w0 < -0.001 || w1 < -0.001 || w0 + w1 > 1.001) continue;
+                    int idx = rowIdx + xx;
+                    if (zz <= depthBuf[idx] - 0.01) continue;
+                    int r, g, b, a;
+                    if (q.Solid >= 0)
+                    {
+                        r = (q.Solid >> 16) & 255; g = (q.Solid >> 8) & 255; b = q.Solid & 255; a = 255;
+                    }
+                    else
+                    {
+                        int tx = (int)Math.Floor(uu), ty = (int)Math.Floor(vv);
+                        if (tx < 0) tx = 0; if (tx > 63) tx = 63;
+                        if (ty < 0) ty = 0; if (ty >= skinImgH) ty = skinImgH - 1;
+                        int si = (ty * 64 + tx) * 4;
+                        b = skinPx[si]; g = skinPx[si + 1]; r = skinPx[si + 2]; a = skinPx[si + 3];
+                        if (a < 10) continue;
+                    }
+                    r = Math.Min(255, (int)(r * q.Shade));
+                    g = Math.Min(255, (int)(g * q.Shade));
+                    b = Math.Min(255, (int)(b * q.Shade));
+                    if (a >= 250)
+                    {
+                        framePx[idx] = (255 << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    else
+                    {
+                        int dst = framePx[idx];
+                        int da = (dst >> 24) & 255;
+                        int oa = a + da * (255 - a) / 255;
+                        if (oa <= 0) continue;
+                        int orr = (r * a + ((dst >> 16) & 255) * da * (255 - a) / 255) / oa;
+                        int og = (g * a + ((dst >> 8) & 255) * da * (255 - a) / 255) / oa;
+                        int ob = (b * a + (dst & 255) * da * (255 - a) / 255) / oa;
+                        framePx[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
+                    }
+                    if (a > 128) depthBuf[idx] = (float)zz;
+                }
             }
         }
         bool DetectSlim(BitmapSource bmp)
@@ -1286,9 +1454,27 @@ namespace BlockBuddy
                 MessageBox.Show("有日志文件被占用，没清掉：\n" + string.Join("\n", failed.ToArray()),
                     "清空日志", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+        // 机器人可能由面板/旧入口启动, 不只认本窗口拉起的进程; bot.pid 活着就是在运行
+        int ExternalBotPid()
+        {
+            try
+            {
+                string pidFile = Path.Combine(S("coreDir"), "bot.pid");
+                if (!File.Exists(pidFile)) return 0;
+                int pid = ToInt(File.ReadAllText(pidFile), 0);
+                if (pid <= 0) return 0;
+                Process p = Process.GetProcessById(pid);
+                return (!p.HasExited && p.ProcessName.ToLowerInvariant().Contains("node")) ? pid : 0;
+            }
+            catch { return 0; }
+        }
+        bool BotRunning()
+        {
+            return (botProc != null && !botProc.HasExited) || ExternalBotPid() > 0;
+        }
         void StartBot()
         {
-            if (botProc != null && !botProc.HasExited) { Msg("机器人已经在运行"); return; }
+            if (BotRunning()) { Msg("机器人已经在运行"); return; }
             if (S("serverHost") == "") { Msg("先填服务器地址再启动"); return; }
             if (NeedsVia(S("serverVersion")) && !B("useViaProxy"))
             {
@@ -1357,13 +1543,23 @@ namespace BlockBuddy
         }
         void StopBot()
         {
-            if (botProc == null || botProc.HasExited) { Msg("机器人没在运行（软件启动的）"); return; }
+            if (!BotRunning()) { Msg("机器人没在运行"); return; }
             try { File.AppendAllText(cmdFile, "quit\n"); } catch { }
-            Process p = botProc; botProc = null;
+            Process p = (botProc != null && !botProc.HasExited) ? botProc : null;
+            if (p == null) { try { p = Process.GetProcessById(ExternalBotPid()); } catch { } }
+            botProc = null;
             Thread th = new Thread(delegate()
             {
+                // 面板启动的机器人先通知面板手动停止, 免得防杀自愈又拉起来
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8791/api/stop");
+                    req.Method = "POST"; req.Timeout = 3000; req.ContentLength = 0;
+                    req.GetResponse().Close();
+                }
+                catch { }
                 Thread.Sleep(1500);
-                try { if (!p.HasExited) p.Kill(); } catch { }
+                try { if (p != null && !p.HasExited) p.Kill(); } catch { }
                 try { if (viaProc != null && !viaProc.HasExited) viaProc.Kill(); } catch { }
             });
             th.IsBackground = true; th.Start();
@@ -1371,7 +1567,7 @@ namespace BlockBuddy
         }
         void SendCmd(string cmd)
         {
-            if (botProc == null || botProc.HasExited) { Msg("机器人没运行，先启动"); return; }
+            if (!BotRunning()) { Msg("机器人没运行，先启动"); return; }
             File.AppendAllText(cmdFile, cmd + "\n");
             Msg("指令已发: " + cmd);
         }
@@ -1441,7 +1637,8 @@ namespace BlockBuddy
         {
             string baseUrl = F<TextBox>("TxtAiUrl").Text.Trim().TrimEnd('/');
             string key = CleanKey(F<PasswordBox>("TxtAiKey").Password);
-            if (key == "") key = CleanKey(S("aiApiKey"));
+            string savedKey = CleanKey(S("aiApiKey"));
+            if (key == "" || key.Length < 20 || (savedKey.Length >= 40 && key.Length < savedKey.Length / 2)) key = savedKey;
             if (baseUrl == "") { F<TextBlock>("AiMsg").Text = "先选云端服务商"; return; }
             if (IsLocalAiUrl(baseUrl)) { F<TextBlock>("AiMsg").Text = "不支持本地运行 AI：接口地址不能是本机地址，请选云端服务商"; return; }
             if (key == "") { F<TextBlock>("AiMsg").Text = "先填密钥，再点读取模型"; return; }
@@ -1502,6 +1699,7 @@ namespace BlockBuddy
         {
             public string Cat, Source, Title, Body, Meta, RefKey;
             public int Index;
+            public bool Locked; // 基础生存默认知识: 界面锁定不可删改
         }
         string memCat = "players";
         List<MemEntry> memEntries = new List<MemEntry>();
@@ -1509,6 +1707,19 @@ namespace BlockBuddy
 
         string MemFile() { return Path.Combine(S("coreDir"), "memory.json"); }
         string KnowFile() { return Path.Combine(S("coreDir"), "knowledge.json"); }
+        // 基础生存默认知识随软件自带(appDir/core/knowledge.json, source=default), 记忆栏必显且锁定
+        Dictionary<string, object> BundledKnowDoc()
+        {
+            return ReadJsonDoc(Path.Combine(appDir, "core", "knowledge.json"));
+        }
+        bool IsDefaultKnowledge(string key)
+        {
+            Dictionary<string, object> b = BundledKnowDoc();
+            object v;
+            if (key == null || !b.TryGetValue(key, out v)) return false;
+            Dictionary<string, object> o = v as Dictionary<string, object>;
+            return o != null && (DStr(o, "source") == "default" || DStr(o, "locked").ToLowerInvariant() == "true");
+        }
         Dictionary<string, object> ReadJsonDoc(string file)
         {
             try
@@ -1636,16 +1847,20 @@ namespace BlockBuddy
             }
             else if (cat == "knowledge")
             {
-                List<string> keys = new List<string>(knowDoc.Keys);
-                keys.Sort();
+                // 默认自带基础知识 + 本地知识合并显示; 默认条目锁定, 本地同名不能覆盖
+                Dictionary<string, object> merged = BundledKnowDoc();
+                foreach (string k in knowDoc.Keys) if (!IsDefaultKnowledge(k)) merged[k] = knowDoc[k];
+                List<string> keys = new List<string>(merged.Keys);
+                keys.Sort(delegate(string a2, string b2) { int la = IsDefaultKnowledge(a2) ? 0 : 1; int lb = IsDefaultKnowledge(b2) ? 0 : 1; return la != lb ? la - lb : string.Compare(a2, b2); });
                 foreach (string k in keys)
                 {
-                    Dictionary<string, object> kv = knowDoc[k] as Dictionary<string, object>;
-                    string kbody = kv != null ? DStr(kv, "text") : (knowDoc[k] == null ? "" : knowDoc[k].ToString());
+                    Dictionary<string, object> kv = merged[k] as Dictionary<string, object>;
+                    string kbody = kv != null ? DStr(kv, "text") : (merged[k] == null ? "" : merged[k].ToString());
                     string ksrc = kv != null ? DStr(kv, "source") : "";
+                    bool locked = IsDefaultKnowledge(k);
                     list.Add(new MemEntry { Cat = cat, Source = "knowledge", Index = -1, RefKey = k,
-                        Title = k, Body = kbody,
-                        Meta = ksrc == "official" ? "官方知识" : ksrc == "community" ? "社区技巧" : "知识库" });
+                        Title = k, Body = kbody, Locked = locked,
+                        Meta = locked ? "默认自带 · 已锁定" : ksrc == "official" ? "官方知识" : ksrc == "community" ? "社区技巧" : "知识库" });
                 }
                 ArrayList taught = DocArr(memDoc, "taught");
                 for (int i = taught.Count - 1; i >= 0; i--)
@@ -1666,7 +1881,7 @@ namespace BlockBuddy
             if (cat == "places") return new string[] { "地点", "家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门/路线，内容填「X, Z；备注」", "地点名（如生电基地）", "坐标 / 备注" };
             if (cat == "lessons") return new string[] { "经验教训", "死过、卡过、学乖了的事情，新的在前", "标题（可空）", "教训内容" };
             if (cat == "plans") return new string[] { "计划", "玩家说过的计划和它自己的打算，新的在前", "谁的计划", "计划内容" };
-            if (cat == "knowledge") return new string[] { "知识要点", "MC 小知识和玩家教它的东西", "知识点", "要点内容" };
+            if (cat == "knowledge") return new string[] { "知识要点", "基础生存默认知识默认自带已锁定不能删，另有 MC 小知识和玩家教它的东西", "知识点", "要点内容" };
             return new string[] { "玩家", "认识的玩家、喜好和规矩", "名字", "喜好 / 规矩" };
         }
         void SwitchMemCat(string cat)
@@ -1728,7 +1943,11 @@ namespace BlockBuddy
             F<TextBlock>("MemEmpty").Visibility = memEntries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             F<TextBox>("MemTitle").Text = "";
             F<TextBox>("MemBody").Text = "";
-            bool running = botProc != null && !botProc.HasExited;
+            F<TextBox>("MemTitle").IsReadOnly = false;
+            F<TextBox>("MemBody").IsReadOnly = false;
+            F<Button>("BtnMemSave").IsEnabled = true;
+            F<Button>("BtnMemDelete").IsEnabled = true;
+            bool running = BotRunning();
             F<TextBlock>("MemMsg").Text = running ? "机器人运行中，改动可能被它覆盖，建议停下再改" : "";
         }
         MemEntry SelectedMem()
@@ -1742,6 +1961,12 @@ namespace BlockBuddy
             if (e == null) return;
             F<TextBox>("MemTitle").Text = e.Title;
             F<TextBox>("MemBody").Text = e.Body;
+            // 基础生存默认知识界面锁定: 只读, 保存/删除禁用
+            F<TextBox>("MemTitle").IsReadOnly = e.Locked;
+            F<TextBox>("MemBody").IsReadOnly = e.Locked;
+            F<Button>("BtnMemSave").IsEnabled = !e.Locked;
+            F<Button>("BtnMemDelete").IsEnabled = !e.Locked;
+            if (e.Locked) MemSay("基础生存默认知识，默认自带已锁定，不能删除或修改");
         }
         bool ParsePlaceBody(string body, out string x, out string z, out string note)
         {
@@ -1792,6 +2017,7 @@ namespace BlockBuddy
             else if (memCat == "knowledge")
             {
                 if (title == "" || body == "") { MemSay("知识点和内容都要填"); return; }
+                if (IsDefaultKnowledge(title)) { MemSay("基础生存默认知识已锁定，不能修改"); return; }
                 knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "community" }, { "url", "" } };
                 WriteJsonDoc(KnowFile(), knowDoc);
                 RefreshMemory(); MemSay("已记住");
@@ -1805,6 +2031,7 @@ namespace BlockBuddy
         {
             MemEntry e = SelectedMem();
             if (e == null) { MemSay("先在上面选一条再改"); return; }
+            if (e.Locked) { MemSay("基础生存默认知识已锁定，不能修改"); return; }
             string title = F<TextBox>("MemTitle").Text.Trim();
             string body = F<TextBox>("MemBody").Text.Trim();
             if (e.Source == "playerNotes")
@@ -1887,6 +2114,7 @@ namespace BlockBuddy
         {
             MemEntry e = SelectedMem();
             if (e == null) { MemSay("先在上面选一条再删"); return; }
+            if (e.Locked) { MemSay("基础生存默认知识已锁定，不能删除"); return; }
             string label = e.Title != "" ? e.Title : Trunc(e.Body, 20);
             if (MessageBox.Show("删除这条记忆？\n\n" + label, "BlockBuddy 记忆",
                 MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
@@ -2009,21 +2237,31 @@ namespace BlockBuddy
         {
             try
             {
-                string[] lines = File.ReadAllLines(file, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - n);
-                string[] outLines = new string[lines.Length - start];
-                Array.Copy(lines, start, outLines, 0, outLines.Length);
-                return outLines;
+                // 共享读尾部256KB: 日志被面板/机器人写着也能读, 不整文件读卡界面
+                using (FileStream fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    long len = Math.Min(fs.Length, 256 * 1024);
+                    fs.Seek(fs.Length - len, SeekOrigin.Begin);
+                    byte[] buf = new byte[len];
+                    int read = 0;
+                    while (read < len) { int r = fs.Read(buf, read, (int)len - read); if (r <= 0) break; read += r; }
+                    string[] lines = Encoding.UTF8.GetString(buf, 0, read).Split('\n');
+                    List<string> keep = new List<string>();
+                    foreach (string l in lines) if (l.Trim() != "") keep.Add(l.TrimEnd('\r'));
+                    int start = Math.Max(0, keep.Count - n);
+                    return keep.GetRange(start, keep.Count - start).ToArray();
+                }
             }
             catch { return new string[0]; }
         }
         void RefreshStatus()
         {
-            bool running = botProc != null && !botProc.HasExited;
+            bool running = BotRunning();
             string[] lines = Tail(logFile, 400);
             if (lines.Length == 0) lines = Tail(Path.Combine(S("coreDir"), "bot.log"), 200);
             string pos = "-", hp = "-", food = "-", plan = "";
             bool spawned = false;
+            DateTime lastHeartbeatUtc = DateTime.MinValue;
             List<string> chat = new List<string>();
             foreach (string l in lines)
             {
@@ -2032,8 +2270,15 @@ namespace BlockBuddy
                 {
                     pos = hb.Groups[1].Value + ", " + hb.Groups[2].Value + ", " + hb.Groups[3].Value;
                     hp = hb.Groups[4].Value; food = hb.Groups[5].Value;
+                    spawned = true;
+                    Match ts = Regex.Match(l, @"^\[([0-9T:\.\-]+Z)\]");
+                    DateTime parsed;
+                    if (ts.Success && DateTime.TryParse(ts.Groups[1].Value, null,
+                        System.Globalization.DateTimeStyles.AdjustToUniversal, out parsed))
+                        lastHeartbeatUtc = parsed;
                 }
                 if (l.Contains("spawned as")) spawned = true;
+                if (l.Contains("[bot] disconnected") || l.Contains("[bot] kicked")) spawned = false;
                 Match c = Regex.Match(l, @"\[chat\]\s*<([^>]+)>\s*(.*)");
                 if (c.Success) chat.Add("<" + c.Groups[1].Value + "> " + c.Groups[2].Value);
             }
@@ -2051,7 +2296,10 @@ namespace BlockBuddy
                 }
             }
             catch { }
-            if (!running) { pos = "-"; hp = "-"; food = "-"; }
+            // 心跳兜底: 90秒内有心跳就是在服里, 进程文件读不到也不误报没运行
+            if (!running && spawned && (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds < 90)
+                running = true;
+            if (!running) { pos = "-"; hp = "-"; food = "-"; spawned = false; }
             string stateText = running ? (spawned ? "已进服" : "启动中") : "没运行";
             string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "云端 AI 已启用" : "基础模式（没填云端 API 密钥也能玩）";
             F<TextBlock>("TopStatus").Text = stateText;
