@@ -453,7 +453,7 @@
               <Button x:Name="BtnSaveHost" Grid.Column="3" Style="{StaticResource SmallBtn}" Content="保存" Margin="0" MinWidth="72"/>
             </Grid>
             <TextBlock Style="{StaticResource Note}" Margin="104,6,0,0" Text="穿透地址是「域名:端口号」：冒号前填上面地址框，冒号后填下面端口框。整段粘贴到地址框会自动拆开。"/>
-            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
+            <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="104"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="端口（冒号后）"/>
               <TextBox x:Name="TxtPort" Grid.Column="1" Style="{StaticResource Inp}" Tag="冒号后，例如 25565"/>
               <TextBlock Grid.Column="3" Style="{StaticResource RowLbl}" Text="游戏版本"/>
@@ -490,6 +490,7 @@
                 <ComboBoxItem Content="1.9.4"/>
                 <ComboBoxItem Content="1.8.8"/>
               </ComboBox>
+              <Button x:Name="BtnRefreshVersions" Grid.Column="6" Style="{StaticResource SmallBtn}" Content="刷新" Margin="0" MinWidth="58" ToolTip="从 Mojang 官方拉取最新正式版列表"/>
             </Grid>
             <Grid Margin="0,11,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="84"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="机器人名字"/>
@@ -499,6 +500,7 @@
             </Grid>
             <CheckBox x:Name="ChkVia" Content="用翻译工具进服（ViaProxy）" Margin="104,13,0,0"/>
             <TextBlock x:Name="VersionHint" Style="{StaticResource Note}" Margin="104,7,0,0"/>
+            <TextBlock x:Name="VersionSync" Style="{StaticResource Note}" Margin="104,3,0,0"/>
 
             <TextBlock Style="{StaticResource SecHead}" Text="状态" Margin="0,24,0,0"/>
             <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,6"/>
@@ -664,10 +666,6 @@
             </Border>
             <TextBlock Style="{StaticResource Note}" Margin="104,16,0,0"
               Text="AI 只走云端 API，不在本机运行模型，手机电脑都不用跑大模型。费用按服务商用量算；怕花钱就关掉 AI 大脑，基础模式照样能生存陪玩，只是聊天笨一点。"/>
-            <TextBlock Style="{StaticResource SecHead}" Text="隐私说明" Margin="104,22,0,0"/>
-            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="104,8,0,10"/>
-            <TextBlock Style="{StaticResource Note}" Margin="104,0,0,0" LineHeight="21"
-              Text="本软件没有遥测、没有统计、不会偷偷上传。联网只有两件事：进你填的服务器、和你启用 AI 后连你选的 AI 服务商。&#10;没填密钥或没启用 AI：完全不连 AI 服务商，基础模式离线也能玩。&#10;启用 AI 后会发给服务商的：玩家聊天、机器人状态摘要（位置/血量/背包等）、相关记忆摘要，只用来做决策和回话。&#10;不发的：服务器地址、存档、日志文件、电脑里的其他文件。密钥只在请求头里发给你选的服务商验证身份，不写进聊天内容，也不发给任何其他人。&#10;密钥、地址、记忆、日志只存在这台电脑，不进仓库、不进发布包。"/>
           </StackPanel>
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="说明"/>

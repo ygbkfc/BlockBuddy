@@ -37,11 +37,11 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <label>服务器地址（冒号前）</label><input id="serverHost" placeholder="填你的服务器地址">
 <p class="note">穿透地址是「域名:端口号」：冒号前填地址，冒号后填端口。整段粘贴到地址框会自动拆开。</p>
 <div class="row"><div><label>端口（冒号后）</label><input id="serverPort" type="number" placeholder="冒号后，例如 25565"></div>
-<div><label>游戏版本（可选可手填）</label><input id="serverVersion" list="versionList" placeholder="26.4"><datalist id="versionList"><option value="26.4"><option value="26.3"><option value="26.2"><option value="26.1"><option value="1.21.11"><option value="1.21.9"><option value="1.21.8"><option value="1.21.6"><option value="1.21.5"><option value="1.21.4"><option value="1.21.3"><option value="1.21.1"><option value="1.20.6"><option value="1.20.4"><option value="1.20.2"><option value="1.20.1"><option value="1.19.4"><option value="1.19.3"><option value="1.19.2"><option value="1.19"><option value="1.18.2"><option value="1.17.1"><option value="1.16.5"><option value="1.15.2"><option value="1.14.4"><option value="1.13.2"><option value="1.12.2"><option value="1.11.2"><option value="1.10.2"><option value="1.9.4"><option value="1.8.8"></datalist></div></div>
+<div><label>游戏版本（可选可手填） <button type="button" class="btn ghost" style="padding:2px 10px;font-size:12px" onclick="refreshVersions(true)">刷新官方</button></label><input id="serverVersion" list="versionList" placeholder="26.4"><datalist id="versionList"><option value="26.4"><option value="26.3"><option value="26.2"><option value="26.1"><option value="1.21.11"><option value="1.21.9"><option value="1.21.8"><option value="1.21.6"><option value="1.21.5"><option value="1.21.4"><option value="1.21.3"><option value="1.21.1"><option value="1.20.6"><option value="1.20.4"><option value="1.20.2"><option value="1.20.1"><option value="1.19.4"><option value="1.19.3"><option value="1.19.2"><option value="1.19"><option value="1.18.2"><option value="1.17.1"><option value="1.16.5"><option value="1.15.2"><option value="1.14.4"><option value="1.13.2"><option value="1.12.2"><option value="1.11.2"><option value="1.10.2"><option value="1.9.4"><option value="1.8.8"></datalist></div></div>
 <div class="row"><div><label>机器人名字</label><input id="botName"></div>
 <div><label>主人游戏名（可空）</label><input id="ownerName"></div></div>
 <label class="switch"><input type="checkbox" id="useViaProxy"> 用翻译工具进服（ViaProxy）</label>
-<p class="note" id="versionHint"></p>
+<p class="note" id="versionHint"></p><p class="note" id="versionSync"></p>
 <label>机器人核心目录（一般不用改）</label><input id="coreDir">
 </section>
 
@@ -96,7 +96,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 </section>
 
 <section class="card"><h2>记忆</h2>
-<p class="note">它自己学到的会默默记在这里，不会汇报。你可以看、改、删，也可以手动给它加一条。记忆存在机器人核心目录，重启不丢；清聊天日志不会动记忆。</p>
+<p class="note">玩家说的原话进聊天日志；重要的（名字、喜好规矩、计划、地点）会提炼进这里的长期记忆。它自己学到的默默记、不汇报，你可以看、改、删，也可以手动加一条。清空聊天日志不会删记忆；在这里删掉一条，它就真忘掉，AI 决策也不再带这条。</p>
 <div class="skinBtns" id="memCats"></div>
 <div id="memList" style="max-height:300px;overflow:auto;margin-top:10px"></div>
 <label id="memTitleLbl">名字</label><input id="memTitle">
@@ -125,10 +125,21 @@ const DIRECT_VERSIONS=['1.8.8','1.9.4','1.10.2','1.11.2','1.12.2','1.13.2','1.14
 function updateVersionHint(autoEnable){
  const v=$('serverVersion').value.trim()||'26.4', needs=!DIRECT_VERSIONS.includes(v)
  if(needs&&autoEnable)$('useViaProxy').checked=true
+ const cmp=(a,b)=>{const x=a.split('.').map(Number),y=b.split('.').map(Number);for(let i=0;i<3;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}return 0}
  let h=!needs?v+' 机器人能直接进，不用翻译工具（开了也能进，多绕一层）。'
-   :v+' 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 '+v+' 进服（翻译工具支持到 26.4）。'
+   :cmp(v,'26.4')>0?v+' 是官方新版，翻译工具目前支持到 26.4，这个版本可能进不去，技能兼容性也待验证，不假装全支持。'
+   :cmp(v,'26.1')>0?v+' 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 '+v+' 进服。新版方块和机制的技能兼容性待验证。'
+   :v+' 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 '+v+' 进服。'
  if(needs&&!$('useViaProxy').checked)h+='你把翻译工具关了，这样进不去（除非服务器自己装了跨版本插件）。'
  $('versionHint').textContent=h}
+async function refreshVersions(manual){
+ try{const r=await api('/api/versions'+(manual?'?refresh=1':''))
+  if(r.versions&&r.versions.length)$('versionList').innerHTML=r.versions.map(v=>'<option value="'+v+'">').join('')
+  $('versionSync').textContent=r.source==='official'?'已同步 Mojang 官方，最新正式版 '+r.latest+'。'
+   :r.source==='cache'?'官方版本列表（缓存），最新正式版 '+r.latest+'。点刷新同步官方。'
+   :'内置版本列表，点刷新同步 Mojang 官方最新正式版。'
+ }catch(e){if(manual)$('versionSync').textContent='官方清单没拉到（网络问题），先用缓存/内置列表，不影响选版本。'}}
+refreshVersions(false)
 $('serverVersion').addEventListener('change',()=>updateVersionHint(true))
 $('useViaProxy').addEventListener('change',()=>updateVersionHint(false))
 function syncRange(){$('v_chat').textContent=$('b_chatFrequency').value;$('v_prank').textContent=$('b_prankFrequency').value}

@@ -203,6 +203,40 @@ function memorySummary () {
     return parts.slice(0, 24).join('；')
   } catch { return '' }
 }
+
+// 玩家原话进聊天日志; 重要内容提炼进长期记忆 (静默进行, 不汇报, 精确去重)
+function extractMemory (player, msg) {
+  try {
+    const text = String(msg || '').trim()
+    if (!text || player === settings.botName) return
+    const mem = readJsonDoc(memFile())
+    const arr = k => { if (!Array.isArray(mem[k])) mem[k] = []; return mem[k] }
+    const now = new Date().toISOString()
+    let changed = false
+    const pushUnique = (k, obj) => {
+      if (!arr(k).some(e => e && e.text === obj.text)) { arr(k).push(obj); changed = true }
+    }
+    if (/记住|别忘了|记一下/.test(text)) pushUnique('taught', { at: now, from: player, text })
+    if (/计划|我们.*(去|建|做|挖)|先.*(去|建|做)/.test(text)) pushUnique('plans', { at: now, from: player, text })
+    if (/喜欢|不喜欢|讨厌|别闹|不要打我|别打我|规矩/.test(text)) {
+      const notes = arr('playerNotes')
+      const cur = notes.find(n => n.name === player)
+      if (cur) { if (!String(cur.note || '').includes(text)) { cur.note = (cur.note ? cur.note + '；' : '') + text; changed = true } }
+      else { notes.push({ name: player, note: text, at: now }); changed = true }
+      if (!arr('knownPlayers').includes(player)) { arr('knownPlayers').push(player); changed = true }
+    }
+    const coord = text.match(/(-?\d{2,})\s*[,， ]\s*(-?\d{2,})/)
+    if (coord && /家|标记|地点|安家|基地|矿洞|村庄/.test(text)) {
+      const name = /矿洞/.test(text) ? '矿洞' : /村庄/.test(text) ? '村庄' : /基地/.test(text) ? '基地' : '标记地点'
+      const places = arr('places')
+      if (!places.some(p => p.name === name && p.x === Number(coord[1]) && p.z === Number(coord[2]))) {
+        places.push({ name, x: Number(coord[1]), z: Number(coord[2]), note: text.slice(0, 60), at: now })
+        changed = true
+      }
+    }
+    if (changed) writeJsonDoc(memFile(), mem)
+  } catch {}
+}
 function parsePlaceBody (body) {
   const m = String(body || '').match(/(-?\d+)\s*[,，]\s*(-?\d+)\s*[；;]?\s*(.*)/)
   return m ? { x: Number(m[1]), z: Number(m[2]), note: (m[3] || '').trim() } : null
@@ -388,6 +422,7 @@ setInterval(async () => {
     const m = line.match(/\[chat\]\s*<([^>]+)>\s*(.*)/)
     if (!m || m[1] === settings.botName) continue
     const msg = m[2].trim()
+    extractMemory(m[1], msg) // 原话留在聊天日志, 重要内容提炼进长期记忆
     const addressed = msg.includes(settings.botName) || /[?？]|计划|我们|帮|怎么|需要|去|来|跟/.test(msg)
     if (!addressed || Date.now() - lastAiAt < cooldown) continue
     lastAiAt = Date.now()
@@ -445,7 +480,7 @@ function startBot (cb) {
         appendLog(`机器人进程退出 code=${code}`)
         if (state.botProc === proc) state.botProc = null
       })
-      appendLog(`面板启动机器人 ${settings.botName} -> ${settings.useViaProxy ? 'ViaProxy 127.0.0.1:' + settings.viaProxyPort : settings.serverHost + ':' + settings.serverPort}`)
+      appendLog(`面板启动机器人 ${settings.botName}`) // 隐私: 日志不写服务器地址
       cb(null, '机器人启动中, 看状态是否进服')
     }
     if (!settings.useViaProxy) return launch()
@@ -494,6 +529,54 @@ function readBody (req) {
   })
 }
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png' }
+// ---------- 官方游戏版本同步 (Mojang version_manifest) ----------
+// 只拉官方公开版本清单, 不带任何个人数据; 本地缓存, 离线用缓存/内置列表兜底, 失败不打扰。
+const BUILTIN_VERSIONS = ['26.4','26.3','26.2','26.1','1.21.11','1.21.9','1.21.8','1.21.6','1.21.5','1.21.4','1.21.3','1.21.1','1.20.6','1.20.4','1.20.2','1.20.1','1.19.4','1.19.3','1.19.2','1.19','1.18.2','1.17.1','1.16.5','1.15.2','1.14.4','1.13.2','1.12.2','1.11.2','1.10.2','1.9.4','1.8.8']
+const VERSION_CACHE = path.join(RUNTIME, 'version-cache.json')
+function verCmp (a, b) {
+  const pa = String(a).split('.').map(n => parseInt(n) || 0)
+  const pb = String(b).split('.').map(n => parseInt(n) || 0)
+  for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0) }
+  return 0
+}
+function readVersionCache () {
+  try {
+    const doc = JSON.parse(fs.readFileSync(VERSION_CACHE, 'utf8'))
+    if (Array.isArray(doc.versions) && doc.versions.length) return doc
+  } catch {}
+  return null
+}
+async function fetchOfficialVersions () {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 8000)
+  try {
+    const res = await fetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', {
+      headers: { 'User-Agent': 'BlockBuddy' }, signal: ctrl.signal
+    })
+    if (!res.ok) throw new Error('官方清单返回 ' + res.status)
+    const doc = await res.json()
+    const versions = []
+    for (const v of doc.versions || []) {
+      if (v.type !== 'release') continue
+      if (verCmp(v.id, '1.8.8') < 0) continue
+      if (!versions.includes(v.id)) versions.push(v.id)
+    }
+    if (!versions.length) throw new Error('官方清单为空')
+    const cache = { fetchedAt: new Date().toISOString(), latest: (doc.latest && doc.latest.release) || versions[0], versions }
+    try { fs.writeFileSync(VERSION_CACHE, JSON.stringify(cache, null, 2)) } catch {}
+    return { ok: true, source: 'official', ...cache }
+  } finally { clearTimeout(timer) }
+}
+async function officialVersions (force) {
+  const cache = readVersionCache()
+  const fresh = cache && (Date.now() - Date.parse(cache.fetchedAt || 0) < 6 * 3600 * 1000)
+  if (cache && fresh && !force) return { ok: true, source: 'cache', ...cache }
+  try { return await fetchOfficialVersions() } catch {
+    if (cache) return { ok: true, source: 'cache', stale: true, ...cache }
+    return { ok: true, source: 'builtin', latest: BUILTIN_VERSIONS[0], versions: BUILTIN_VERSIONS }
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   try {
@@ -508,6 +591,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, settings: publicSettings(settings) })
     }
     if (url.pathname === '/api/status') return json(res, 200, parseStatus())
+    if (url.pathname === '/api/versions') return json(res, 200, await officialVersions(url.searchParams.get('refresh') === '1'))
     if (url.pathname === '/api/memory' && req.method === 'GET') return json(res, 200, { ok: true, memory: memoryEntries() })
     if (url.pathname === '/api/memory' && req.method === 'POST') {
       const { action, cat, entry, title, body } = await readBody(req)
