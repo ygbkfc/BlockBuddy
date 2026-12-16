@@ -293,9 +293,9 @@ namespace BlockBuddy
             else if (NewerThan(v, "26.4"))
                 hint = v + " 是官方新版，翻译工具目前支持到 26.4，这个版本可能进不去，技能兼容性也待验证，不假装全支持。";
             else if (NewerThan(v, "26.1"))
-                hint = v + " 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 " + v + " 进服。新版方块和机制的技能兼容性待验证。";
+                hint = v + " 不能直连，已开翻译工具（机器人说 26.1 转 " + v + "）。新版技能兼容待验证。";
             else
-                hint = v + " 机器人不能直连，已自动开翻译工具：机器人说 26.1，翻译工具转成 " + v + " 进服。";
+                hint = v + " 不能直连，已开翻译工具（机器人说 26.1 转 " + v + " 进服）。";
             if (NeedsVia(v) && chk.IsChecked != true)
                 hint += "你把翻译工具关了，这样进不去（除非服务器自己装了跨版本插件）。";
             F<TextBlock>("VersionHint").Text = hint;
@@ -2036,8 +2036,7 @@ namespace BlockBuddy
             F<TextBlock>("StatText").Text =
                 "运行状态：" + stateText + "\n大脑模式：" + aiMode +
                 "\n位置：" + pos + "    血量/饥饿：" + hp + " / " + food +
-                "\n当前计划：" + (plan == "" ? "-" : plan) +
-                "\n背包由机器人核心管理，游戏里问它“你有什么”查看。";
+                "\n当前计划：" + (plan == "" ? "-" : plan);
             List<string> logLines = new List<string>();
             if (chat.Count > 0) { logLines.AddRange(chat.GetRange(Math.Max(0, chat.Count - 30), Math.Min(30, chat.Count))); logLines.Add(""); }
             logLines.AddRange(Tail(logFile, 60));
