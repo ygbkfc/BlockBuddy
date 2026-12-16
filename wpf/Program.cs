@@ -228,10 +228,17 @@ namespace BlockBuddy
             settings = Defaults();
             try
             {
+                // 主文件损坏自动退 .bak 恢复(与 server.js 同一份规则), 都坏才用默认值
+                string loadFile = settingsFile;
                 if (File.Exists(settingsFile))
                 {
+                    try { new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(settingsFile, Encoding.UTF8)); }
+                    catch { if (File.Exists(settingsFile + ".bak")) loadFile = settingsFile + ".bak"; }
+                }
+                if (File.Exists(loadFile))
+                {
                     JavaScriptSerializer js = new JavaScriptSerializer();
-                    Dictionary<string, object> raw = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(settingsFile, Encoding.UTF8));
+                    Dictionary<string, object> raw = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(loadFile, Encoding.UTF8));
                     foreach (KeyValuePair<string, object> kv in raw)
                     {
                         if (kv.Key == "behavior" && kv.Value is Dictionary<string, object>)
@@ -481,7 +488,11 @@ namespace BlockBuddy
             b["markX"] = ToInt(F<TextBox>("TxtMarkX").Text, 1337);
             b["markZ"] = ToInt(F<TextBox>("TxtMarkZ").Text, -1577);
             JavaScriptSerializer js = new JavaScriptSerializer();
-            File.WriteAllText(settingsFile, js.Serialize(settings), new UTF8Encoding(false));
+            // 原子写: 先写临时文件再替换, 旧版留 .bak, 崩溃/断电不写坏 settings.json
+            string tmpFile = settingsFile + ".tmp";
+            File.WriteAllText(tmpFile, js.Serialize(settings), new UTF8Encoding(false));
+            if (File.Exists(settingsFile)) File.Replace(tmpFile, settingsFile, settingsFile + ".bak");
+            else File.Move(tmpFile, settingsFile);
             F<PasswordBox>("TxtAiKey").Password = S("aiApiKey") != "" ? KeyMask : "";
             F<TextBlock>("RunMsg").Text = "设置已保存";
             F<TextBlock>("AiMsg").Text = keyRejected
@@ -683,24 +694,30 @@ namespace BlockBuddy
             };
             host.MouseLeftButtonUp += delegate {
                 dragging = false; host.ReleaseMouseCapture();
-                if (dragDist < 6) squashVel = -3.2; // 点击压扁, 弹簧回弹 (FCL 式交互)
+                if (dragDist < 6) squashVel = -2.0; // 点击轻压, 弹簧回弹 (幅度收小, 不廉价)
                 else if (F<CheckBox>("ChkAutoRotate").IsChecked != true) yawTarget = 0.5; // 松手回正到展示角度
             };
             host.MouseWheel += delegate(object s, MouseWheelEventArgs e)
             { camDist = Math.Max(34, Math.Min(110, camDist - e.Delta * 0.05)); };
         }
 
-        // ---------- 人物渲染 (自研光栅, FCL 式) ----------
-        // 不用 WPF Viewport3D: 这台显卡驱动下硬件加速 3D 把人物塌成一条线,
-        // 全软件渲染又单核吃满掉帧。改为 CPU 光栅化到 WriteableBitmap 再贴图:
-        // 界面其余部分走硬件加速, 人物每帧只算几千个面片, 30fps 不卡也不塌。
-        int RW = 384, RH = 456; // 缓冲按宿主实际像素尺寸动态定, 1:1 显示不缩放不模糊不拉长
+        // ---------- 人物渲染 (自研光栅) ----------
+        // 不用 WPF Viewport3D: 这台显卡驱动下硬件加速 3D 把人物塌成一条线。
+        // 改为 CPU 光栅化到 WriteableBitmap 再贴图, 界面其余部分走硬件加速。
+        // 第九节修复: 透视校正 UV (插值 u/w,v/w,1/w)、2x 超采样降采样抗锯齿、
+        // 法线·光源实时光照、外层整盒+alpha 剔除 (原版式, 面片几千->几十)、
+        // 软阴影、HD 皮肤保留原分辨率采样。活动 60fps / 待机 30fps。
+        int RW = 384, RH = 456; // 输出缓冲按宿主实际像素尺寸动态定, 1:1 显示不拉长
+        const int SS = 2;       // 超采样倍数: 先渲 2x 再盒式降采样, 边缘有中间 alpha
+        int SSW = 768, SSH = 912;
         Image skinImage;
         WriteableBitmap skinBmp;
-        int[] framePx;
-        float[] depthBuf;
+        int[] framePx;          // 降采样后的输出 (RW x RH)
+        int[] ssPx;             // 超采样缓冲 (SSW x SSH)
+        float[] ssDepth;        // 存 1/(camDist-z), 越大越近
         byte[] skinPx;
-        int skinImgH = 64;
+        int skinImgW = 64, skinImgH = 64;
+        double skinScale = 1;   // HD 倍数: UV 用 64 坐标系, 采样时乘这个
         double frameMsAvg = 0;
         int prevMinX = 0, prevMinY = 0, prevMaxX = -1, prevMaxY = -1;
         class SkinQuad
@@ -710,7 +727,6 @@ namespace BlockBuddy
             public double[] V = new double[4];
             public double Nx, Ny, Nz;
             public int Group;                   // 0身体 1头 2右臂 3左臂 4右腿 5左腿 6披风
-            public double Shade = 1;
             public bool Cull = true;
             public int Solid = -1;              // >=0 时纯色 (披风), 0xRRGGBB
         }
@@ -721,9 +737,12 @@ namespace BlockBuddy
             skinImage = F<Image>("SkinImage");
             skinBmp = new WriteableBitmap(RW, RH, 96, 96, PixelFormats.Bgra32, null);
             framePx = new int[RW * RH];
-            depthBuf = new float[RW * RH];
+            SSW = RW * SS; SSH = RH * SS;
+            ssPx = new int[SSW * SSH];
+            ssDepth = new float[SSW * SSH];
             skinImage.Source = skinBmp;
-            RenderOptions.SetBitmapScalingMode(skinImage, BitmapScalingMode.NearestNeighbor);
+            // 已超采样降采样过, 显示缩放用 Linear 避免尺寸微差时再出锯齿 (1:1 时恒等)
+            RenderOptions.SetBitmapScalingMode(skinImage, BitmapScalingMode.Linear);
             Border host = F<Border>("ViewportHost");
             host.SizeChanged += delegate { ResizeSkinBuffer(host); };
             ResizeSkinBuffer(host);
@@ -746,18 +765,23 @@ namespace BlockBuddy
             RW = nw; RH = nh;
             skinBmp = new WriteableBitmap(RW, RH, 96, 96, PixelFormats.Bgra32, null);
             framePx = new int[RW * RH];
-            depthBuf = new float[RW * RH];
+            SSW = RW * SS; SSH = RH * SS;
+            ssPx = new int[SSW * SSH];
+            ssDepth = new float[SSW * SSH];
+            prevMaxX = -1; prevMaxY = -1; // 新缓冲全零, 旧脏区作废
             skinImage.Source = skinBmp;
             lastAnimMs = 0;
         }
 
-        // 一个方块部件: 基础层整面贴图, 外层逐像素体素化 (每像素凸起小方块, 学 FCL)
+        // 一个方块部件: 基础层与外层都是整盒贴图 (原版式)。
+        // 外层透明像素靠光栅时 alpha 剔除, 全透明的面建模时直接跳过;
+        // 不再逐像素体素化 (面片几千->几十, 边缘靠 2x 超采样抗锯齿)。
         void AddPart(double w, double h, double d, double u, double v,
                      double cx, double cy, double cz, int group, bool overlay, int solid)
         {
             double pw = overlay ? w - 0.5 : w, ph = overlay ? h - 0.5 : h, pd = overlay ? d - 0.5 : d;
             double x = w / 2, y = h / 2, z = d / 2;
-            // 6 个面: 法线 / 4 角 (从面外看左下,右下,右上,左上) / 贴图矩形 / 明暗
+            // 6 个面: 法线 / 4 角 (从面外看左下,右下,右上,左上) / 贴图矩形 (64 坐标系)
             double[][] normals = new double[][] {
                 new[]{0.0,0,1}, new[]{0.0,0,-1}, new[]{-1.0,0,0},
                 new[]{1.0,0,0}, new[]{0.0,1,0}, new[]{0.0,-1,0} };
@@ -772,93 +796,33 @@ namespace BlockBuddy
                 new[]{u+pd, v+pd, pw, ph}, new[]{u+pd+pw+pd, v+pd, pw, ph},
                 new[]{u, v+pd, pd, ph}, new[]{u+pd+pw, v+pd, pd, ph},
                 new[]{u+pd, v, pw, pd}, new[]{u+pd+pw, v, pw, pd} };
-            double[] shades = { 1.0, 0.88, 0.80, 0.80, 1.06, 0.62 };
             for (int f = 0; f < 6; f++)
             {
                 double[] r = rects[f];
-                if (!overlay)
+                if (overlay && solid < 0 && skinPx != null)
                 {
-                    SkinQuad q = new SkinQuad();
-                    q.Group = group; q.Shade = shades[f]; q.Cull = false; q.Solid = solid;
-                    q.Nx = normals[f][0]; q.Ny = normals[f][1]; q.Nz = normals[f][2];
-                    double[] fu = { 0, 1, 1, 0 }, fv = { 1, 1, 0, 0 };
-                    for (int i = 0; i < 4; i++)
-                    {
-                        q.P[i * 3] = cx + corners[f][i][0];
-                        q.P[i * 3 + 1] = cy + corners[f][i][1];
-                        q.P[i * 3 + 2] = cz + corners[f][i][2];
-                        q.U[i] = r[0] + fu[i] * r[2];
-                        q.V[i] = r[1] + fv[i] * r[3];
-                    }
-                    skinQuads.Add(q);
+                    // 外层全透明面整面跳过 (alpha 剔除的第一层, 省面片)
+                    bool any = false;
+                    int tx0 = Math.Max(0, (int)(r[0] * skinScale)), tx1 = Math.Min(skinImgW, (int)Math.Ceiling((r[0] + r[2]) * skinScale));
+                    int ty0 = Math.Max(0, (int)(r[1] * skinScale)), ty1 = Math.Min(skinImgH, (int)Math.Ceiling((r[1] + r[3]) * skinScale));
+                    for (int ty = ty0; ty < ty1 && !any; ty++)
+                        for (int tx = tx0; tx < tx1; tx++)
+                            if (skinPx[(ty * skinImgW + tx) * 4 + 3] >= 10) { any = true; break; }
+                    if (!any) continue;
                 }
-                else
+                SkinQuad q = new SkinQuad();
+                q.Group = group; q.Cull = overlay; q.Solid = solid; // 明暗渲染时按法线实时算
+                q.Nx = normals[f][0]; q.Ny = normals[f][1]; q.Nz = normals[f][2];
+                double[] fu = { 0, 1, 1, 0 }, fv = { 1, 1, 0, 0 };
+                for (int i = 0; i < 4; i++)
                 {
-                    int cols = (int)Math.Round(r[2]), rows = (int)Math.Round(r[3]);
-                    if (cols <= 0 || rows <= 0) continue;
-                    for (int cyy = 0; cyy < rows; cyy++)
-                        for (int cxx = 0; cxx < cols; cxx++)
-                        {
-                            int tx = (int)r[0] + cxx, ty = (int)r[1] + cyy;
-                            if (tx < 0 || tx >= 64 || ty < 0 || ty >= skinImgH) continue;
-                            if (skinPx[(ty * 64 + tx) * 4 + 3] < 10) continue;
-                            double fx0 = (double)cxx / cols, fx1 = (double)(cxx + 1) / cols;
-                            double fb0 = 1.0 - (double)(cyy + 1) / rows, fb1 = 1.0 - (double)cyy / rows;
-                            double[][] cell = new double[4][];
-                            double[][] fr = { new[]{fx0, fb0}, new[]{fx1, fb0}, new[]{fx1, fb1}, new[]{fx0, fb1} };
-                            for (int i = 0; i < 4; i++)
-                            {
-                                cell[i] = new double[3];
-                                for (int a = 0; a < 3; a++)
-                                {
-                                    double bot = corners[f][0][a] + (corners[f][1][a] - corners[f][0][a]) * fr[i][0];
-                                    double top = corners[f][3][a] + (corners[f][2][a] - corners[f][3][a]) * fr[i][0];
-                                    cell[i][a] = bot + (top - bot) * fr[i][1];
-                                }
-                            }
-                            SkinQuad q = new SkinQuad();
-                            q.Group = group; q.Shade = shades[f]; q.Cull = true;
-                            q.Nx = normals[f][0]; q.Ny = normals[f][1]; q.Nz = normals[f][2];
-                            double[] uu = { tx, tx + 1, tx + 1, tx }, vv = { ty + 1, ty + 1, ty, ty };
-                            for (int i = 0; i < 4; i++)
-                            {
-                                q.P[i * 3] = cx + cell[i][0];
-                                q.P[i * 3 + 1] = cy + cell[i][1];
-                                q.P[i * 3 + 2] = cz + cell[i][2];
-                                q.U[i] = uu[i]; q.V[i] = vv[i];
-                            }
-                            skinQuads.Add(q);
-                            // 体素侧面: 向内收 0.45, 侧面取像素中心色, 转侧面看得到厚度
-                            double depth = 0.45;
-                            double[][] back = new double[4][];
-                            for (int i = 0; i < 4; i++)
-                                back[i] = new[] {
-                                    cell[i][0] - normals[f][0] * depth,
-                                    cell[i][1] - normals[f][1] * depth,
-                                    cell[i][2] - normals[f][2] * depth };
-                            for (int e = 0; e < 4; e++)
-                            {
-                                int e2 = (e + 1) % 4;
-                                double[][] side = { cell[e], cell[e2], back[e2], back[e] };
-                                double e1x = side[1][0] - side[0][0], e1y = side[1][1] - side[0][1], e1z = side[1][2] - side[0][2];
-                                double e2x = side[2][0] - side[0][0], e2y = side[2][1] - side[0][1], e2z = side[2][2] - side[0][2];
-                                double snx = e1y * e2z - e1z * e2y, sny = e1z * e2x - e1x * e2z, snz = e1x * e2y - e1y * e2x;
-                                double len = Math.Sqrt(snx * snx + sny * sny + snz * snz);
-                                if (len < 1e-9) continue;
-                                SkinQuad sq = new SkinQuad();
-                                sq.Group = group; sq.Shade = shades[f] * 0.78; sq.Cull = true;
-                                sq.Nx = snx / len; sq.Ny = sny / len; sq.Nz = snz / len;
-                                for (int i = 0; i < 4; i++)
-                                {
-                                    sq.P[i * 3] = cx + side[i][0];
-                                    sq.P[i * 3 + 1] = cy + side[i][1];
-                                    sq.P[i * 3 + 2] = cz + side[i][2];
-                                    sq.U[i] = tx + 0.5; sq.V[i] = ty + 0.5;
-                                }
-                                skinQuads.Add(sq);
-                            }
-                        }
+                    q.P[i * 3] = cx + corners[f][i][0];
+                    q.P[i * 3 + 1] = cy + corners[f][i][1];
+                    q.P[i * 3 + 2] = cz + corners[f][i][2];
+                    q.U[i] = r[0] + fu[i] * r[2];
+                    q.V[i] = r[1] + fv[i] * r[3];
                 }
+                skinQuads.Add(q);
             }
         }
 
@@ -870,21 +834,14 @@ namespace BlockBuddy
             BitmapImage bmp = new BitmapImage();
             bmp.BeginInit(); bmp.CacheOption = BitmapCacheOption.OnLoad;
             bmp.UriSource = new Uri(path); bmp.EndInit(); bmp.Freeze();
-            BitmapSource src = bmp;
-            if (bmp.PixelHeight == 32) src = ConvertLegacy(bmp);
-            // 统一到 64 宽像素数组 (HD 皮肤整数倍缩小, 最近邻保像素)
+            bool wasLegacy = bmp.PixelHeight * 2 == bmp.PixelWidth; // 64x32 及 HD 旧布局 (128x64 等)
+            BitmapSource src = wasLegacy ? ConvertLegacy(bmp) : bmp; // 旧格式转现代布局, 分辨率不降
+            // HD 保留原分辨率采样, 不再统一缩到 64 宽; UV 仍是 64 坐标系, 采样乘 skinScale
             int sw = src.PixelWidth, sh = src.PixelHeight;
-            byte[] raw = new byte[sw * sh * 4];
-            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(raw, sw * 4, 0);
-            skinImgH = Math.Max(32, sh * 64 / Math.Max(1, sw));
-            skinPx = new byte[64 * skinImgH * 4];
-            for (int yy = 0; yy < skinImgH; yy++)
-                for (int xx = 0; xx < 64; xx++)
-                {
-                    int sx = Math.Min(sw - 1, xx * sw / 64), sy = Math.Min(sh - 1, yy * sh / skinImgH);
-                    Array.Copy(raw, (sy * sw + sx) * 4, skinPx, (yy * 64 + xx) * 4, 4);
-                }
-            bool legacy = false; bool wasLegacy = bmp.PixelHeight == 32; // 旧格式已转 64x64, 按现代布局渲染
+            skinImgW = sw; skinImgH = sh; skinScale = sw / 64.0;
+            skinPx = new byte[sw * sh * 4];
+            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(skinPx, sw * 4, 0);
+            bool legacy = false;
             bool slim = DetectSlim(bmp);
             string modelPref = S("skinModel");
             if (modelPref == "slim") slim = true;
@@ -952,27 +909,30 @@ namespace BlockBuddy
             double nowMs = DateTime.Now.TimeOfDay.TotalMilliseconds;
             bool active = animMode == "walk" || dragging || !double.IsNaN(yawTarget) ||
                 (chkAutoRotate != null && chkAutoRotate.IsChecked == true);
-            if (nowMs - lastAnimMs < (active ? 33 : 50)) return; // 活动30fps, 待机20fps, 不跟165Hz空转
+            double elapsed = nowMs - lastAnimMs;
+            if (elapsed < 0) elapsed = 1000; // 跨午夜 TimeOfDay 回绕
+            if (elapsed < (active ? 16 : 33)) return; // 活动60fps, 待机30fps (面片已降到几十个)
             if (win.WindowState == WindowState.Minimized || !skinImage.IsVisible) return;
             lastAnimMs = nowMs;
+            double dt = Math.Min(0.05, Math.Max(0.001, elapsed / 1000.0)); // 动画按真实时间走, 不随帧率变速
             double s = DateTime.Now.TimeOfDay.TotalSeconds;
             bool walk = animMode == "walk";
             double swing = walk ? Math.Sin(s * 7) * 0.75 : Math.Sin(s * 1.6) * 0.05;
             double bob = walk ? Math.Abs(Math.Sin(s * 7)) * 0.25 : 0; // 待机不浮, 脚底贴地
             if (chkAutoRotate == null) chkAutoRotate = F<CheckBox>("ChkAutoRotate");
-            if (chkAutoRotate != null && chkAutoRotate.IsChecked == true) yaw += 0.012;
+            if (chkAutoRotate != null && chkAutoRotate.IsChecked == true) yaw += 0.36 * dt;
             if (!double.IsNaN(yawTarget))
             {
                 double diff = yawTarget - yaw;
                 while (diff > Math.PI) diff -= 2 * Math.PI;
                 while (diff < -Math.PI) diff += 2 * Math.PI;
-                yaw += diff * 0.12;
+                yaw += diff * Math.Min(1, dt * 3.8);
                 if (Math.Abs(diff) < 0.01) { yaw = yawTarget; yawTarget = double.NaN; }
             }
-            squashVel += (-squash * 90 - squashVel * 7) * 0.033;
-            squash += squashVel * 0.033;
-            if (Math.Abs(squash) > 0.22) squash = Math.Sign(squash) * 0.22;
-            double breathe = walk ? 0 : Math.Sin(s * 1.6) * 0.006;
+            squashVel += (-squash * 90 - squashVel * 7) * dt;
+            squash += squashVel * dt;
+            if (Math.Abs(squash) > 0.12) squash = Math.Sign(squash) * 0.12; // 挤压幅度收小
+            double breathe = walk ? 0 : Math.Sin(s * 1.6) * 0.004;
             double headYaw = walk ? 0 : Math.Sin(s * 0.7) * 0.22;
             double capeAngle = (walk ? 14 + Math.Sin(s * 7) * 5 : 5 + Math.Sin(s * 1.6) * 2) * Math.PI / 180;
             RenderCharacter(swing, bob, breathe, headYaw, capeAngle);
@@ -981,32 +941,74 @@ namespace BlockBuddy
         void RenderCharacter(double swing, double bob, double breathe, double headYaw, double capeAngle)
         {
             Stopwatch sw = Stopwatch.StartNew();
-            Array.Clear(framePx, 0, framePx.Length);
-            for (int i = 0; i < depthBuf.Length; i++) depthBuf[i] = -1e9f;
+            // 只清上一帧脏区 (超采样坐标); 区外恒为零, 不整图清 (帧率优化)
+            if (prevMaxX >= 0)
+                for (int yy = prevMinY; yy <= prevMaxY; yy++)
+                {
+                    Array.Clear(ssPx, yy * SSW + prevMinX, prevMaxX - prevMinX + 1);
+                    for (int xx = prevMinX; xx <= prevMaxX; xx++) ssDepth[yy * SSW + xx] = -1e9f;
+                }
             double sxScale = 1 - squash * 0.55 + breathe, syScale = 1 + squash;
             double cosYaw = Math.Cos(yaw), sinYaw = Math.Sin(yaw);
             double cosPitch = Math.Cos(pitch), sinPitch = Math.Sin(pitch);
             double[] groupAngle = { 0, headYaw, swing, -swing, -swing, swing, capeAngle };
+            // 枢轴按原版模型: 头 y=24 颈部, 手臂 (±5,22) 肩部 (经典/纤细同枢轴,
+            // 只是盒宽 4/3 不同, 内侧都贴躯干 ±4), 腿 (±2,12) 髋部, 披风 (0,23)
             double[][] pivot = {
-                new[]{0.0,0,0}, new[]{0.0,24,0}, new[]{-6.0,22,0}, new[]{6.0,22,0},
+                new[]{0.0,0,0}, new[]{0.0,24,0}, new[]{-5.0,22,0}, new[]{5.0,22,0},
                 new[]{-2.0,12,0}, new[]{2.0,12,0}, new[]{0.0,23,-2.6} };
-            // 手臂枢轴 x 随经典/纤细略变, 用固定 ±6 近似摆动轴不影响外观
-            double k = RW / 384.0;
-            double focal = 520 * k, cx = RW / 2.0, cy = RH - 200 * k; // 脚底落在草地上, 比例不拉长
-            double[] vx = new double[4], vy = new double[4], vz = new double[4];
-            int curMinX = RW, curMinY = RH, curMaxX = -1, curMaxY = -1;
+            double k = SSW / 384.0; // 超采样空间投影, 降采样后与原构图一致
+            double focal = 520 * k, cx = SSW / 2.0, cy = SSH - 200 * k; // 脚底落在草地上, 比例不拉长
+            double[] vx = new double[4], vy = new double[4], vw = new double[4];
+            int curMinX = SSW, curMinY = SSH, curMaxX = -1, curMaxY = -1;
+            // 软阴影: 脚底椭圆, 随 bob 变淡变小, 随 squash 变宽; 先画, 人物盖在上面
+            {
+                double gty = -16 * cosPitch, gtz = -16 * sinPitch; // 地面点 (0,0,0) 偏移 -16 后
+                double gDenom = camDist - gtz;
+                double shCx = cx, shCy = cy - gty * focal / gDenom;
+                double shRx = 7.5 * focal / gDenom * sxScale * Math.Max(0.72, 1 - bob * 0.35);
+                double shRy = shRx * 0.30;
+                double shA = 100 * Math.Max(0.45, 1 - bob * 0.8);
+                int sx0 = Math.Max(0, (int)Math.Floor(shCx - shRx)), sx1 = Math.Min(SSW - 1, (int)Math.Ceiling(shCx + shRx));
+                int sy0 = Math.Max(0, (int)Math.Floor(shCy - shRy)), sy1 = Math.Min(SSH - 1, (int)Math.Ceiling(shCy + shRy));
+                for (int yy = sy0; yy <= sy1; yy++)
+                    for (int xx = sx0; xx <= sx1; xx++)
+                    {
+                        double dx = (xx + 0.5 - shCx) / shRx, dy = (yy + 0.5 - shCy) / shRy;
+                        double d2 = dx * dx + dy * dy;
+                        if (d2 >= 1) continue;
+                        double fall = 1 - d2;
+                        int a = (int)(shA * fall);
+                        if (a <= 0) continue;
+                        int idx = yy * SSW + xx, dst = ssPx[idx], da = (dst >> 24) & 255;
+                        int oa = a + da * (255 - a) / 255;
+                        if (oa <= 0) continue;
+                        int orr = (18 * a + ((dst >> 16) & 255) * da * (255 - a) / 255) / oa;
+                        int og = (26 * a + ((dst >> 8) & 255) * da * (255 - a) / 255) / oa;
+                        int ob = (18 * a + (dst & 255) * da * (255 - a) / 255) / oa;
+                        ssPx[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
+                    }
+                if (sx1 >= sx0 && sy1 >= sy0)
+                {
+                    curMinX = Math.Min(curMinX, sx0); curMaxX = Math.Max(curMaxX, sx1);
+                    curMinY = Math.Min(curMinY, sy0); curMaxY = Math.Max(curMaxY, sy1);
+                }
+            }
             foreach (SkinQuad q in skinQuads)
             {
                 double ang = groupAngle[q.Group];
                 double cosA = Math.Cos(ang), sinA = Math.Sin(ang);
                 double[] pv = pivot[q.Group];
-                // 法线变换 (只判朝向): 组旋转 -> yaw -> pitch
+                // 法线变换: 组旋转 -> yaw -> pitch (与顶点同一套, 光照随转身变化)
                 double nx = q.Nx, ny = q.Ny, nz = q.Nz;
                 if (q.Group == 1) { double t = nx * cosA + nz * sinA; nz = -nx * sinA + nz * cosA; nx = t; }
                 else if (q.Group >= 2) { double t = ny * cosA - nz * sinA; nz = ny * sinA + nz * cosA; ny = t; }
                 { double t = nx * cosYaw + nz * sinYaw; nz = -nx * sinYaw + nz * cosYaw; nx = t; }
                 { double t = ny * cosPitch - nz * sinPitch; nz = ny * sinPitch + nz * cosPitch; ny = t; }
-                if (q.Cull && nz <= 0.02) continue;
+                if (q.Cull && nz <= 0) continue;
+                // 法线光照: 光源固定在观察空间左上前方, 环境光下限 0.66
+                double diff = Math.Max(0, nx * -0.35 + ny * 0.65 + nz * 0.67);
+                double shade = Math.Min(1.06, 0.66 + 0.46 * diff);
                 bool behind = false;
                 for (int i = 0; i < 4; i++)
                 {
@@ -1033,7 +1035,7 @@ namespace BlockBuddy
                     if (denom < 6) { behind = true; break; }
                     vx[i] = cx + tx * focal / denom;
                     vy[i] = cy - ty * focal / denom;
-                    vz[i] = tz;
+                    vw[i] = 1.0 / denom; // 透视校正与深度都用它
                 }
                 if (behind) continue;
                 for (int i = 0; i < 4; i++)
@@ -1043,55 +1045,74 @@ namespace BlockBuddy
                     if (vy[i] < curMinY) curMinY = (int)Math.Floor(vy[i]);
                     if (vy[i] > curMaxY) curMaxY = (int)Math.Ceiling(vy[i]);
                 }
-                RasterTri(q, 0, 1, 2, vx, vy, vz);
-                RasterTri(q, 0, 2, 3, vx, vy, vz);
+                RasterTri(q, 0, 1, 2, vx, vy, vw, shade);
+                RasterTri(q, 0, 2, 3, vx, vy, vw, shade);
             }
-            // 只把人物所在区域交给 WPF 合成, 不整图上传
-            int dMinX = Math.Max(0, Math.Min(curMinX, prevMaxX >= 0 ? prevMinX : curMinX));
-            int dMinY = Math.Max(0, Math.Min(curMinY, prevMaxY >= 0 ? prevMinY : curMinY));
-            int dMaxX = Math.Min(RW - 1, Math.Max(curMaxX, prevMaxX));
-            int dMaxY = Math.Min(RH - 1, Math.Max(curMaxY, prevMaxY));
-            if (dMaxX >= dMinX && dMaxY >= dMinY)
-                skinBmp.WritePixels(new Int32Rect(dMinX, dMinY, dMaxX - dMinX + 1, dMaxY - dMinY + 1),
-                    framePx, RW * 4, dMinY * RW + dMinX);
+            curMinX = Math.Max(0, curMinX); curMinY = Math.Max(0, curMinY);
+            curMaxX = Math.Min(SSW - 1, curMaxX); curMaxY = Math.Min(SSH - 1, curMaxY);
+            // 2x 盒式降采样到输出缓冲 (alpha 加权, 边缘不发黑边), 只处理脏区并集
+            int uMinX = Math.Min(curMinX, prevMaxX >= 0 ? prevMinX : curMinX);
+            int uMinY = Math.Min(curMinY, prevMaxY >= 0 ? prevMinY : curMinY);
+            int uMaxX = Math.Max(curMaxX, prevMaxX), uMaxY = Math.Max(curMaxY, prevMaxY);
+            if (uMaxX >= uMinX && uMaxY >= uMinY)
+            {
+                int ox0 = uMinX / SS, oy0 = uMinY / SS, ox1 = uMaxX / SS, oy1 = uMaxY / SS;
+                for (int oy = oy0; oy <= oy1; oy++)
+                    for (int ox = ox0; ox <= ox1; ox++)
+                    {
+                        int sa = 0, sr = 0, sg = 0, sb = 0;
+                        for (int dy = 0; dy < SS; dy++)
+                            for (int dx = 0; dx < SS; dx++)
+                            {
+                                int p = ssPx[(oy * SS + dy) * SSW + ox * SS + dx];
+                                int a = (p >> 24) & 255;
+                                sa += a; sr += ((p >> 16) & 255) * a; sg += ((p >> 8) & 255) * a; sb += (p & 255) * a;
+                            }
+                        framePx[oy * RW + ox] = sa <= 0 ? 0
+                            : ((sa / (SS * SS)) << 24) | ((sr / sa) << 16) | ((sg / sa) << 8) | (sb / sa);
+                    }
+                skinBmp.WritePixels(new Int32Rect(ox0, oy0, ox1 - ox0 + 1, oy1 - oy0 + 1),
+                    framePx, RW * 4, oy0 * RW + ox0);
+            }
             prevMinX = curMinX; prevMinY = curMinY; prevMaxX = curMaxX; prevMaxY = curMaxY;
             sw.Stop();
             frameMsAvg = frameMsAvg == 0 ? sw.Elapsed.TotalMilliseconds
                 : frameMsAvg * 0.9 + sw.Elapsed.TotalMilliseconds * 0.1;
         }
 
-        void RasterTri(SkinQuad q, int i0, int i1, int i2, double[] vx, double[] vy, double[] vz)
+        void RasterTri(SkinQuad q, int i0, int i1, int i2, double[] vx, double[] vy, double[] vw, double shade)
         {
             double x0 = vx[i0], y0 = vy[i0], x1 = vx[i1], y1 = vy[i1], x2 = vx[i2], y2 = vy[i2];
             double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
             if (Math.Abs(area) < 1e-9) return;
             int minX = Math.Max(0, (int)Math.Floor(Math.Min(x0, Math.Min(x1, x2))));
-            int maxX = Math.Min(RW - 1, (int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))));
+            int maxX = Math.Min(SSW - 1, (int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))));
             int minY = Math.Max(0, (int)Math.Floor(Math.Min(y0, Math.Min(y1, y2))));
-            int maxY = Math.Min(RH - 1, (int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))));
-            double u0 = q.U[i0], u1 = q.U[i1], u2 = q.U[i2];
-            double v0 = q.V[i0], v1 = q.V[i1], v2 = q.V[i2];
-            double z0 = vz[i0], z1 = vz[i1], z2 = vz[i2];
-            // 重心坐标增量递推, 内循环不做除法
+            int maxY = Math.Min(SSH - 1, (int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))));
+            // 透视校正: 屏幕空间线性插值 u/w、v/w、1/w, 逐像素相除还原 UV,
+            // 侧面贴图不再仿射拉伸扭曲; 1/w 同时作深度 (越大越近)
+            double w0v = vw[i0], w1v = vw[i1], w2v = vw[i2];
+            double uow0 = q.U[i0] * w0v, uow1 = q.U[i1] * w1v, uow2 = q.U[i2] * w2v;
+            double vow0 = q.V[i0] * w0v, vow1 = q.V[i1] * w1v, vow2 = q.V[i2] * w2v;
             double dw0x = (y1 - y2) / area, dw0y = (x2 - x1) / area;
             double dw1x = (y2 - y0) / area, dw1y = (x0 - x2) / area;
-            double dux = dw0x * (u0 - u2) + dw1x * (u1 - u2);
-            double dvx = dw0x * (v0 - v2) + dw1x * (v1 - v2);
-            double dzx = dw0x * (z0 - z2) + dw1x * (z1 - z2);
+            double duowx = dw0x * (uow0 - uow2) + dw1x * (uow1 - uow2);
+            double dvowx = dw0x * (vow0 - vow2) + dw1x * (vow1 - vow2);
+            double dinvx = dw0x * (w0v - w2v) + dw1x * (w1v - w2v);
             for (int yy = minY; yy <= maxY; yy++)
             {
                 double px = minX + 0.5, py = yy + 0.5;
                 double w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) / area;
                 double w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) / area;
-                double uu = u2 + w0 * (u0 - u2) + w1 * (u1 - u2);
-                double vv = v2 + w0 * (v0 - v2) + w1 * (v1 - v2);
-                double zz = z2 + w0 * (z0 - z2) + w1 * (z1 - z2);
-                int rowIdx = yy * RW;
-                for (int xx = minX; xx <= maxX; xx++, w0 += dw0x, w1 += dw1x, uu += dux, vv += dvx, zz += dzx)
+                double uow = uow2 + w0 * (uow0 - uow2) + w1 * (uow1 - uow2);
+                double vow = vow2 + w0 * (vow0 - vow2) + w1 * (vow1 - vow2);
+                double inv = w2v + w0 * (w0v - w2v) + w1 * (w1v - w2v);
+                int rowIdx = yy * SSW;
+                for (int xx = minX; xx <= maxX; xx++, w0 += dw0x, w1 += dw1x, uow += duowx, vow += dvowx, inv += dinvx)
                 {
                     if (w0 < -0.001 || w1 < -0.001 || w0 + w1 > 1.001) continue;
                     int idx = rowIdx + xx;
-                    if (zz <= depthBuf[idx] - 0.01) continue;
+                    if (inv <= ssDepth[idx]) continue;
                     int r, g, b, a;
                     if (q.Solid >= 0)
                     {
@@ -1099,58 +1120,61 @@ namespace BlockBuddy
                     }
                     else
                     {
-                        int tx = (int)Math.Floor(uu), ty = (int)Math.Floor(vv);
-                        if (tx < 0) tx = 0; if (tx > 63) tx = 63;
+                        double uu = uow / inv, vv = vow / inv;
+                        int tx = (int)Math.Floor(uu * skinScale), ty = (int)Math.Floor(vv * skinScale);
+                        if (tx < 0) tx = 0; if (tx >= skinImgW) tx = skinImgW - 1;
                         if (ty < 0) ty = 0; if (ty >= skinImgH) ty = skinImgH - 1;
-                        int si = (ty * 64 + tx) * 4;
+                        int si = (ty * skinImgW + tx) * 4;
                         b = skinPx[si]; g = skinPx[si + 1]; r = skinPx[si + 2]; a = skinPx[si + 3];
-                        if (a < 10) continue;
+                        if (a < 10) continue; // 外层整盒的透明像素在此剔除, 不写深度
                     }
-                    r = Math.Min(255, (int)(r * q.Shade));
-                    g = Math.Min(255, (int)(g * q.Shade));
-                    b = Math.Min(255, (int)(b * q.Shade));
+                    r = Math.Min(255, (int)(r * shade));
+                    g = Math.Min(255, (int)(g * shade));
+                    b = Math.Min(255, (int)(b * shade));
                     if (a >= 250)
                     {
-                        framePx[idx] = (255 << 24) | (r << 16) | (g << 8) | b;
+                        ssPx[idx] = (255 << 24) | (r << 16) | (g << 8) | b;
                     }
                     else
                     {
-                        int dst = framePx[idx];
+                        int dst = ssPx[idx];
                         int da = (dst >> 24) & 255;
                         int oa = a + da * (255 - a) / 255;
                         if (oa <= 0) continue;
                         int orr = (r * a + ((dst >> 16) & 255) * da * (255 - a) / 255) / oa;
                         int og = (g * a + ((dst >> 8) & 255) * da * (255 - a) / 255) / oa;
                         int ob = (b * a + (dst & 255) * da * (255 - a) / 255) / oa;
-                        framePx[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
+                        ssPx[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
                     }
-                    if (a > 128) depthBuf[idx] = (float)zz;
+                    if (a > 128) ssDepth[idx] = (float)inv;
                 }
             }
         }
         bool DetectSlim(BitmapSource bmp)
         {
-            // 纤细手臂 UV 只用 3 宽, 右臂展开图最右两列 (54-55,20-31) 为透明
+            // 纤细手臂 UV 只用 3 宽, 右臂展开图最右两列 (54-55,20-31) 为透明; HD 按倍数缩放查
             try
             {
-                if (bmp.PixelWidth != 64) return false;
-                int h = bmp.PixelHeight;
-                byte[] px = new byte[64 * h * 4];
-                new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0).CopyPixels(px, 64 * 4, 0);
-                for (int y = 20; y < 32 && y < h; y++)
-                    for (int x = 54; x < 56; x++)
-                        if (px[(y * 64 + x) * 4 + 3] > 10) return false;
+                int w = bmp.PixelWidth, h = bmp.PixelHeight;
+                if (w < 64 || w % 64 != 0 || h * 2 == w) return false;
+                int s = w / 64;
+                byte[] px = new byte[w * h * 4];
+                new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0).CopyPixels(px, w * 4, 0);
+                for (int y = 20 * s; y < 32 * s && y < h; y++)
+                    for (int x = 54 * s; x < 56 * s; x++)
+                        if (px[(y * w + x) * 4 + 3] > 10) return false;
                 return true;
             }
             catch { return false; }
         }
-        // 64x32 旧格式 -> 64x64: 左肢镜像右肢, 外层复制基础层
+        // 旧格式 (64x32, HD 为整数倍如 128x64) -> 现代布局: 左肢镜像右肢, 外层复制基础层
         BitmapSource ConvertLegacy(BitmapSource src)
         {
-            int W = 64, H = 64;
+            int W = src.PixelWidth, H = W;
+            int s = Math.Max(1, W / 64);
             byte[] px = new byte[W * H * 4];
-            byte[] old = new byte[64 * 32 * 4];
-            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(old, 64 * 4, 0);
+            byte[] old = new byte[W * (H / 2) * 4];
+            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(old, W * 4, 0);
             Array.Copy(old, px, old.Length);
             // 面矩形: top,bottom,right,front,left,back (u,v,w,d,h)
             Func<double, double, double, double, double, int[][]> faces =
@@ -1169,8 +1193,8 @@ namespace BlockBuddy
                 for (int y = 0; y < sr[3]; y++)
                     for (int x = 0; x < sr[2]; x++)
                     {
-                        int si = ((sr[1] + y) * 64 + sr[0] + x) * 4;
-                        int di = ((dr[1] + y) * 64 + dr[0] + (dr[2] - 1 - x)) * 4;
+                        int si = ((sr[1] + y) * W + sr[0] + x) * 4;
+                        int di = ((dr[1] + y) * W + dr[0] + (dr[2] - 1 - x)) * 4;
                         Array.Copy(px, si, px, di, 4);
                     }
             };
@@ -1180,21 +1204,21 @@ namespace BlockBuddy
                 copyFlip(sf[2], df[4]); copyFlip(sf[4], df[2]);
                 copyFlip(sf[3], df[3]); copyFlip(sf[5], df[5]);
             };
-            mirrorLimb(faces(4, 16, 4, 4, 12), faces(16, 48, 4, 4, 12));   // 左腿
-            mirrorLimb(faces(40, 16, 4, 4, 12), faces(32, 48, 4, 4, 12)); // 左臂
+            mirrorLimb(faces(4*s, 16*s, 4*s, 4*s, 12*s), faces(16*s, 48*s, 4*s, 4*s, 12*s));   // 左腿
+            mirrorLimb(faces(40*s, 16*s, 4*s, 4*s, 12*s), faces(32*s, 48*s, 4*s, 4*s, 12*s)); // 左臂
             // 外层: 衣服/袖子/裤子复制对应基础层 (帽子旧格式已有)
             Action<int, int, int, int> copyRegion = delegate(int sx, int sy, int dx, int dy)
             {
-                for (int y = 0; y < 16; y++)
-                    Array.Copy(px, ((sy + y) * 64 + sx) * 4, px, ((dy + y) * 64 + dx) * 4, 16 * 4);
+                for (int y = 0; y < 16 * s; y++)
+                    Array.Copy(px, ((sy + y) * W + sx) * 4, px, ((dy + y) * W + dx) * 4, 16 * s * 4);
             };
-            copyRegion(16, 16, 16, 32); // 身体->衣服 (宽24, 下行补)
-            for (int y = 0; y < 16; y++)
-                Array.Copy(px, ((16 + y) * 64 + 32) * 4, px, ((32 + y) * 64 + 32) * 4, 8 * 4);
-            copyRegion(40, 16, 40, 32); // 右臂->右袖
-            copyRegion(4, 16, 4, 32);   // 右腿->右裤
-            copyRegion(32, 48, 48, 48); // 左臂->左袖
-            copyRegion(16, 48, 0, 48);  // 左腿->左裤
+            copyRegion(16*s, 16*s, 16*s, 32*s); // 身体->衣服 (宽24, 下行补)
+            for (int y = 0; y < 16 * s; y++)
+                Array.Copy(px, ((16*s + y) * W + 32*s) * 4, px, ((32*s + y) * W + 32*s) * 4, 8 * s * 4);
+            copyRegion(40*s, 16*s, 40*s, 32*s); // 右臂->右袖
+            copyRegion(4*s, 16*s, 4*s, 32*s);   // 右腿->右裤
+            copyRegion(32*s, 48*s, 48*s, 48*s); // 左臂->左袖
+            copyRegion(16*s, 48*s, 0, 48*s);    // 左腿->左裤
             WriteableBitmap wb = new WriteableBitmap(W, H, 96, 96, PixelFormats.Bgra32, null);
             wb.WritePixels(new Int32Rect(0, 0, W, H), px, W * 4, 0);
             wb.Freeze();
@@ -1580,6 +1604,11 @@ namespace BlockBuddy
                 {
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8791/api/stop");
                     req.Method = "POST"; req.Timeout = 5000; req.ContentLength = 0;
+                    // 面板鉴权 token: server.js 启动时写 runtime/panel-token.txt, 停止按钮带上
+                    try {
+                        string tokFile = Path.Combine(runtimeDir, "panel-token.txt");
+                        if (File.Exists(tokFile)) req.Headers["X-BlockBuddy-Token"] = File.ReadAllText(tokFile).Trim();
+                    } catch { }
                     req.GetResponse().Close();
                 }
                 catch { }
@@ -1740,25 +1769,87 @@ namespace BlockBuddy
             public string Cat, Source, Title, Body, Meta, RefKey;
             public int Index;
             public bool Locked; // 基础生存默认知识: 界面锁定不可删改
+            // 列表模板绑定用(虚拟化回收, 不再手工逐条建控件)
+            static string Short(string s, int n)
+            {
+                s = (s ?? "").Replace("\r", " ").Replace("\n", " ");
+                return s.Length <= n ? s : s.Substring(0, n) + "…";
+            }
+            public string DispTitle { get { return !string.IsNullOrEmpty(Title) ? Title : Short(Body, 34); } }
+            public string DispBody { get { return Short(Body, 90); } }
+            public string DispMeta { get { return Meta ?? ""; } }
+            public Visibility BodyVis { get { return !string.IsNullOrEmpty(Body) && !string.IsNullOrEmpty(Title) ? Visibility.Visible : Visibility.Collapsed; } }
+            public Visibility MetaVis { get { return !string.IsNullOrEmpty(Meta) ? Visibility.Visible : Visibility.Collapsed; } }
         }
         string memCat = "players";
         List<MemEntry> memEntries = new List<MemEntry>();
         Dictionary<string, object> memDoc, knowDoc;
+        // 卡顿修复缓存: 默认知识只读一次(key集合查HashSet), memory/knowledge按mtime+大小判变化不重读
+        Dictionary<string, object> bundledDoc;
+        HashSet<string> bundledKeys;
+        string bundledStamp = "", memStamp = "", knowStamp = "";
+        bool memLoading = false, memListWired = false;
+        int memGen = 0;
+        string memMsgBase = "";
+        System.Collections.ObjectModel.ObservableCollection<MemEntry> memShown =
+            new System.Collections.ObjectModel.ObservableCollection<MemEntry>();
 
         string MemFile() { return Path.Combine(S("coreDir"), "memory.json"); }
         string KnowFile() { return Path.Combine(S("coreDir"), "knowledge.json"); }
         // 基础生存默认知识随软件自带(appDir/core/knowledge.json, source=default), 记忆栏必显且锁定
+        string BundledFile() { return Path.Combine(appDir, "core", "knowledge.json"); }
+        // 文件指纹: 路径+大小+mtime, 没变就不重读重解析
+        string FileStamp(string file)
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(file);
+                return fi.Exists ? file + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks : file + "|none";
+            }
+            catch { return file + "|err"; }
+        }
+        void SetBundled(Dictionary<string, object> doc, string stamp)
+        {
+            bundledDoc = doc ?? new Dictionary<string, object>();
+            bundledStamp = stamp;
+            bundledKeys = new HashSet<string>();
+            foreach (KeyValuePair<string, object> kv in bundledDoc)
+            {
+                Dictionary<string, object> o = kv.Value as Dictionary<string, object>;
+                if (o != null && (DStr(o, "source") == "default" || DStr(o, "locked").ToLowerInvariant() == "true"))
+                    bundledKeys.Add(kv.Key);
+            }
+        }
+        void EnsureBundled()
+        {
+            if (bundledDoc == null) SetBundled(ReadJsonDoc(BundledFile()), FileStamp(BundledFile()));
+        }
         Dictionary<string, object> BundledKnowDoc()
         {
-            return ReadJsonDoc(Path.Combine(appDir, "core", "knowledge.json"));
+            EnsureBundled();
+            return new Dictionary<string, object>(bundledDoc); // 副本, 调用方合并改动不污染缓存
         }
         bool IsDefaultKnowledge(string key)
         {
-            Dictionary<string, object> b = BundledKnowDoc();
-            object v;
-            if (key == null || !b.TryGetValue(key, out v)) return false;
-            Dictionary<string, object> o = v as Dictionary<string, object>;
-            return o != null && (DStr(o, "source") == "default" || DStr(o, "locked").ToLowerInvariant() == "true");
+            if (string.IsNullOrEmpty(key)) return false;
+            EnsureBundled();
+            return bundledKeys.Contains(key); // 只查集合, 不再每次读盘解析
+        }
+        bool MemCacheHit()
+        {
+            return memDoc != null && knowDoc != null && bundledDoc != null
+                && memStamp == FileStamp(MemFile()) && knowStamp == FileStamp(KnowFile())
+                && bundledStamp == FileStamp(BundledFile());
+        }
+        // 增删改前确保数据已在内存(后台加载没完就同步补读, 免得拿空数据覆盖文件); 不渲染不清编辑框
+        void EnsureMemLoadedSync()
+        {
+            if (MemCacheHit()) return;
+            memGen++; memLoading = false; // 作废在途后台加载
+            memDoc = ReadJsonDoc(MemFile()); memStamp = FileStamp(MemFile());
+            knowDoc = ReadJsonDoc(KnowFile()); knowStamp = FileStamp(KnowFile());
+            if (bundledDoc == null || bundledStamp != FileStamp(BundledFile()))
+                SetBundled(ReadJsonDoc(BundledFile()), FileStamp(BundledFile()));
         }
         Dictionary<string, object> ReadJsonDoc(string file)
         {
@@ -1782,6 +1873,9 @@ namespace BlockBuddy
             catch { }
             JavaScriptSerializer js = new JavaScriptSerializer();
             File.WriteAllText(file, js.Serialize(doc), new UTF8Encoding(false));
+            // 自己写的文件内存里就是最新版, 更新指纹免得刷新时重读
+            if (file == MemFile()) memStamp = FileStamp(file);
+            else if (file == KnowFile()) knowStamp = FileStamp(file);
         }
         ArrayList DocArr(Dictionary<string, object> doc, string key)
         {
@@ -1805,6 +1899,66 @@ namespace BlockBuddy
         {
             s = (s ?? "").Replace("\r", " ").Replace("\n", " ");
             return s.Length <= n ? s : s.Substring(0, n) + "…";
+        }
+
+        ArrayList PeekArr(Dictionary<string, object> doc, string key)
+        {
+            object v;
+            return doc != null && doc.TryGetValue(key, out v) ? v as ArrayList : null;
+        }
+        int DictCount(ArrayList a)
+        {
+            int n = 0;
+            if (a != null) foreach (object o in a) if (o is Dictionary<string, object>) n++;
+            return n;
+        }
+        // 分类计数只数个数, 不构建条目(与BuildMemEntries同口径)
+        int CountMemEntries(string cat)
+        {
+            if (memDoc == null || knowDoc == null) return 0;
+            if (cat == "players")
+            {
+                HashSet<string> noted = new HashSet<string>();
+                int n = 0;
+                ArrayList notes = PeekArr(memDoc, "playerNotes");
+                if (notes != null) foreach (object o in notes)
+                {
+                    Dictionary<string, object> d = o as Dictionary<string, object>;
+                    if (d != null) { n++; noted.Add(DStr(d, "name")); }
+                }
+                ArrayList known = PeekArr(memDoc, "knownPlayers");
+                if (known != null) foreach (object o in known)
+                {
+                    string name = o == null ? "" : o.ToString();
+                    if (name != "" && !noted.Contains(name)) n++;
+                }
+                return n;
+            }
+            if (cat == "places")
+            {
+                bool hasMark = false, hasHome = false;
+                ArrayList places = PeekArr(memDoc, "places");
+                if (places != null) foreach (object o in places)
+                {
+                    Dictionary<string, object> d = o as Dictionary<string, object>;
+                    if (d == null) continue;
+                    if (DStr(d, "name") == "标记地点") hasMark = true;
+                    if (DStr(d, "name") == "家") hasHome = true;
+                }
+                int n = DictCount(places) + DictCount(PeekArr(memDoc, "routes"));
+                object mv;
+                if (!hasMark && memDoc.TryGetValue("markedLocation", out mv) && mv is Dictionary<string, object>) n++;
+                if (!hasHome && BS("homeX") != "" && BS("homeZ") != "") n++;
+                return n;
+            }
+            if (cat == "knowledge")
+            {
+                EnsureBundled();
+                HashSet<string> merged = new HashSet<string>(bundledDoc.Keys);
+                foreach (string k in knowDoc.Keys) if (!IsDefaultKnowledge(k)) merged.Add(k);
+                return merged.Count + DictCount(PeekArr(memDoc, "taught"));
+            }
+            return DictCount(PeekArr(memDoc, cat)); // lessons / plans
         }
 
         List<MemEntry> BuildMemEntries(string cat)
@@ -1927,59 +2081,92 @@ namespace BlockBuddy
         void SwitchMemCat(string cat)
         {
             memCat = cat;
-            RefreshMemory();
+            RefreshMemory(); // 数据已缓存时只渲染当前分类, 不重读文件
         }
-        void RefreshMemory()
+        void UpdateMemCatHeader()
         {
-            memDoc = ReadJsonDoc(MemFile());
-            knowDoc = ReadJsonDoc(KnowFile());
             string[] cats = { "players", "places", "lessons", "plans", "knowledge" };
             string[] btns = { "MemCatPlayers", "MemCatPlaces", "MemCatLessons", "MemCatPlans", "MemCatKnowledge" };
             string[] cnts = { "MemCntPlayers", "MemCntPlaces", "MemCntLessons", "MemCntPlans", "MemCntKnowledge" };
+            bool loaded = memDoc != null && knowDoc != null;
             for (int i = 0; i < cats.Length; i++)
             {
                 F<Button>(btns[i]).Tag = cats[i] == memCat ? "on" : "";
                 F<Button>(btns[i]).FontWeight = cats[i] == memCat ? FontWeights.Bold : FontWeights.Normal;
-                F<TextBlock>(cnts[i]).Text = BuildMemEntries(cats[i]).Count.ToString();
+                F<TextBlock>(cnts[i]).Text = loaded ? CountMemEntries(cats[i]).ToString() : "·";
             }
             string[] meta = MemCatMeta(memCat);
             F<TextBlock>("MemCatTitle").Text = meta[0];
             F<TextBlock>("MemCatHint").Text = meta[1];
             F<TextBlock>("MemTitleLbl").Text = meta[2];
             F<TextBlock>("MemBodyLbl").Text = meta[3];
-            memEntries = BuildMemEntries(memCat);
+        }
+        // 列表虚拟化+数据模板(只接一次): 先显示100条, 滚到底再续100条
+        void EnsureMemList()
+        {
+            if (memListWired) return;
+            memListWired = true;
             ListBox lb = F<ListBox>("MemList");
-            lb.Items.Clear();
-            foreach (MemEntry e in memEntries)
-            {
-                StackPanel sp = new StackPanel();
-                TextBlock t = new TextBlock();
-                t.Text = e.Title != "" ? e.Title : Trunc(e.Body, 34);
-                t.FontSize = 13.5; t.FontWeight = FontWeights.Bold;
-                t.Foreground = new SolidColorBrush(Color.FromRgb(0x2F, 0x33, 0x2A));
-                t.TextTrimming = TextTrimming.CharacterEllipsis;
-                sp.Children.Add(t);
-                if (e.Body != "" && e.Title != "")
+            VirtualizingStackPanel.SetIsVirtualizing(lb, true);
+            VirtualizingStackPanel.SetVirtualizationMode(lb, VirtualizationMode.Recycling);
+            ScrollViewer.SetCanContentScroll(lb, true);
+            FrameworkElementFactory sp = new FrameworkElementFactory(typeof(StackPanel));
+            FrameworkElementFactory t = new FrameworkElementFactory(typeof(TextBlock));
+            t.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispTitle"));
+            t.SetValue(TextBlock.FontSizeProperty, 13.5);
+            t.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
+            t.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(Color.FromRgb(0x2F, 0x33, 0x2A)));
+            t.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+            sp.AppendChild(t);
+            FrameworkElementFactory b = new FrameworkElementFactory(typeof(TextBlock));
+            b.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispBody"));
+            b.SetBinding(UIElement.VisibilityProperty, new System.Windows.Data.Binding("BodyVis"));
+            b.SetValue(TextBlock.FontSizeProperty, 12.5);
+            b.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(Color.FromRgb(0x5B, 0x5E, 0x53)));
+            b.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            b.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+            sp.AppendChild(b);
+            FrameworkElementFactory m = new FrameworkElementFactory(typeof(TextBlock));
+            m.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("DispMeta"));
+            m.SetBinding(UIElement.VisibilityProperty, new System.Windows.Data.Binding("MetaVis"));
+            m.SetValue(TextBlock.FontSizeProperty, 11.5);
+            m.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(Color.FromRgb(0x8A, 0x8D, 0x7E)));
+            m.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+            sp.AppendChild(m);
+            DataTemplate dt = new DataTemplate();
+            dt.VisualTree = sp;
+            lb.ItemTemplate = dt;
+            lb.ItemsSource = memShown;
+            lb.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(
+                delegate(object s, ScrollChangedEventArgs e)
                 {
-                    TextBlock b = new TextBlock();
-                    b.Text = Trunc(e.Body, 90);
-                    b.FontSize = 12.5; b.Foreground = new SolidColorBrush(Color.FromRgb(0x5B, 0x5E, 0x53));
-                    b.TextWrapping = TextWrapping.Wrap; b.Margin = new Thickness(0, 3, 0, 0);
-                    sp.Children.Add(b);
-                }
-                if (e.Meta != "")
-                {
-                    TextBlock m = new TextBlock();
-                    m.Text = e.Meta; m.FontSize = 11.5;
-                    m.Foreground = new SolidColorBrush(Color.FromRgb(0x8A, 0x8D, 0x7E));
-                    m.Margin = new Thickness(0, 3, 0, 0);
-                    sp.Children.Add(m);
-                }
-                ListBoxItem item = new ListBoxItem();
-                item.Content = sp;
-                item.Tag = e;
-                lb.Items.Add(item);
-            }
+                    if (memShown.Count >= memEntries.Count) return;
+                    if (e.ExtentHeight > 0 && e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 60)
+                        ShowMoreMem();
+                }));
+        }
+        void ShowMoreMem()
+        {
+            int target = Math.Min(memEntries.Count, memShown.Count + 100);
+            for (int i = memShown.Count; i < target; i++) memShown.Add(memEntries[i]);
+            ApplyMemMsg();
+        }
+        void ApplyMemMsg()
+        {
+            string s = memMsgBase;
+            if (!memLoading && memEntries.Count > memShown.Count)
+                s += (s != "" ? "；" : "") + "共" + memEntries.Count + "条，先显示" + memShown.Count + "条，往下滚继续加载";
+            F<TextBlock>("MemMsg").Text = s;
+        }
+        // 只渲染: 计数不构建 + 当前分类构建一次 + 列表上限100条续载, 不读文件
+        void RenderMemory()
+        {
+            EnsureMemList();
+            UpdateMemCatHeader();
+            memEntries = BuildMemEntries(memCat);
+            memShown.Clear();
+            int show = Math.Min(100, memEntries.Count);
+            for (int i = 0; i < show; i++) memShown.Add(memEntries[i]);
             F<TextBlock>("MemEmpty").Visibility = memEntries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             F<TextBox>("MemTitle").Text = "";
             F<TextBox>("MemBody").Text = "";
@@ -1987,13 +2174,39 @@ namespace BlockBuddy
             F<TextBox>("MemBody").IsReadOnly = false;
             F<Button>("BtnMemSave").IsEnabled = true;
             F<Button>("BtnMemDelete").IsEnabled = true;
-            bool running = BotRunning();
-            F<TextBlock>("MemMsg").Text = running ? "机器人运行中，改动可能被它覆盖，建议停下再改" : "";
+            memMsgBase = BotRunning() ? "机器人运行中，改动可能被它覆盖，建议停下再改" : "";
+            ApplyMemMsg();
         }
+        void RefreshMemory()
+        {
+            UpdateMemCatHeader(); // 先响应点击, 标题/分类立刻切换
+            if (MemCacheHit()) { RenderMemory(); return; } // 文件没变: 不重读, 直接渲染
+            if (memLoading) { memMsgBase = "加载中…"; ApplyMemMsg(); return; }
+            memLoading = true;
+            int gen = ++memGen;
+            string mf = MemFile(), kf = KnowFile(), bf = BundledFile();
+            string ms = FileStamp(mf), ks = FileStamp(kf), bs = FileStamp(bf);
+            memMsgBase = "加载中…"; ApplyMemMsg();
+            Thread th = new Thread(delegate
+            {
+                Dictionary<string, object> md = ReadJsonDoc(mf);
+                Dictionary<string, object> kd = ReadJsonDoc(kf);
+                Dictionary<string, object> bd = ReadJsonDoc(bf);
+                win.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    memLoading = false;
+                    if (gen != memGen) return; // 已被同步加载/新一轮取代
+                    memDoc = md; knowDoc = kd; memStamp = ms; knowStamp = ks;
+                    SetBundled(bd, bs);
+                    RenderMemory(); // 按当前分类渲染(加载途中切分类也对)
+                }));
+            });
+            th.IsBackground = true; th.Start();
+        }
+        void RefreshMemorySync() { EnsureMemLoadedSync(); RenderMemory(); }
         MemEntry SelectedMem()
         {
-            ListBoxItem item = F<ListBox>("MemList").SelectedItem as ListBoxItem;
-            return item == null ? null : item.Tag as MemEntry;
+            return F<ListBox>("MemList").SelectedItem as MemEntry;
         }
         void FillMemEditor()
         {
@@ -2023,13 +2236,13 @@ namespace BlockBuddy
             return d;
         }
         string NowIso() { return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"); }
-        void MemSay(string s) { F<TextBlock>("MemMsg").Text = s; }
+        void MemSay(string s) { memMsgBase = s; ApplyMemMsg(); }
 
         void AddMemory()
         {
             string title = F<TextBox>("MemTitle").Text.Trim();
             string body = F<TextBox>("MemBody").Text.Trim();
-            if (memDoc == null) RefreshMemory();
+            EnsureMemLoadedSync();
             if (memCat == "players")
             {
                 if (title == "") { MemSay("先填玩家名字"); return; }
@@ -2187,7 +2400,7 @@ namespace BlockBuddy
         {
             try
             {
-                Dictionary<string, object> mem = ReadJsonDoc(MemFile());
+                Dictionary<string, object> mem = MemCacheHit() ? memDoc : ReadJsonDoc(MemFile());
                 List<string> parts = new List<string>();
                 ArrayList notes = DocArr(mem, "playerNotes");
                 foreach (object o in notes)
@@ -2240,7 +2453,7 @@ namespace BlockBuddy
             try
             {
                 memCat = "lessons";
-                RefreshMemory();
+                RefreshMemorySync();
                 int before = memEntries.Count;
                 F<TextBox>("MemTitle").Text = "自测";
                 F<TextBox>("MemBody").Text = "记忆页自测条目（测完自动删）";
@@ -2273,8 +2486,18 @@ namespace BlockBuddy
         }
 
         // ---------- 状态 ----------
+        string tailCacheFile = "", tailCacheStamp = "";
+        string[] tailCacheLines = null;
         string[] Tail(string file, int n)
         {
+            string stamp = FileStamp(file);
+            if (tailCacheLines != null && tailCacheFile == file && tailCacheStamp == stamp)
+            {
+                int s0 = Math.Max(0, tailCacheLines.Length - n);
+                string[] slice = new string[tailCacheLines.Length - s0];
+                Array.Copy(tailCacheLines, s0, slice, 0, slice.Length);
+                return slice;
+            }
             try
             {
                 // 共享读尾部256KB: 日志被面板/机器人写着也能读, 不整文件读卡界面
@@ -2288,15 +2511,26 @@ namespace BlockBuddy
                     string[] lines = Encoding.UTF8.GetString(buf, 0, read).Split('\n');
                     List<string> keep = new List<string>();
                     foreach (string l in lines) if (l.Trim() != "") keep.Add(l.TrimEnd('\r'));
+                    tailCacheFile = file; tailCacheStamp = stamp; tailCacheLines = keep.ToArray();
                     int start = Math.Max(0, keep.Count - n);
                     return keep.GetRange(start, keep.Count - start).ToArray();
                 }
             }
             catch { return new string[0]; }
         }
+        string statusSig = "", statusPlan = "", statusPlanStamp = "";
         void RefreshStatus()
         {
             bool running = BotRunning();
+            // 状态签名没变(日志/memory/运行态/设置/日志页可见性)就跳过: 不重解析、不重写日志框
+            string sig = running + "|" + FileStamp(logFile) + "|"
+                + FileStamp(Path.Combine(S("coreDir"), "bot.log")) + "|"
+                + FileStamp(Path.Combine(S("coreDir"), "memory.json")) + "|"
+                + S("serverHost") + "|" + S("serverPort") + "|" + S("botName") + "|"
+                + B("aiEnabled") + "|" + (S("aiApiKey") != "" ? "k" : "") + "|"
+                + F<Grid>("PageLog").Visibility;
+            if (sig == statusSig) return;
+            statusSig = sig;
             string[] lines = Tail(logFile, 400);
             if (lines.Length == 0) lines = Tail(Path.Combine(S("coreDir"), "bot.log"), 200);
             string pos = "-", hp = "-", food = "-", plan = "";
@@ -2305,7 +2539,9 @@ namespace BlockBuddy
             List<string> chat = new List<string>();
             foreach (string l in lines)
             {
-                Match hb = Regex.Match(l, @"\[heartbeat\]\s*(-?\d+),(-?\d+),(-?\d+)\s+hp\s+([\d.]+)\s+food\s+(\d+)");
+                Match hb = l.Contains("[heartbeat]")
+                    ? Regex.Match(l, @"\[heartbeat\]\s*(-?\d+),(-?\d+),(-?\d+)\s+hp\s+([\d.]+)\s+food\s+(\d+)")
+                    : Match.Empty;
                 if (hb.Success)
                 {
                     pos = hb.Groups[1].Value + ", " + hb.Groups[2].Value + ", " + hb.Groups[3].Value;
@@ -2319,23 +2555,33 @@ namespace BlockBuddy
                 }
                 if (l.Contains("spawned as")) spawned = true;
                 if (l.Contains("[bot] disconnected") || l.Contains("[bot] kicked")) spawned = false;
-                Match c = Regex.Match(l, @"\[chat\]\s*<([^>]+)>\s*(.*)");
-                if (c.Success) chat.Add("<" + c.Groups[1].Value + "> " + c.Groups[2].Value);
-            }
-            try
-            {
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                Dictionary<string, object> mem = js.Deserialize<Dictionary<string, object>>(
-                    File.ReadAllText(Path.Combine(S("coreDir"), "memory.json"), Encoding.UTF8));
-                object dev;
-                if (mem.TryGetValue("development", out dev) && dev is Dictionary<string, object>)
+                if (l.Contains("[chat]"))
                 {
-                    object stage;
-                    if (((Dictionary<string, object>)dev).TryGetValue("stage", out stage))
-                        plan = "发育阶段 " + stage;
+                    Match c = Regex.Match(l, @"\[chat\]\s*<([^>]+)>\s*(.*)");
+                    if (c.Success) chat.Add("<" + c.Groups[1].Value + "> " + c.Groups[2].Value);
                 }
             }
-            catch { }
+            string planFile = Path.Combine(S("coreDir"), "memory.json");
+            string planStamp = FileStamp(planFile);
+            if (planStamp != statusPlanStamp)
+            {
+                statusPlanStamp = planStamp; statusPlan = "";
+                try
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> mem = js.Deserialize<Dictionary<string, object>>(
+                        File.ReadAllText(planFile, Encoding.UTF8));
+                    object dev;
+                    if (mem.TryGetValue("development", out dev) && dev is Dictionary<string, object>)
+                    {
+                        object stage;
+                        if (((Dictionary<string, object>)dev).TryGetValue("stage", out stage))
+                            statusPlan = "发育阶段 " + stage;
+                    }
+                }
+                catch { }
+            }
+            plan = statusPlan;
             // 心跳兜底: 90秒内有心跳就是在服里, 进程文件读不到也不误报没运行
             if (!running && spawned && (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds < 90 &&
                 (DateTime.UtcNow - stoppedAtUtc).TotalSeconds > 120)
@@ -2363,9 +2609,13 @@ namespace BlockBuddy
                 "\n当前计划：" + (plan == "" ? "-" : plan);
             List<string> logLines = new List<string>();
             if (chat.Count > 0) { logLines.AddRange(chat.GetRange(Math.Max(0, chat.Count - 30), Math.Min(30, chat.Count))); logLines.Add(""); }
-            logLines.AddRange(Tail(logFile, 60));
-            F<TextBox>("TxtLog").Text = logLines.Count > 0 ? string.Join("\n", logLines.ToArray()) : "还没聊天记录";
-            F<TextBox>("TxtLog").ScrollToEnd();
+            logLines.AddRange(Tail(logFile, 60)); // 日志上限: 聊天30+日志60, 且走Tail缓存
+            string logText = logLines.Count > 0 ? string.Join("\n", logLines.ToArray()) : "还没聊天记录";
+            if (F<TextBox>("TxtLog").Text != logText)
+            {
+                F<TextBox>("TxtLog").Text = logText;
+                if (F<Grid>("PageLog").Visibility == Visibility.Visible) F<TextBox>("TxtLog").ScrollToEnd();
+            }
         }
     }
 }

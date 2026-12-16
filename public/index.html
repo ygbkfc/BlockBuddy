@@ -42,7 +42,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <div><label>主人游戏名（可空）</label><input id="ownerName"></div></div>
 <label class="switch"><input type="checkbox" id="useViaProxy"> 用翻译工具进服（ViaProxy）</label>
 <p class="note" id="versionHint"></p><p class="note" id="versionSync"></p>
-<label>机器人核心目录（一般不用改）</label><input id="coreDir">
+<label>机器人核心目录（只读，改它请用 WPF 软件或改 settings.json）</label><input id="coreDir" readonly>
 </section>
 
 <section class="card"><h2>AI 大脑（云端 API，OpenAI 兼容接口）</h2>
@@ -50,7 +50,14 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <label>接口地址</label><input id="aiBaseUrl" placeholder="https://api.openai.com/v1">
 <label>密钥（只存你电脑，界面脱敏）</label><input id="aiApiKey" type="password" placeholder="sk-...">
 <label>模型名</label><input id="aiModel" placeholder="gpt-4o-mini">
-<div class="btns"><button class="btn ghost" onclick="testAi()">测试 AI 接口</button></div>
+<label>每日 AI 请求上限（0=不限，超限周期决策自动降频）</label><input id="aiDailyLimit" type="number" min="0" placeholder="0">
+<p class="note" id="aiUsage">今日用量：-</p>
+<div class="btns"><button class="btn ghost" onclick="testAi()">测试 AI 接口</button>
+<button class="btn ghost" onclick="selfCheck()">启动自检</button>
+<button class="btn ghost" onclick="exportCfg()">导出配置/记忆</button>
+<button class="btn ghost" onclick="document.getElementById('importFile').click()">导入配置/记忆</button>
+<input type="file" id="importFile" accept=".json,application/json" style="display:none"></div>
+<div class="msg" id="selfMsg"></div>
 <div class="msg" id="aiMsg"></div>
 <label>试聊一句</label><div class="row"><input id="aiChatText" value="我们先去 1337,-1577 安家吧"><button class="btn ghost" onclick="chatAi()">问 AI</button></div>
 <div class="msg" id="aiChatMsg"></div>
@@ -113,10 +120,27 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <script>
 const $=id=>document.getElementById(id)
 let curSkin=''
-async function api(p,m,b){const r=await fetch(p,{method:m||'GET',headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});return r.json()}
+const PANEL_TOKEN='__BLOCKBUDDY_TOKEN__' // 服务端注入本次启动 token, 外部网页拿不到
+async function api(p,m,b){const r=await fetch(p,{method:m||'GET',headers:{'Content-Type':'application/json','X-BlockBuddy-Token':PANEL_TOKEN},body:b?JSON.stringify(b):undefined});return r.json()}
+const AI_KNOWN_HOSTS=['api.openai.com','api.deepseek.com','dashscope.aliyuncs.com','open.bigmodel.cn','api.moonshot.cn','ark.cn-beijing.volces.com','api.siliconflow.cn','generativelanguage.googleapis.com','openrouter.ai','api.groq.com','api.together.xyz','api.mistral.ai','api.x.ai']
+function confirmAiUrl(url){try{const u=new URL(url);if(AI_KNOWN_HOSTS.includes(u.hostname))return true;
+ return confirm('接口域名 '+u.hostname+' 不在常用服务商白名单里。确认是你的服务商吗？密钥会发到这个地址。')}catch(e){return false}}
+async function selfCheck(){const r=await api('/api/selfcheck');
+ $('selfMsg').innerHTML=(r.checks||[]).map(c=>(c.ok?'✅ ':'❌ ')+esc(c.name)+(c.detail?'：'+esc(c.detail):'')).join('<br>')+
+ ((r.recentErrors||[]).length?'<br>最近错误：'+esc(r.recentErrors[r.recentErrors.length-1].error):'')}
+async function exportCfg(){const r=await api('/api/export');if(!r.ok){alert(r.error||'导出失败');return}
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}));
+ a.download='BlockBuddy-配置记忆备份.json';a.click();URL.revokeObjectURL(a.href)}
+document.addEventListener('DOMContentLoaded',()=>{const f=$('importFile');if(f)f.onchange=()=>{const file=f.files[0];if(!file)return;
+ const rd=new FileReader();rd.onload=async()=>{try{const doc=JSON.parse(rd.result);
+  if(doc.settings&&doc.settings.aiBaseUrl&&!confirmAiUrl(doc.settings.aiBaseUrl))return;
+  if(!confirm('导入会覆盖当前设置/记忆（旧文件自动备份 .bak，密钥不导入需重填），继续？'))return;
+  const r=await api('/api/import','POST',{...doc,confirm:true,confirmAiBaseUrl:true});
+  alert(r.ok?'已导入：'+r.imported.join(', '):(r.error||'导入失败'));if(r.ok){load();loadMemory()}
+ }catch(e){alert('导入文件不是有效的 JSON')}};rd.readAsText(file)}})
 async function load(){const s=await api('/api/settings')
  for(const k of['serverHost','serverPort','serverVersion','botName','ownerName','coreDir','aiBaseUrl','aiApiKey','aiModel','personality','personalityCustom'])$(k).value=s[k]??''
- $('useViaProxy').checked=s.useViaProxy;$('aiEnabled').checked=s.aiEnabled
+ $('useViaProxy').checked=s.useViaProxy;$('aiEnabled').checked=s.aiEnabled;$('aiDailyLimit').value=s.aiDailyLimit??0
  const b=s.behavior;$('b_survivalFirst').checked=b.survivalFirst;$('b_autoSurvival').checked=b.autoSurvival;$('b_buildHouse').checked=b.buildHouse
  for(const k of['chatFrequency','prankFrequency','followDistance','developmentStage','homeX','homeZ','markX','markZ'])$('b_'+k).value=b[k]??''
  syncRange();curSkin=s.skin;loadSkins();updateVersionHint(false)}
@@ -152,18 +176,18 @@ $('serverHost').addEventListener('paste',e=>{const t=(e.clipboardData||window.cl
  if(splitHostPort(t))e.preventDefault()})
 $('serverHost').addEventListener('change',()=>splitHostPort($('serverHost').value))
 function collect(){splitHostPort($('serverHost').value);return{serverHost:$('serverHost').value.trim(),serverPort:+$('serverPort').value||25565,serverVersion:$('serverVersion').value.trim()||'26.4',
- botName:$('botName').value.trim()||'BlockBuddy',ownerName:$('ownerName').value.trim(),coreDir:$('coreDir').value.trim(),useViaProxy:$('useViaProxy').checked,
+ botName:$('botName').value.trim()||'BlockBuddy',ownerName:$('ownerName').value.trim(),useViaProxy:$('useViaProxy').checked,aiDailyLimit:+$('aiDailyLimit').value||0,
  aiEnabled:$('aiEnabled').checked,aiBaseUrl:$('aiBaseUrl').value.trim(),aiApiKey:$('aiApiKey').value.trim(),aiModel:$('aiModel').value.trim(),
  personality:$('personality').value,personalityCustom:$('personalityCustom').value.trim(),skin:curSkin,
  behavior:{survivalFirst:$('b_survivalFirst').checked,autoSurvival:$('b_autoSurvival').checked,buildHouse:$('b_buildHouse').checked,
  chatFrequency:+$('b_chatFrequency').value,prankFrequency:+$('b_prankFrequency').value,followDistance:+$('b_followDistance').value||2,
  developmentStage:+$('b_developmentStage').value||1,homeX:$('b_homeX').value,homeZ:$('b_homeZ').value,markX:+$('b_markX').value||1337,markZ:+$('b_markZ').value||-1577}}}
-async function save(){const r=await api('/api/settings','POST',collect());$('saveMsg').innerHTML=r.ok?'<span class="ok">已保存</span>':'<span class="err">保存失败</span>';if(r.ok)load()}
+async function save(){const c=collect();if(c.aiBaseUrl&&!confirmAiUrl(c.aiBaseUrl)){$('saveMsg').innerHTML='<span class="err">已取消保存（接口域名未确认）</span>';return}c.confirmAiBaseUrl=true;const r=await api('/api/settings','POST',c);$('saveMsg').innerHTML=r.ok?'<span class="ok">已保存</span>':'<span class="err">保存失败</span>';if(r.ok)load()}
 async function startBot(){await save();const r=await api('/api/start','POST',{});$('runMsg').innerHTML=r.ok?'<span class="ok">'+r.message+'</span>':'<span class="err">'+r.error+'</span>'}
 async function stopBot(){const r=await api('/api/stop','POST',{});$('runMsg').textContent=r.message}
 async function cmd(c){const r=await api('/api/command','POST',{command:c});$('runMsg').innerHTML=r.ok?'<span class="ok">指令已发</span>':'<span class="err">'+r.error+'</span>'}
 function say(){const t=$('sayText').value.trim();if(t)cmd('say '+t)}
-async function testAi(){await save();$('aiMsg').textContent='测试中…';const r=await api('/api/ai/test','POST',collect());
+async function testAi(){await save();$('aiMsg').textContent='测试中…';const c=collect();c.confirmAiBaseUrl=true;const r=await api('/api/ai/test','POST',c);
  $('aiMsg').innerHTML=r.ok?'<span class="ok">AI 通了：'+r.reply+'</span>':'<span class="err">'+r.error+'</span>'}
 async function chatAi(){const r=await api('/api/ai/chat','POST',{message:$('aiChatText').value});
  $('aiChatMsg').innerHTML=r.ok?'<span class="ok">'+r.reply+(r.action?'（动作 '+r.action+'）':'')+'</span>':'<span class="err">'+r.error+'</span>'}
@@ -284,6 +308,7 @@ async function status(){try{const s=await api('/api/status')
  $('stRun').textContent=s.running?(s.spawned?'已进服':'启动中'):'没运行';$('stAi').textContent=s.aiMode
  $('stPos').textContent=s.pos?s.pos.join(', '):'-';$('stHp').textContent=(s.hp??'-')+' / '+(s.food??'-')
  $('stPlan').textContent=s.plan||'-';$('stNote').textContent=s.inventoryNote
+ if(s.aiUsage)$('aiUsage').textContent='今日用量：请求 '+s.aiUsage.requests+' 次（成功 '+s.aiUsage.ok+'），token 粗估 输入 '+s.aiUsage.estInputTokens+' / 输出 '+s.aiUsage.estOutputTokens+(s.aiUsage.limit?'，上限 '+s.aiUsage.limit+(s.aiUsage.overLimit?'（已超限，周期决策降频中）':''):'')
  $('chat').innerHTML=s.chat.length?s.chat.map(c=>'&lt;'+c.player+'&gt; '+c.text).join('<br>'):'还没聊天记录'
  $('chat').scrollTop=1e6}catch(e){}}
 // ---------- 记忆板块 (与 WPF 记忆页共用 /api/memory) ----------
