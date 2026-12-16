@@ -2,7 +2,7 @@
 /* BlockBuddy 方块伙伴 - 独立软件面板 (零依赖 Node)
  * 本地面板 http://127.0.0.1:8791
  * 复用现有机器人核心 (muse-bot/bot.js + ViaProxy), 不改核心文件。
- * AI: OpenAI 兼容 /chat/completions; 没填密钥自动本地规则模式。
+ * AI: 只走云端 OpenAI 兼容 API /chat/completions, 不在本机运行模型; 没填密钥用基础模式(机器人身体的基础生存逻辑)。
  * 密钥只存本机 settings.json, 接口返回脱敏, 不写日志。
  */
 const http = require('http')
@@ -111,15 +111,16 @@ function parseStatus () {
     startedAt: state.startedAt, lastError: state.lastError,
     chat: chat.slice(-30), plan,
     inventoryNote: '背包由机器人核心管理, 面板显示位置/血量/饥饿/计划; 问它“你有什么”可在游戏里查看。',
-    aiMode: settings.aiEnabled && settings.aiApiKey ? 'AI 大脑已启用' : '本地规则模式（没填密钥也能玩）'
+    aiMode: settings.aiEnabled && settings.aiApiKey ? 'AI 大脑已启用' : '基础模式（没填云端 API 密钥也能玩）'
   }
 }
 
 // ---------- AI 大脑 ----------
 async function aiChat (messages, timeoutMs = 20000) {
-  if (!settings.aiApiKey) throw new Error('还没填 AI 密钥, 现在是本地规则模式')
+  if (!settings.aiApiKey) throw new Error('还没填云端 AI 密钥, 现在是基础模式')
   const base = (settings.aiBaseUrl || '').replace(/\/+$/, '')
   if (!/^https?:\/\//.test(base)) throw new Error('AI 接口地址不对, 要以 http:// 或 https:// 开头')
+  if (/^https?:\/\/(localhost|127\.|\[::1\]|0\.0\.0\.0)/i.test(base)) throw new Error('不支持本地运行 AI: 接口地址不能是本机地址, 请选云端服务商')
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
@@ -163,7 +164,7 @@ async function aiReply (player, message) {
   }
   return { reply: kept.join(' ').slice(0, 180), action }
 }
-// 监听游戏聊天 -> AI 回复 (本地规则已处理指令, AI 只补聊天/计划理解, 防刷屏冷却)
+// 监听游戏聊天 -> 云端 AI 回复 (基础生存逻辑已处理指令, AI 只补聊天/计划理解, 防刷屏冷却)
 let chatOffset = 0, lastAiAt = 0
 setInterval(async () => {
   if (!state.botProc || !settings.aiEnabled || !settings.aiApiKey) return
@@ -194,7 +195,7 @@ setInterval(async () => {
       else if (action.startsWith('goto')) { const [, x, z] = action.split(/\s+/); sendCommand(`travel ${x} ${z}`) }
       state.aiLog.push({ at: new Date().toISOString(), player: m[1], msg, reply, action })
     } catch (e) {
-      appendLog('AI 回复失败, 退回本地规则: ' + e.message)
+      appendLog('云端 AI 回复失败, 退回基础模式: ' + e.message)
     }
   }
 }, 3000)

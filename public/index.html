@@ -14,14 +14,14 @@ input,select,textarea{width:100%;padding:9px 11px;border:1px solid #cbd5e1;borde
 #chat{height:190px;overflow:auto;background:#0f172a;color:#e2e8f0;border-radius:12px;padding:12px;font-size:13px;line-height:1.7}
 .msg{margin-top:10px;font-size:14px}.ok{color:#16a34a}.err{color:#dc2626}
 input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;margin-top:12px}.switch input{width:auto}
-#skin3d{background:linear-gradient(#bae6fd,#dcfce7);border-radius:14px;width:100%;max-width:340px;height:400px;display:block;cursor:grab;touch-action:none}
+#skin3d{image-rendering:pixelated;background:linear-gradient(#bae6fd,#dcfce7);border-radius:14px;width:100%;max-width:340px;height:400px;display:block;cursor:grab;touch-action:none}
 #skin3d:active{cursor:grabbing}.skinBtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
 .skinBtns button{border:0;border-radius:10px;padding:7px 12px;cursor:pointer;background:#e2e8f0;color:#1e293b;font-size:13px}
 .skinBtns button.cur{background:#3b82f6;color:#fff}.skinBtns label{margin:0;display:flex;gap:5px;align-items:center;font-size:13px}
 .skins{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.skins button{border:2px solid transparent;border-radius:10px;padding:6px 10px;cursor:pointer;background:#f1f5f9}
 .skins button.cur{border-color:#3b82f6}.note{font-size:13px;color:#64748b;line-height:1.7}
 </style></head><body>
-<header><h1>🧊 BlockBuddy 方块伙伴</h1><div class="sub">Blockbox 方块盒子的伙伴软件：填服务器、选性格、接 AI 大脑，一键让它进服陪你玩。没填 AI 密钥也能用本地规则模式。</div></header>
+<header><h1>🧊 BlockBuddy 方块伙伴</h1><div class="sub">Blockbox 方块盒子的伙伴软件：填服务器、选性格、接 AI 大脑，一键让它进服陪你玩。AI 只走云端 API，不在本机运行模型；没填密钥也能用基础模式。</div></header>
 <main>
 <section class="card"><h2>状态</h2>
 <div class="stat"><div>在线<b id="stRun">-</b></div><div>大脑<b id="stAi" style="font-size:14px">-</b></div>
@@ -43,7 +43,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <label>机器人核心目录（一般不用改）</label><input id="coreDir">
 </section>
 
-<section class="card"><h2>AI 大脑（OpenAI 兼容接口）</h2>
+<section class="card"><h2>AI 大脑（云端 API，OpenAI 兼容接口）</h2>
 <label class="switch"><input type="checkbox" id="aiEnabled"> 启用 AI 大脑（聊天理解、计划理解、需求表达）</label>
 <label>接口地址</label><input id="aiBaseUrl" placeholder="https://api.openai.com/v1">
 <label>密钥（只存你电脑，界面脱敏）</label><input id="aiApiKey" type="password" placeholder="sk-...">
@@ -52,7 +52,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <div class="msg" id="aiMsg"></div>
 <label>试聊一句</label><div class="row"><input id="aiChatText" value="我们先去 1337,-1577 安家吧"><button class="btn ghost" onclick="chatAi()">问 AI</button></div>
 <div class="msg" id="aiChatMsg"></div>
-<p class="note">动作仍由本地技能执行，AI 只负责理解和说话；AI 连不上会自动退回本地规则，不会崩。</p>
+<p class="note">走路砍树保命是机器人身体的基础生存逻辑，不是 AI 模型；云端 AI 只负责理解和说话，连不上自动退回基础模式，不会崩。</p>
 </section>
 
 <section class="card"><h2>性格</h2>
