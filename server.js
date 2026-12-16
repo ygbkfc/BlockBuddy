@@ -148,6 +148,137 @@ function personalityText () {
   return (PERSONALITIES[settings.personality] || PERSONALITIES.playful) +
     (settings.personalityCustom ? ' 玩家自定义: ' + settings.personalityCustom : '')
 }
+// ---------- 长期记忆 (与 WPF 记忆页共用 coreDir/memory.json + knowledge.json) ----------
+// 机器人自己学到的默默记, 记忆页给主人看和管; AI 决策时注入相关记忆摘要。
+function memFile () { return path.join(settings.coreDir, 'memory.json') }
+function knowFile () { return path.join(settings.coreDir, 'knowledge.json') }
+function readJsonDoc (file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) || {} } catch { return {} }
+}
+function writeJsonDoc (file, doc) {
+  try { if (fs.existsSync(file) && !fs.existsSync(file + '.bak-memorypage')) fs.copyFileSync(file, file + '.bak-memorypage') } catch {}
+  fs.writeFileSync(file, JSON.stringify(doc, null, 2))
+}
+function memoryEntries () {
+  const mem = readJsonDoc(memFile())
+  const know = readJsonDoc(knowFile())
+  const arr = k => Array.isArray(mem[k]) ? mem[k] : []
+  const noted = new Set(arr('playerNotes').map(n => n.name))
+  const players = [
+    ...arr('playerNotes').map((n, i) => ({ source: 'playerNotes', index: i, title: n.name || '', body: n.note || '', meta: (n.at || '').slice(0, 10) })),
+    ...arr('knownPlayers').filter(n => n && !noted.has(n)).map(n => ({ source: 'knownPlayers', index: arr('knownPlayers').indexOf(n), title: n, body: '', meta: '认识的玩家，还没记喜好规矩' }))
+  ]
+  const places = arr('places').map((p, i) => ({
+    source: 'places', index: i, title: p.name || '',
+    body: `${p.x}, ${p.z}` + (p.note ? '；' + p.note : ''), meta: (p.at || '').slice(0, 10)
+  }))
+  if (mem.markedLocation && !places.some(p => p.title === '标记地点')) {
+    const m = mem.markedLocation
+    places.push({ source: 'markedLocation', index: -1, title: '标记地点', body: `${m.x}, ${m.z}` + (m.note ? '；' + m.note : ''), meta: '以后要去安家的位置，现在先不去' })
+  }
+  const b = settings.behavior || {}
+  if (b.homeX !== '' && b.homeX != null && b.homeZ !== '' && b.homeZ != null && !places.some(p => p.title === '家')) {
+    places.push({ source: 'home', index: -1, title: '家', body: `${b.homeX}, ${b.homeZ}`, meta: '固定家地点' })
+  }
+  const rev = (k, titleOf) => arr(k).map((e, i) => ({ e, i })).reverse()
+    .map(({ e, i }) => ({ source: k, index: i, title: titleOf(e), body: e.text || '', meta: ((e.from && k === 'lessons') ? e.from + ' · ' : '') + (e.at || '').slice(0, 10) }))
+  const knowledge = [
+    ...Object.keys(know).sort().map(k => ({ source: 'knowledge', index: -1, refKey: k, title: k, body: String(know[k]), meta: '知识库' })),
+    ...rev('taught', () => '玩家教的')
+  ]
+  return { players, places, lessons: rev('lessons', () => ''), plans: rev('plans', e => e.from || ''), knowledge }
+}
+function memorySummary () {
+  try {
+    const mem = readJsonDoc(memFile())
+    const arr = k => Array.isArray(mem[k]) ? mem[k] : []
+    const parts = []
+    for (const n of arr('playerNotes')) if (n.note) parts.push(`玩家${n.name}: ${String(n.note).slice(0, 60)}`)
+    for (const p of arr('places')) parts.push(`地点${p.name}在${p.x},${p.z}`)
+    if (mem.markedLocation) parts.push(`标记地点${mem.markedLocation.x},${mem.markedLocation.z}(先不去)`)
+    for (const e of arr('lessons').slice(-5)) parts.push('教训: ' + String(e.text || '').slice(0, 60))
+    const plans = arr('plans')
+    if (plans.length) parts.push('最近计划: ' + String(plans[plans.length - 1].text || '').slice(0, 80))
+    for (const e of arr('taught').slice(-5)) parts.push('玩家教过: ' + String(e.text || '').slice(0, 60))
+    return parts.slice(0, 24).join('；')
+  } catch { return '' }
+}
+function parsePlaceBody (body) {
+  const m = String(body || '').match(/(-?\d+)\s*[,，]\s*(-?\d+)\s*[；;]?\s*(.*)/)
+  return m ? { x: Number(m[1]), z: Number(m[2]), note: (m[3] || '').trim() } : null
+}
+function memoryMutate (action, cat, entry, title, body) {
+  const mem = readJsonDoc(memFile())
+  const know = readJsonDoc(knowFile())
+  const arr = k => { if (!Array.isArray(mem[k])) mem[k] = []; return mem[k] }
+  const now = new Date().toISOString()
+  title = String(title || '').trim(); body = String(body || '').trim()
+  if (action === 'add') {
+    if (cat === 'players') {
+      if (!title) throw new Error('先填玩家名字')
+      arr('playerNotes').push({ name: title, note: body, at: now })
+      if (!arr('knownPlayers').includes(title)) arr('knownPlayers').push(title)
+    } else if (cat === 'places') {
+      const p = parsePlaceBody(body)
+      if (!title) throw new Error('先填地点名')
+      if (!p) throw new Error('坐标格式不对，填「X, Z；备注」')
+      arr('places').push({ name: title, ...p, at: now })
+    } else if (cat === 'lessons' || cat === 'plans') {
+      if (!body) throw new Error('先填内容')
+      arr(cat).push({ at: now, from: title, text: body })
+    } else if (cat === 'knowledge') {
+      if (!title || !body) throw new Error('知识点和内容都要填')
+      know[title] = body; writeJsonDoc(knowFile(), know); return
+    } else throw new Error('未知记忆分类')
+  } else if (action === 'update' || action === 'delete') {
+    if (!entry || !entry.source) throw new Error('先选一条记忆')
+    const src = entry.source, idx = Number(entry.index)
+    if (src === 'knowledge') {
+      if (action === 'delete') delete know[entry.refKey]
+      else {
+        if (!title || !body) throw new Error('知识点和内容都要填')
+        if (title !== entry.refKey) delete know[entry.refKey]
+        know[title] = body
+      }
+      writeJsonDoc(knowFile(), know); return
+    }
+    if (src === 'markedLocation') {
+      if (action === 'delete') delete mem.markedLocation
+      else {
+        const p = parsePlaceBody(body)
+        if (!p) throw new Error('坐标格式不对，填「X, Z；备注」')
+        mem.markedLocation = p
+        settings.behavior.markX = p.x; settings.behavior.markZ = p.z; saveSettings(settings)
+      }
+    } else if (src === 'home') {
+      if (action === 'delete') { settings.behavior.homeX = ''; settings.behavior.homeZ = '' }
+      else {
+        const p = parsePlaceBody(body)
+        if (!p) throw new Error('坐标格式不对，填「X, Z；备注」')
+        settings.behavior.homeX = String(p.x); settings.behavior.homeZ = String(p.z)
+      }
+      saveSettings(settings); return
+    } else if (action === 'delete') {
+      if (idx >= 0 && idx < arr(src).length) arr(src).splice(idx, 1)
+    } else if (src === 'playerNotes') {
+      if (!title) throw new Error('名字不能空')
+      Object.assign(arr(src)[idx], { name: title, note: body })
+    } else if (src === 'knownPlayers') {
+      if (!title) throw new Error('名字不能空')
+      arr(src)[idx] = title
+      if (body) arr('playerNotes').push({ name: title, note: body, at: now })
+    } else if (src === 'places') {
+      const p = parsePlaceBody(body)
+      if (!p) throw new Error('坐标格式不对，填「X, Z；备注」')
+      Object.assign(arr(src)[idx], { name: title, ...p })
+    } else { // lessons / plans / taught
+      if (!body) throw new Error('内容不能空')
+      arr(src)[idx].text = body
+      if (src === 'plans') arr(src)[idx].from = title
+    }
+  } else throw new Error('未知操作')
+  writeJsonDoc(memFile(), mem)
+}
 // ---- 分层架构(学豆包直播/Mindcraft): 云端 AI 只做高层决策, 本地技能库连续执行 ----
 // 技能目录与 core/skills.js 的 CATALOG 保持一致; AI 输出 {"say":"...","skill":"collect","args":{...}}
 const SKILL_CATALOG = [
@@ -199,7 +330,8 @@ function decisionSystemPrompt () {
   return `你是 Minecraft 陪玩机器人 ${settings.botName}。性格: ${personalityText()}
 规矩: 保命第一(血低/夜晚怪多先 flee/eat/sleep); 没定固定家地点不建房(build 只搭临时遮挡); 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。
 你只做高层决策: 从技能库选一个技能, 本地会连续执行, 你不用管走路细节。技能库: ${SKILL_CATALOG}。
-只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","args":{}}。标记地点 ${settings.behavior.markX},${settings.behavior.markZ} 先不去。`
+只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","args":{}}。标记地点 ${settings.behavior.markX},${settings.behavior.markZ} 先不去。
+你的长期记忆: ${memorySummary() || '（暂无）'}。按记忆里的玩家规矩和教训做事，学习默默进行不要汇报。`
 }
 async function aiReply (player, message) {
   const sys = decisionSystemPrompt() +
@@ -283,6 +415,12 @@ function sendCommand (cmd) {
 function startBot (cb) {
   if (state.botProc) return cb(null, '机器人已经在运行')
   if (!settings.serverHost) return cb(new Error('先填服务器地址再启动'))
+  // 直连只支持到 26.1 (Mineflayer testedVersions), 其余版本自动开翻译工具
+  const DIRECT = ['1.8.8','1.9.4','1.10.2','1.11.2','1.12.2','1.13.2','1.14.4','1.15.2','1.16.5','1.17.1','1.18.2','1.19','1.19.2','1.19.3','1.19.4','1.20.1','1.20.2','1.20.4','1.20.6','1.21.1','1.21.3','1.21.4','1.21.5','1.21.6','1.21.8','1.21.9','1.21.11','26.1']
+  if (!DIRECT.includes(settings.serverVersion) && !settings.useViaProxy) {
+    settings.useViaProxy = true
+    appendLog(settings.serverVersion + ' 需要翻译工具, 已自动打开')
+  }
   coreBotAlive((alive, pid) => {
     if (alive) return cb(new Error(`已有机器人在运行（旧双击启动, pid ${pid}）, 先停掉它再用面板启动, 避免同名顶号`))
     const launch = () => {
@@ -290,7 +428,7 @@ function startBot (cb) {
         ...process.env,
         MC_HOST: settings.useViaProxy ? '127.0.0.1' : settings.serverHost,
         MC_PORT: String(settings.useViaProxy ? settings.viaProxyPort : settings.serverPort),
-        MC_VERSION: '26.1', MC_USERNAME: settings.botName || 'BlockBuddy',
+        MC_VERSION: settings.useViaProxy ? '26.1' : settings.serverVersion, MC_USERNAME: settings.botName || 'BlockBuddy',
         MC_CMD_FILE: state.cmdFile, MC_LOG_FILE: state.logFile
       }
       if (settings.ownerName) env.MC_OWNER = settings.ownerName
@@ -370,6 +508,14 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, settings: publicSettings(settings) })
     }
     if (url.pathname === '/api/status') return json(res, 200, parseStatus())
+    if (url.pathname === '/api/memory' && req.method === 'GET') return json(res, 200, { ok: true, memory: memoryEntries() })
+    if (url.pathname === '/api/memory' && req.method === 'POST') {
+      const { action, cat, entry, title, body } = await readBody(req)
+      try {
+        memoryMutate(action, cat, entry, title, body)
+        return json(res, 200, { ok: true, memory: memoryEntries() })
+      } catch (e) { return json(res, 400, { ok: false, error: e.message }) }
+    }
     if (url.pathname === '/api/start' && req.method === 'POST') {
       return startBot((err, msg) => err ? json(res, 400, { ok: false, error: err.message }) : json(res, 200, { ok: true, message: msg }))
     }
