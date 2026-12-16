@@ -40,9 +40,17 @@ namespace BlockBuddy
         {
             // 部分显卡驱动下 WPF 硬件加速 3D 会把模型渲染成几条线, 强制软件渲染保 3D 皮肤正常
             RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
-            App app = new App();
-            MainWin win = new MainWin(args);
-            app.Run(win.Win);
+            try
+            {
+                App app = new App();
+                MainWin win = new MainWin(args);
+                app.Run(win.Win);
+            }
+            catch (Exception ex)
+            {
+                try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "crash.log"), ex.ToString()); } catch { }
+                throw;
+            }
         }
     }
 
@@ -57,6 +65,8 @@ namespace BlockBuddy
         Model3DGroup rootGroup, headGroup, armR, armL, legR, legL;
         PerspectiveCamera camera;
         double yaw = 0.5, pitch = 0.12, camDist = 58, yawTarget = double.NaN;
+        double squash = 0, squashVel = 0, dragDist = 0; bool capeOn = false;
+        Model3DGroup capeGroup;
         string animMode = "idle";
         bool dragging; Point lastMouse;
         string curSkin = "卫衣少年.png";
@@ -73,6 +83,7 @@ namespace BlockBuddy
                 if (a.StartsWith("--shot=")) shotPath = a.Substring(7);
                 if (a.StartsWith("--skin=")) skinArg = a.Substring(7);
                 if (a == "--front") { yaw = 0; pitch = 0.05; }
+                if (a == "--cape") capeOn = true;
             }
             appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             // exe 放在软件根目录时 settings/skins/runtime 就在旁边
@@ -103,6 +114,7 @@ namespace BlockBuddy
             }
             catch { }
             WireUi();
+            if (capeOn) F<CheckBox>("ChkCape").IsChecked = true;
             Build3D();
             FillUi();
             LoadSkin(curSkin);
@@ -227,7 +239,7 @@ namespace BlockBuddy
             if (key != "") settings["aiApiKey"] = key;
             settings["aiModel"] = F<ComboBox>("CmbAiModel").Text.Trim();
             ComboBoxItem prov = F<ComboBox>("CmbAiProvider").SelectedItem as ComboBoxItem;
-            settings["aiProvider"] = prov != null ? prov.Content.ToString() : "自定义";
+            settings["aiProvider"] = prov != null ? prov.Content.ToString() : "DeepSeek";
             ComboBoxItem item = F<ComboBox>("CmbPersonality").SelectedItem as ComboBoxItem;
             settings["personality"] = item != null ? item.Tag.ToString() : "playful";
             settings["personalityCustom"] = F<TextBox>("TxtPersonalityCustom").Text.Trim();
@@ -310,7 +322,7 @@ namespace BlockBuddy
             string sub = page == "PageHome" ? "选好服务器，点启动就能进服陪玩"
                 : page == "PageSkin" ? "选一款皮肤，或导入你自己的 MC 皮肤"
                 : page == "PageSettings" ? "性格和行为都在这里调，改完保存"
-                : page == "PageAi" ? "填密钥后读取模型，不填也能本地陪玩"
+                : page == "PageAi" ? "AI 只走云端 API，不填密钥用基础模式陪玩"
                 : "游戏聊天和机器人日志都在这里";
             try { F<TextBlock>("PageSub").Text = sub; } catch { }
             string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavLog" };
@@ -380,18 +392,24 @@ namespace BlockBuddy
             F<Button>("BtnWalk").Click += delegate { animMode = "walk"; };
             F<Button>("BtnFront").Click += delegate { yawTarget = 0; };
             F<Button>("BtnBack").Click += delegate { yawTarget = Math.PI; };
+            F<CheckBox>("ChkCape").Click += delegate { capeOn = F<CheckBox>("ChkCape").IsChecked == true; LoadSkin(curSkin); };
             Border host = F<Border>("ViewportHost");
             host.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-            { dragging = true; lastMouse = e.GetPosition(host); host.CaptureMouse(); yawTarget = double.NaN; };
+            { dragging = true; dragDist = 0; lastMouse = e.GetPosition(host); host.CaptureMouse(); yawTarget = double.NaN; };
             host.MouseMove += delegate(object s, MouseEventArgs e)
             {
                 if (!dragging) return;
                 Point p = e.GetPosition(host);
+                dragDist += Math.Abs(p.X - lastMouse.X) + Math.Abs(p.Y - lastMouse.Y);
                 yaw += (p.X - lastMouse.X) * 0.012;
                 pitch = Math.Max(-1.2, Math.Min(1.2, pitch + (p.Y - lastMouse.Y) * 0.012));
                 lastMouse = p;
             };
-            host.MouseLeftButtonUp += delegate { dragging = false; host.ReleaseMouseCapture(); };
+            host.MouseLeftButtonUp += delegate {
+                dragging = false; host.ReleaseMouseCapture();
+                if (dragDist < 6) squashVel = -3.2; // 点击压扁, 弹簧回弹 (FCL 式交互)
+                else if (F<CheckBox>("ChkAutoRotate").IsChecked != true) yawTarget = 0.5; // 松手回正到展示角度
+            };
             host.MouseWheel += delegate(object s, MouseWheelEventArgs e)
             { camDist = Math.Max(34, Math.Min(110, camDist - e.Delta * 0.05)); };
         }
@@ -405,8 +423,8 @@ namespace BlockBuddy
             camera.NearPlaneDistance = 1; camera.FarPlaneDistance = 300;
             viewport.Camera = camera;
             Model3DGroup lights = new Model3DGroup();
-            lights.Children.Add(new AmbientLight(Color.FromRgb(200, 200, 200)));
-            lights.Children.Add(new DirectionalLight(Colors.White, new Vector3D(-0.4, -0.8, -1)));
+            lights.Children.Add(new AmbientLight(Color.FromRgb(232, 232, 232)));
+            lights.Children.Add(new DirectionalLight(Color.FromRgb(90, 90, 90), new Vector3D(-0.4, -0.8, -1)));
             viewport.Children.Add(new ModelVisual3D { Content = lights });
             rootGroup = new Model3DGroup();
             viewport.Children.Add(new ModelVisual3D { Content = rootGroup });
@@ -472,13 +490,57 @@ namespace BlockBuddy
                             double u0 = r[0] + (r[2] - r[0]) * fx0, u1 = r[0] + (r[2] - r[0]) * fx1;
                             double v0 = r[1] + (r[3] - r[1]) * fy0, v1 = r[1] + (r[3] - r[1]) * fy1;
                             Point[] quadUv = { new Point(u0, v1), new Point(u1, v1), new Point(u1, v0), new Point(u0, v0) };
-                            int baseIdx = mesh.Positions.Count;
-                            for (int i = 0; i < 4; i++) { mesh.Positions.Add(quad[i]); mesh.TextureCoordinates.Add(quadUv[i]); mesh.Normals.Add(n); }
-                            foreach (int i in new[] { 0, 1, 2, 0, 2, 3 }) mesh.TriangleIndices.Add(baseIdx + i);
+                            // 第二层体素化 (学 FCL): 每像素不是平面面片, 是向外凸起的小方块,
+                            // 正面贴该像素, 侧面取像素中心色, 转到侧面能看到头发/衣服的厚度
+                            double depth = 0.45;
+                            Point3D[] back = new Point3D[4];
+                            for (int i = 0; i < 4; i++)
+                                back[i] = new Point3D(quad[i].X - n.X * depth, quad[i].Y - n.Y * depth, quad[i].Z - n.Z * depth);
+                            Point centerUv = new Point((u0 + u1) / 2, (v0 + v1) / 2);
+                            AddQuad(mesh, quad, quadUv, n);
+                            for (int e = 0; e < 4; e++)
+                            {
+                                int e2 = (e + 1) % 4;
+                                Point3D[] side = { quad[e], quad[e2], back[e2], back[e] };
+                                Point[] sideUv = { centerUv, centerUv, centerUv, centerUv };
+                                Vector3D sn = Vector3D.CrossProduct(side[1] - side[0], side[2] - side[0]);
+                                if (sn.Length > 0) sn.Normalize();
+                                AddQuad(mesh, side, sideUv, sn);
+                            }
                         }
                 }
             }
             return mesh;
+        }
+        void AddQuad(MeshGeometry3D mesh, Point3D[] quad, Point[] quadUv, Vector3D n)
+        {
+            int baseIdx = mesh.Positions.Count;
+            for (int i = 0; i < 4; i++) { mesh.Positions.Add(quad[i]); mesh.TextureCoordinates.Add(quadUv[i]); mesh.Normals.Add(n); }
+            foreach (int i in new[] { 0, 1, 2, 0, 2, 3 }) mesh.TriangleIndices.Add(baseIdx + i);
+        }
+        // 逐像素最近邻整数倍放大: 每像素复制成 factor x factor 实色块, 边缘锐利不插值
+        BitmapSource NearestUpscale(BitmapSource src, int factor)
+        {
+            int w = src.PixelWidth, h = src.PixelHeight;
+            byte[] px = new byte[w * h * 4];
+            new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0).CopyPixels(px, w * 4, 0);
+            int ow = w * factor, oh = h * factor;
+            byte[] outPx = new byte[ow * oh * 4];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int si = (y * w + x) * 4;
+                    for (int dy = 0; dy < factor; dy++)
+                    {
+                        int di = ((y * factor + dy) * ow + x * factor) * 4;
+                        for (int dx = 0; dx < factor; dx++)
+                            Array.Copy(px, si, outPx, di + dx * 4, 4);
+                    }
+                }
+            WriteableBitmap wb = new WriteableBitmap(ow, oh, 96, 96, PixelFormats.Bgra32, null);
+            wb.WritePixels(new Int32Rect(0, 0, ow, oh), outPx, ow * 4, 0);
+            wb.Freeze();
+            return wb;
         }
         double[] Rect(double rx, double ry, double rw, double rh, double imgH)
         { return new double[] { rx / 64, ry / imgH, (rx + rw) / 64, (ry + rh) / imgH }; }
@@ -528,10 +590,10 @@ namespace BlockBuddy
                 brush = new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E));
             else
             {
-                // 皮肤放大 8 倍最近邻, 避免 3D 贴图双线性糊成一团
-                TransformedBitmap big = new TransformedBitmap(bmp, new ScaleTransform(8, 8));
-                RenderOptions.SetBitmapScalingMode(big, BitmapScalingMode.NearestNeighbor);
-                big.Freeze();
+                // 皮肤逐像素最近邻放大 16 倍 (学 FCL 的 GL_NEAREST):
+                // 不能用 TransformedBitmap, 它默认双线性插值, 放大时贴图就先糊了,
+                // 事后设 BitmapScalingMode 也救不回来。手动复制像素保证每格都是实色方块。
+                BitmapSource big = NearestUpscale(bmp, 16);
                 ImageBrush ib = new ImageBrush(big);
                 ib.Stretch = Stretch.Fill;
                 ib.TileMode = TileMode.None;
@@ -568,6 +630,15 @@ namespace BlockBuddy
                 legL.Children.Add(Part(brush, 4.5, 12.5, 4.5, 0, 48, imgH, 0, 0, -6, bmp));
             }
             rootGroup.Children.Add(legR); rootGroup.Children.Add(legL);
+            // 披风 (可选): 背后一块, 颜色取皮肤衣服主色, 走路时摆动
+            capeGroup = null;
+            if (capeOn)
+            {
+                SolidColorBrush capeBrush = new SolidColorBrush(Color.FromRgb(0x8E, 0x2F, 0x35));
+                capeGroup = Part(capeBrush, 10, 16, 0.6, 0, 0, imgH, 0, 23, -8);
+                capeGroup.Transform = new TranslateTransform3D(0, 23, -2.6);
+                rootGroup.Children.Add(capeGroup);
+            }
             F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (legacy ? " · 旧格式" : "") + "，拖动旋转，滚轮缩放";
         }
         void SetSwing(Model3DGroup part, double angle)
@@ -595,12 +666,26 @@ namespace BlockBuddy
                 yaw += diff * 0.12;
                 if (Math.Abs(diff) < 0.01) { yaw = yawTarget; yawTarget = double.NaN; }
             }
+            // 压扁弹簧: 点击给初速度, 阻尼振荡回弹
+            squashVel += (-squash * 90 - squashVel * 7) * 0.016;
+            squash += squashVel * 0.016;
+            if (Math.Abs(squash) > 0.22) squash = Math.Sign(squash) * 0.22;
+            double breathe = walk ? 0 : Math.Sin(s * 1.6) * 0.006; // 待机呼吸
             Transform3DGroup g = new Transform3DGroup();
             g.Children.Add(new TranslateTransform3D(0, -16 + bob, 0));
+            g.Children.Add(new ScaleTransform3D(1 - squash * 0.55 + breathe, 1 + squash, 1 - squash * 0.55 + breathe));
             g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(0, 1, 0), yaw * 180 / Math.PI)));
             g.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0), pitch * 180 / Math.PI)));
             g.Children.Add(new TranslateTransform3D(0, 16, 0));
             rootGroup.Transform = g;
+            if (capeGroup != null)
+            {
+                Transform3DGroup cg = new Transform3DGroup();
+                cg.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(1, 0, 0),
+                    (walk ? 14 + Math.Sin(s * 7) * 5 : 5 + Math.Sin(s * 1.6) * 2))));
+                cg.Children.Add(new TranslateTransform3D(0, 23, -2.6));
+                capeGroup.Transform = cg;
+            }
             camera.Position = new Point3D(0, 17, camDist);
             SetSwing(armR, swing); SetSwing(armL, -swing);
             SetSwing(legR, -swing); SetSwing(legL, swing);
@@ -699,6 +784,7 @@ namespace BlockBuddy
                 byte[] px = new byte[w * h * 4];
                 fc.CopyPixels(px, w * 4, 0);
                 byte[] outPx = new byte[16 * 32 * 4];
+                byte[] outerMask = new byte[16 * 32]; bool markOuter = false;
                 // 源矩形 (64 坐标系) -> 目标位置; slim 手臂 3 宽靠透明列判断
                 bool slim = false;
                 if (!legacy)
@@ -720,6 +806,7 @@ namespace BlockBuddy
                             byte a = px[si + 3];
                             if (a < 10) continue;
                             int di = ((dy + y) * 16 + dx + x) * 4;
+                            if (markOuter) outerMask[(dy + y) * 16 + dx + x] = 1;
                             if (a > 245) { Array.Copy(px, si, outPx, di, 4); }
                             else
                             {
@@ -731,7 +818,7 @@ namespace BlockBuddy
                         }
                 };
                 blit(8, 8, 8, 8, 4, 0, false);          // 头
-                blit(40, 8, 8, 8, 4, 0, false);         // 帽子层
+                markOuter = true; blit(40, 8, 8, 8, 4, 0, false); markOuter = false; // 帽子层
                 blit(20, 20, 8, 12, 4, 8, false);       // 身体
                 blit(44, 20, armW, 12, 4 - armW, 8, false); // 右臂
                 blit(4, 20, 4, 12, 4, 20, false);       // 右腿
@@ -742,6 +829,7 @@ namespace BlockBuddy
                 }
                 else
                 {
+                    markOuter = true;
                     blit(20, 32, 8, 12, 4, 8, false);   // 衣服层
                     blit(44, 32, armW, 12, 4 - armW, 8, false);
                     blit(36, 52, armW, 12, 12, 8, false); // 左臂
@@ -749,11 +837,23 @@ namespace BlockBuddy
                     blit(4, 32, 4, 12, 4, 20, false);   // 裤子层
                     blit(20, 52, 4, 12, 8, 20, false);  // 左腿
                     blit(4, 52, 4, 12, 8, 20, false);
+                    markOuter = false;
                 }
+                // 体素侧面感: 外层像素右/下边缘压暗, 像小方块的侧面
+                for (int y = 0; y < 32; y++)
+                    for (int x = 0; x < 16; x++)
+                    {
+                        if (outerMask[y * 16 + x] == 0) continue;
+                        bool edge = (x == 15 || outerMask[y * 16 + x + 1] == 0) ||
+                                    (y == 31 || outerMask[(y + 1) * 16 + x] == 0);
+                        if (!edge) continue;
+                        int di = (y * 16 + x) * 4;
+                        for (int c = 0; c < 3; c++) outPx[di + c] = (byte)(outPx[di + c] * 0.72);
+                    }
                 WriteableBitmap wb = new WriteableBitmap(16, 32, 96, 96, PixelFormats.Bgra32, null);
                 wb.WritePixels(new Int32Rect(0, 0, 16, 32), outPx, 16 * 4, 0);
                 wb.Freeze();
-                return wb;
+                return NearestUpscale(wb, 8); // 128x256 实色像素块, 显示时整数倍缩放不糊
             }
             catch { return null; }
         }
@@ -789,10 +889,10 @@ namespace BlockBuddy
                 scene.Children.Add(shadow);
                 Image img = new Image();
                 img.Source = SkinFrontPreview(f);
-                img.Width = 66; img.Height = 132;
+                img.Width = 64; img.Height = 128; img.Stretch = Stretch.Fill;
                 img.HorizontalAlignment = HorizontalAlignment.Center;
                 img.VerticalAlignment = VerticalAlignment.Bottom;
-                img.Margin = new Thickness(0, 0, 0, 22);
+                img.Margin = new Thickness(0, 0, 0, 24);
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.NearestNeighbor);
                 scene.Children.Add(img);
                 previewHost.Child = scene;
@@ -821,7 +921,7 @@ namespace BlockBuddy
         }
         ControlTemplate SkinTileTemplate()
         {
-            string xaml = "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" TargetType=\"Button\">"
+            string xaml = "<ControlTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" TargetType=\"Button\">"
                 + "<Border x:Name=\"bd\" CornerRadius=\"7\" Background=\"{TemplateBinding Background}\" "
                 + "BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"{TemplateBinding BorderThickness}\" "
                 + "Padding=\"{TemplateBinding Padding}\" RenderTransformOrigin=\"0.5,0.5\">"
@@ -989,6 +1089,11 @@ namespace BlockBuddy
         {
             win.Dispatcher.BeginInvoke(new Action(delegate { F<TextBlock>("RunMsg").Text = text; }));
         }
+        bool IsLocalAiUrl(string url)
+        {
+            string u = (url ?? "").Trim().ToLowerInvariant();
+            return u.Contains("://localhost") || u.Contains("://127.") || u.Contains("://[::1]") || u.Contains("://0.0.0.0");
+        }
         void TestAi()
         {
             F<TextBlock>("AiMsg").Text = "测试中…";
@@ -997,8 +1102,9 @@ namespace BlockBuddy
                 string result;
                 try
                 {
+                    if (IsLocalAiUrl(S("aiBaseUrl"))) throw new Exception("不支持本地运行 AI：接口地址不能是本机地址，请选云端服务商");
                     string apiKey = CleanKey(S("aiApiKey"));
-                    if (apiKey == "") throw new Exception("还没填 AI 密钥，现在是本地规则模式");
+                    if (apiKey == "") throw new Exception("还没填云端 AI 密钥，现在是基础模式");
                     if (S("aiBaseUrl").Contains("deepseek") && !apiKey.StartsWith("sk-"))
                         throw new Exception("密钥格式不对：DeepSeek 密钥是 sk- 开头，你填的不是。去 DeepSeek 开放平台复制 API Key 重新填，不要填账号密码。");
                     string baseUrl = S("aiBaseUrl").TrimEnd('/');
@@ -1042,7 +1148,8 @@ namespace BlockBuddy
             string baseUrl = F<TextBox>("TxtAiUrl").Text.Trim().TrimEnd('/');
             string key = CleanKey(F<PasswordBox>("TxtAiKey").Password);
             if (key == "") key = CleanKey(S("aiApiKey"));
-            if (baseUrl == "") { F<TextBlock>("AiMsg").Text = "先选服务商或填接口地址"; return; }
+            if (baseUrl == "") { F<TextBlock>("AiMsg").Text = "先选云端服务商"; return; }
+            if (IsLocalAiUrl(baseUrl)) { F<TextBlock>("AiMsg").Text = "不支持本地运行 AI：接口地址不能是本机地址，请选云端服务商"; return; }
             if (key == "") { F<TextBlock>("AiMsg").Text = "先填密钥，再点读取模型"; return; }
             F<TextBlock>("AiMsg").Text = "正在读取模型列表…";
             string curModel = F<ComboBox>("CmbAiModel").Text.Trim();
@@ -1142,7 +1249,7 @@ namespace BlockBuddy
             }
             catch { }
             string stateText = running ? (spawned ? "已进服" : "启动中") : "没运行";
-            string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "AI 大脑已启用" : "本地规则模式（没填密钥也能玩）";
+            string aiMode = B("aiEnabled") && S("aiApiKey") != "" ? "AI 大脑已启用" : "基础模式（没填云端 API 密钥也能玩）";
             F<TextBlock>("TopStatus").Text = stateText;
             Color dotColor = !running ? Color.FromRgb(0x8A, 0x8D, 0x7E)
                 : spawned ? Color.FromRgb(0x4C, 0x8C, 0x3A) : Color.FromRgb(0xC0, 0x39, 0x2B);

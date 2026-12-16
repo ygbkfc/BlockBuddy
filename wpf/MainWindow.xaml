@@ -228,11 +228,9 @@
         <DockPanel>
           <StackPanel DockPanel.Dock="Top" Margin="20,20,16,6">
             <StackPanel Orientation="Horizontal">
-              <Border Width="44" Height="44" CornerRadius="8" Background="#3A4136"
-                      BorderBrush="#4A5244" BorderThickness="1">
-                <Image x:Name="LogoImg" Width="34" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
-                       RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-              </Border>
+              <!-- 侧栏 Logo: F 方块对话图标自带深色圆角底, 满格显示不套双框 -->
+              <Image x:Name="LogoImg" Width="44" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center"
+                     RenderOptions.BitmapScalingMode="HighQuality"/>
               <StackPanel Margin="12,3,0,0">
                 <TextBlock Text="BlockBuddy" FontSize="16.5" FontWeight="Bold" Foreground="#F2F3EC"/>
                 <TextBlock Text="方块伙伴" FontSize="12" Foreground="#9AA08F" Margin="0,3,0,0"/>
@@ -352,6 +350,7 @@
                   <Button x:Name="BtnFront" Style="{StaticResource SmallBtn}" Content="正面"/>
                   <Button x:Name="BtnBack" Style="{StaticResource SmallBtn}" Content="背面"/>
                   <CheckBox x:Name="ChkAutoRotate" Content="自动旋转" VerticalAlignment="Center" FontSize="13"/>
+                  <CheckBox x:Name="ChkCape" Content="披风" VerticalAlignment="Center" FontSize="13" Margin="10,0,0,0"/>
                 </WrapPanel>
               </StackPanel>
               <Border x:Name="ViewportHost" CornerRadius="6" ClipToBounds="True" Cursor="Hand"
@@ -386,7 +385,7 @@
                   </Grid>
                   <Ellipse Width="128" Height="20" HorizontalAlignment="Center" VerticalAlignment="Bottom"
                            Margin="0,0,0,40" Fill="#2E4023" Opacity="0.20"/>
-                  <Viewport3D x:Name="SkinViewport"/>
+                  <Viewport3D x:Name="SkinViewport" SnapsToDevicePixels="True"/>
                 </Grid>
               </Border>
             </DockPanel>
@@ -551,7 +550,6 @@
                 <ComboBoxItem Content="豆包" Tag="https://ark.cn-beijing.volces.com/api/v3"/>
                 <ComboBoxItem Content="OpenAI" Tag="https://api.openai.com/v1"/>
                 <ComboBoxItem Content="硅基流动" Tag="https://api.siliconflow.cn/v1"/>
-                <ComboBoxItem Content="自定义" Tag=""/>
               </ComboBox>
             </Grid>
             <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
@@ -577,7 +575,7 @@
                          Text="密钥只存在这台电脑的 settings.json 里，不上传。"/>
             </Border>
             <TextBlock Style="{StaticResource Note}" Margin="104,14,0,0"
-              Text="费用按服务商的用量算，聊天这种小用量一般很便宜。怕花钱就关掉 AI 大脑，本地规则照样能生存陪玩，只是聊天笨一点。"/>
+              Text="AI 只走云端 API，不在本机运行模型，手机电脑都不用跑大模型。费用按服务商用量算；怕花钱就关掉 AI 大脑，基础模式照样能生存陪玩，只是聊天笨一点。"/>
           </StackPanel>
           <StackPanel Grid.Column="2">
             <TextBlock Style="{StaticResource SecHead}" Text="说明"/>
@@ -585,7 +583,7 @@
             <TextBlock Style="{StaticResource Note}"
               Text="选服务商会自动填接口地址。填好密钥点「读取模型」，从列表里选一个模型名，不用手打。"/>
             <TextBlock Style="{StaticResource Note}" Margin="0,10,0,0"
-              Text="AI 只负责理解和说话，挖矿建房打怪这些动作还是本地技能执行。没填密钥或连不上，会自动用本地规则模式，不会崩。"/>
+              Text="云端 AI 只负责理解和说话；走路、砍树、保命这些是机器人身体的基础生存逻辑，不是 AI 模型。没填密钥或连不上，就用基础模式，不会崩。"/>
             <TextBlock Style="{StaticResource Note}" Margin="0,10,0,0"
               Text="DeepSeek 的密钥在开放平台创建，一般是 sk- 开头；模型选 deepseek-chat。"/>
             <TextBlock Style="{StaticResource SecHead}" Text="常用模型" Margin="0,22,0,0"/>
