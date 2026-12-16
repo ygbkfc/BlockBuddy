@@ -498,15 +498,15 @@
               <TextBlock Grid.Column="3" Style="{StaticResource RowLbl}" Text="主人游戏名"/>
               <TextBox x:Name="TxtOwner" Grid.Column="4" Style="{StaticResource Inp}"/>
             </Grid>
-            <CheckBox x:Name="ChkVia" Content="用翻译工具进服（ViaProxy）" Margin="104,10,0,0"/>
+            <CheckBox x:Name="ChkVia" Content="用翻译工具进服（ViaProxy）" Margin="104,8,0,0"/>
             <TextBlock x:Name="VersionHint" Style="{StaticResource Note}" Margin="104,7,0,0"/>
             <TextBlock x:Name="VersionSync" Style="{StaticResource Note}" Margin="104,3,0,0"/>
 
-            <TextBlock Style="{StaticResource SecHead}" Text="状态" Margin="0,15,0,0"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="状态" Margin="0,10,0,0"/>
             <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,6"/>
             <TextBlock x:Name="StatText" FontSize="13.5" Foreground="#3A3D34" LineHeight="24" Margin="0,4,0,0" Text="没运行"/>
 
-            <TextBlock Style="{StaticResource SecHead}" Text="发话" Margin="0,15,0,0"/>
+            <TextBlock Style="{StaticResource SecHead}" Text="发话" Margin="0,10,0,0"/>
             <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,10"/>
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBox x:Name="TxtSay" Style="{StaticResource Inp}"/>
@@ -518,8 +518,8 @@
               <Button x:Name="BtnSave1" Style="{StaticResource PrimaryBtn}" Content="保存设置"/>
             </WrapPanel>
             <TextBlock x:Name="RunMsg" Margin="0,8,0,0" FontSize="13" Foreground="#55584E" TextWrapping="Wrap"/>
-            <TextBlock Style="{StaticResource Note}" Margin="0,9,0,0"
-              Text="游戏里喊：BlockBuddy 跟着我 / 停下 / 自己玩 / 你在哪。没人在线它不对空气说话。"/>
+            <TextBlock Style="{StaticResource Note}" Margin="0,7,0,0"
+              Text="游戏里喊 BlockBuddy 跟着我 / 停下 / 自己玩 / 你在哪。"/>
           </StackPanel>
         </Grid>
 

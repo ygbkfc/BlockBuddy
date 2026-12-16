@@ -293,7 +293,7 @@ namespace BlockBuddy
             else if (NewerThan(v, "26.4"))
                 hint = v + " 是官方新版，翻译工具目前支持到 26.4，这个版本可能进不去，技能兼容性也待验证，不假装全支持。";
             else if (NewerThan(v, "26.1"))
-                hint = v + " 不能直连，已开翻译工具（机器人说 26.1 转 " + v + "）。新版技能兼容待验证。";
+                hint = v + " 不能直连，已开翻译工具转 26.1。新版技能兼容待验证。";
             else
                 hint = v + " 不能直连，已开翻译工具（机器人说 26.1 转 " + v + " 进服）。";
             if (NeedsVia(v) && chk.IsChecked != true)
