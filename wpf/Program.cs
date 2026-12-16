@@ -60,6 +60,7 @@ namespace BlockBuddy
         string appDir, settingsFile, skinDir, runtimeDir, logFile, cmdFile;
         Dictionary<string, object> settings;
         Process botProc, viaProc;
+        DateTime stoppedAtUtc = DateTime.MinValue; // 手动停止后旧心跳90秒内不冒充运行中
         double yaw = 0.5, pitch = 0.12, camDist = 58, yawTarget = double.NaN;
         double squash = 0, squashVel = 0, dragDist = 0; bool capeOn = false;
         string animMode = "idle";
@@ -1468,13 +1469,34 @@ namespace BlockBuddy
             }
             catch { return 0; }
         }
+        bool HeartbeatFresh()
+        {
+            try
+            {
+                string[] lines = Tail(logFile, 400);
+                DateTime last = DateTime.MinValue;
+                foreach (string l in lines)
+                {
+                    if (!l.Contains("[heartbeat]")) continue;
+                    Match ts = Regex.Match(l, @"^\[([0-9T:\.\-]+Z)\]");
+                    DateTime parsed;
+                    if (ts.Success && DateTime.TryParse(ts.Groups[1].Value, null,
+                        System.Globalization.DateTimeStyles.AdjustToUniversal, out parsed)) last = parsed;
+                }
+                return last != DateTime.MinValue && (DateTime.UtcNow - last).TotalSeconds < 90;
+            }
+            catch { return false; }
+        }
         bool BotRunning()
         {
-            return (botProc != null && !botProc.HasExited) || ExternalBotPid() > 0;
+            // 与状态显示同一口径: 本窗口进程/bot.pid/90秒内心跳任一成立=运行中, 停止按钮不再矛盾无效果
+            return (botProc != null && !botProc.HasExited) || ExternalBotPid() > 0 ||
+                (HeartbeatFresh() && (DateTime.UtcNow - stoppedAtUtc).TotalSeconds > 120);
         }
         void StartBot()
         {
             if (BotRunning()) { Msg("机器人已经在运行"); return; }
+            stoppedAtUtc = DateTime.MinValue;
             if (S("serverHost") == "") { Msg("先填服务器地址再启动"); return; }
             if (NeedsVia(S("serverVersion")) && !B("useViaProxy"))
             {
@@ -1529,6 +1551,7 @@ namespace BlockBuddy
                     if (S("ownerName") != "") psi.EnvironmentVariables["MC_OWNER"] = S("ownerName");
                     if (!BB("autoSurvival")) psi.EnvironmentVariables["MC_NO_AUTO"] = "1";
                     botProc = Process.Start(psi);
+                    try { File.WriteAllText(Path.Combine(core, "bot.pid"), botProc.Id.ToString()); } catch { }
                     botProc.OutputDataReceived += delegate(object s2, DataReceivedEventArgs e)
                     { if (e.Data != null) try { File.AppendAllText(logFile, e.Data + "\n"); } catch { } };
                     botProc.ErrorDataReceived += delegate(object s2, DataReceivedEventArgs e)
@@ -1543,27 +1566,44 @@ namespace BlockBuddy
         }
         void StopBot()
         {
-            if (!BotRunning()) { Msg("机器人没在运行"); return; }
+            if (!BotRunning()) { Msg("机器人没在运行"); RefreshStatus(); return; }
+            stoppedAtUtc = DateTime.UtcNow;
+            Msg("正在停止机器人…");
             try { File.AppendAllText(cmdFile, "quit\n"); } catch { }
             Process p = (botProc != null && !botProc.HasExited) ? botProc : null;
             if (p == null) { try { p = Process.GetProcessById(ExternalBotPid()); } catch { } }
             botProc = null;
             Thread th = new Thread(delegate()
             {
-                // 面板启动的机器人先通知面板手动停止, 免得防杀自愈又拉起来
+                // 先通知面板手动停止(取消自动拉起+杀外部进程), 再自己杀进程兜底, 最后验真停
                 try
                 {
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8791/api/stop");
-                    req.Method = "POST"; req.Timeout = 3000; req.ContentLength = 0;
+                    req.Method = "POST"; req.Timeout = 5000; req.ContentLength = 0;
                     req.GetResponse().Close();
                 }
                 catch { }
-                Thread.Sleep(1500);
+                Thread.Sleep(1200);
                 try { if (p != null && !p.HasExited) p.Kill(); } catch { }
+                try
+                {
+                    int pid = ExternalBotPid();
+                    if (pid > 0) Process.GetProcessById(pid).Kill();
+                }
+                catch { }
                 try { if (viaProc != null && !viaProc.HasExited) viaProc.Kill(); } catch { }
+                try { File.Delete(Path.Combine(S("coreDir"), "bot.pid")); } catch { }
+                // 验真停: 等进程消失(心跳90秒过期前先以进程为准), 没停掉如实报不假报已停止
+                bool stopped = false;
+                for (int i = 0; i < 10; i++)
+                {
+                    Thread.Sleep(500);
+                    if ((p == null || p.HasExited) && ExternalBotPid() == 0) { stopped = true; break; }
+                }
+                Msg(stopped ? "已停止机器人（真停，不自动拉起）" : "停止没完全生效：进程还在，再点一次停止");
+                win.Dispatcher.BeginInvoke(new Action(delegate { RefreshStatus(); }));
             });
             th.IsBackground = true; th.Start();
-            Msg("已停止机器人");
         }
         void SendCmd(string cmd)
         {
@@ -2297,7 +2337,8 @@ namespace BlockBuddy
             }
             catch { }
             // 心跳兜底: 90秒内有心跳就是在服里, 进程文件读不到也不误报没运行
-            if (!running && spawned && (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds < 90)
+            if (!running && spawned && (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds < 90 &&
+                (DateTime.UtcNow - stoppedAtUtc).TotalSeconds > 120)
                 running = true;
             if (!running) { pos = "-"; hp = "-"; food = "-"; spawned = false; }
             string stateText = running ? (spawned ? "已进服" : "启动中") : "没运行";

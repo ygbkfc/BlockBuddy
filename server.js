@@ -67,7 +67,7 @@ const state = {
   logFile: path.join(RUNTIME, 'bot.log'),
   cmdFile: path.join(RUNTIME, 'commands.txt'),
   lastError: '', aiLog: [],
-  intentionalStop: true, restartCount: 0, restartWindowAt: 0
+  intentionalStop: false, restartCount: 0, restartWindowAt: 0, restartTimer: null
 }
 // 防杀自愈: 面板自身异常不崩进程, 只记日志
 process.on('uncaughtException', e => { try { appendLog('面板未捕获异常(已兜底不退出): ' + (e && e.message)) } catch {} })
@@ -117,11 +117,12 @@ function parseStatus () {
   const lines = tailFile(state.logFile, 400)
   const coreLines = tailFile(path.join(settings.coreDir, 'bot.log'), 200)
   const all = lines.length ? lines : coreLines
-  let pos = null, hp = null, food = null, mode = '', spawned = false
+  let pos = null, hp = null, food = null, mode = '', spawned = false, lastHeartbeatAt = 0
   const chat = []
   for (const l of all) {
     const hb = l.match(/\[heartbeat\]\s*(-?\d+),(-?\d+),(-?\d+)\s+hp\s+([\d.]+)\s+food\s+(\d+)\s*(.*)/)
-    if (hb) { pos = [hb[1], hb[2], hb[3]].map(Number); hp = Number(hb[4]); food = Number(hb[5]); mode = hb[6] || ''; spawned = true }
+    if (hb) { pos = [hb[1], hb[2], hb[3]].map(Number); hp = Number(hb[4]); food = Number(hb[5]); mode = hb[6] || ''; spawned = true
+      const ts = l.match(/^\[([^\]]+)\]/); const t = ts ? Date.parse(ts[1]) : NaN; if (!isNaN(t)) lastHeartbeatAt = t }
     if (l.includes('spawned as')) spawned = true
     if (l.includes('[bot] disconnected') || l.includes('[bot] kicked')) spawned = false
     const c = l.match(/\[chat\]\s*<([^>]+)>\s*(.*)/)
@@ -139,9 +140,12 @@ function parseStatus () {
     const pid = Number(fs.readFileSync(path.join(settings.coreDir, 'bot.pid'), 'utf8').trim())
     if (pid) { process.kill(pid, 0); externalAlive = true }
   } catch {}
-  const running = !!state.botProc || externalAlive
+  // 状态统一口径: 进程活着或90秒内心跳=运行中(与WPF一致), 手动停止后心跳过期即没运行不矛盾
+  const heartbeatFresh = lastHeartbeatAt > 0 && Date.now() - lastHeartbeatAt < 90000
+  const running = !!state.botProc || externalAlive || (heartbeatFresh && !state.intentionalStop) // 手动停止后旧心跳不冒充运行中
   return {
-    running, spawned: running && spawned, pos: running ? pos : null, hp: running ? hp : null, food: running ? food : null, mode,
+    running, spawned: running && spawned && (heartbeatFresh || !!state.botProc), pos: running ? pos : null, hp: running ? hp : null, food: running ? food : null, mode,
+    intentionalStop: state.intentionalStop,
     startedAt: state.startedAt, lastError: state.lastError,
     chat: chat.slice(-30), plan,
     inventoryNote: '背包由机器人核心管理, 面板显示位置/血量/饥饿/计划; 问它“你有什么”可在游戏里查看。',
@@ -675,6 +679,7 @@ function cookedReserve () {
 }
 function dispatchSkill (skill, args) {
   if (!skill) return false
+  if (state.intentionalStop && skill !== 'stop') { appendLog(`手动停止状态拦截 AI ${skill}: 不自动派发不拉起`); return false }
   // 硬规则: 食物储备没补起来(身上熟食>=16)不许赶路远行, AI 选 travel 也拦截改采食储备
   if (skill === 'idle' || (skill === 'wander' && !(args && args.purpose))) {
     appendLog(`无目标 ${skill} 拦截: 转 develop 按发育计划干活, 不乱动不罚站`)
@@ -1043,7 +1048,6 @@ function sendCommand (cmd) {
 
 // ---------- 启停机器人 ----------
 function startBot (cb) {
-  state.intentionalStop = false
   if (state.botProc) return cb(null, '机器人已经在运行')
   if (!settings.serverHost) return cb(new Error('先填服务器地址再启动'))
   // 直连只支持到 26.1 (Mineflayer testedVersions), 其余版本自动开翻译工具
@@ -1055,6 +1059,8 @@ function startBot (cb) {
   coreBotAlive((alive, pid) => {
     if (alive) return cb(new Error(`已有机器人在运行（旧双击启动, pid ${pid}）, 先停掉它再用面板启动, 避免同名顶号`))
     const launch = () => {
+      state.intentionalStop = false // 真正启动才解除手动停止, 启动失败/已运行不误解除防自动拉起
+      if (state.restartTimer) { clearTimeout(state.restartTimer); state.restartTimer = null }
       const env = {
         ...process.env,
         MC_HOST: settings.useViaProxy ? '127.0.0.1' : settings.serverHost,
@@ -1088,7 +1094,7 @@ function startBot (cb) {
             state.restartCount++
             const delay = Math.min(30000, 5000 * state.restartCount)
             appendLog(`非手动退出, ${delay / 1000}秒后自动拉起(第${state.restartCount}次)`)
-            setTimeout(() => { if (!state.intentionalStop && !state.botProc) startBot(() => {}) }, delay)
+            state.restartTimer = setTimeout(() => { state.restartTimer = null; if (!state.intentionalStop && !state.botProc) startBot(() => {}) }, delay)
           } else appendLog('自动拉起已达上限(1小时10次), 停下等人工检查')
         }
       })
@@ -1119,16 +1125,24 @@ function startBot (cb) {
 }
 function stopBot (cb) {
   state.intentionalStop = true // 手动停止不自动拉起
-  if (!state.botProc) {
-    if (state.viaProc) { try { state.viaProc.kill() } catch {}; state.viaProc = null } // 停机器人顺带关翻译工具省内存
-    return cb(null, '机器人没在运行（面板启动的）')
-  }
-  try { sendCommand('quit') } catch {}
+  if (state.restartTimer) { clearTimeout(state.restartTimer); state.restartTimer = null } // 取消已排队的自动拉起
   const proc = state.botProc
-  setTimeout(() => { try { proc.kill() } catch {} }, 1500)
   state.botProc = null
-  if (state.viaProc) { try { state.viaProc.kill() } catch {}; state.viaProc = null }
-  cb(null, '已停止机器人')
+  // 外部启动(WPF/旧入口)的机器人也真停: 按bot.pid杀进程, 不只认面板子进程
+  let externalPid = 0
+  try { externalPid = Number(fs.readFileSync(path.join(settings.coreDir, 'bot.pid'), 'utf8').trim()) || 0 } catch {}
+  const wasRunning = !!proc || externalPid > 0
+  try { sendCommand('quit') } catch {}
+  setTimeout(() => {
+    try { if (proc) proc.kill() } catch {}
+    if (externalPid && (!proc || externalPid !== proc.pid)) {
+      try { process.kill(externalPid) } catch {}
+    }
+    try { fs.unlinkSync(path.join(settings.coreDir, 'bot.pid')) } catch {}
+  }, 800)
+  if (state.viaProc) { try { state.viaProc.kill() } catch {}; state.viaProc = null } // 停机器人顺带关翻译工具省内存
+  appendLog(wasRunning ? '手动停止机器人: 已发quit并杀进程, 不自动拉起' : '手动停止: 机器人没在运行, 已置手动停止不自动拉起')
+  cb(null, wasRunning ? '已停止机器人（真停，不自动拉起）' : '机器人没在运行，已保持停止不自动拉起')
 }
 
 // ---------- HTTP ----------
