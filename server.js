@@ -195,6 +195,10 @@ function memorySummary () {
     const parts = []
     for (const n of arr('playerNotes')) if (n.note) parts.push(`玩家${n.name}: ${String(n.note).slice(0, 60)}`)
     for (const p of arr('places')) parts.push(`地点${p.name}在${p.x},${p.z}`)
+    for (const c of arr('chests')) {
+      const inside = Object.entries(c.items || {}).map(([n, n2]) => `${n}x${n2}`).join(',')
+      parts.push(`自己的临时储物箱在${c.x},${c.y},${c.z}, 里面有${inside || '空'}(retrieve 取)`)
+    }
     if (mem.markedLocation) parts.push(`标记地点${mem.markedLocation.x},${mem.markedLocation.z}(先不去)`)
     for (const e of arr('lessons').slice(-5)) parts.push('教训: ' + String(e.text || '').slice(0, 60))
     const plans = arr('plans')
@@ -318,9 +322,11 @@ function memoryMutate (action, cat, entry, title, body) {
 const SKILL_CATALOG = [
   'follow{player}跟随', 'come{player}走到玩家身边', 'goto{x,y,z}寻路', 'collect{block,count}收集方块',
   'mine{ore,count}挖矿', 'craft{item,count}合成', 'fight{}打怪', 'flee{}逃跑', 'eat{}吃东西',
-  'sleep{}找床睡觉', 'build{blueprint:"shelter"}搭临时小屋', 'wander{}探索', 'idle{}待机', 'stop{}停下'
+  'sleep{}找床睡觉', 'build{blueprint:"shelter"}搭临时小屋',
+  'organize{}整理背包(合并分区,满了自动存箱)', 'store{item,count}或{allMaterials:true}把材料存进自己的箱子并记住内容',
+  'retrieve{item,count}按记忆去箱子取物', 'wander{}探索', 'idle{}待机', 'stop{}停下'
 ].join('; ')
-const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'wander', 'idle', 'stop'])
+const SKILL_NAMES = new Set(['follow', 'come', 'goto', 'collect', 'mine', 'craft', 'fight', 'flee', 'eat', 'sleep', 'build', 'organize', 'store', 'retrieve', 'wander', 'idle', 'stop'])
 let lastSkillResults = [] // 执行结果反馈给下一次决策
 function structuredState () {
   // 优先用机器人核心每5秒输出的结构化 [state] {...}; 没有就退回心跳拼凑
@@ -388,7 +394,7 @@ setInterval(async () => {
   try {
     const sys = decisionSystemPrompt() +
       `\n你的结构化状态: ${JSON.stringify(structuredState())}\n最近技能结果: ${JSON.stringify(collectSkillResults())}` +
-      `\n根据状态决定下一步: 饿了 eat, 夜晚 sleep, 有怪 fight/flee, 缺材料 collect/mine/craft, 没事 wander 或跟随玩家。正在执行的技能没出问题就 skill 留空别打断。`
+      `\n根据状态决定下一步: 饿了 eat, 夜晚 sleep, 有怪 fight/flee, 缺材料 collect/mine/craft, 背包乱或快满 organize, 材料多 store 存箱子, 需要箱子里的东西 retrieve(看状态 chests 里记的内容), 没事 wander 或跟随玩家。正在执行的技能没出问题就 skill 留空别打断。`
     const out = await aiChat([
       { role: 'system', content: sys },
       { role: 'user', content: '现在该做什么? 只输出 JSON。' }
@@ -608,7 +614,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/command' && req.method === 'POST') {
       const { command } = await readBody(req)
-      const allowed = /^(say .+|follow \S+|come \S+|stop|survival|jump|status|needs|travel -?\d+ -?\d+|goto -?\d+ -?\d+ -?\d+|skill (follow|come|goto|collect|mine|craft|fight|flee|eat|sleep|build|wander|idle|stop) \{.*\})$/
+      const allowed = /^(say .+|follow \S+|come \S+|stop|survival|jump|status|needs|travel -?\d+ -?\d+|goto -?\d+ -?\d+ -?\d+|skill (follow|come|goto|collect|mine|craft|fight|flee|eat|sleep|build|organize|store|retrieve|wander|idle|stop) \{.*\})$/
 
       if (!allowed.test(command || '')) return json(res, 400, { ok: false, error: '指令不在白名单' })
       if (!state.botProc) return json(res, 400, { ok: false, error: '机器人没运行, 先启动' })

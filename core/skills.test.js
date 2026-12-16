@@ -1,0 +1,270 @@
+'use strict'
+/* 假机器人单测: organize 合并分区 / store 合成放置存入写记忆 / retrieve 查记忆取物更新记忆。
+ * 运行(需 vec3 等依赖, 在机器人核心目录或带 NODE_PATH):
+ *   NODE_PATH=<core>/node_modules node core/skills.test.js
+ */
+const assert = require('assert')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { Vec3 } = require('vec3')
+const skillsLib = require('./skills')
+const { _test } = skillsLib
+
+const IDS = new Map()
+let nextId = 1
+function idOf (name) { if (!IDS.has(name)) IDS.set(name, nextId++); return IDS.get(name) }
+function nameOf (id) { for (const [n, i] of IDS) if (i === id) return n; return null }
+
+function makeBot (invSpec, worldSpec = {}) {
+  const slots = new Map()
+  let autoSlot = 9
+  function addItem (name, count, slot) {
+    if (slot == null) {
+      for (const i of slots.values()) {
+        if (i.name === name && i.count < 64) { const add = Math.min(64 - i.count, count); i.count += add; count -= add; if (!count) return }
+      }
+      while (slots.has(autoSlot)) autoSlot++
+      slot = autoSlot
+    }
+    slots.set(slot, { name, count, type: idOf(name), slot, stackSize: 64, metadata: 0 })
+  }
+  function removeItem (name, count) {
+    for (const i of [...slots.values()].sort((a, b) => a.slot - b.slot)) {
+      if (i.name !== name || count <= 0) continue
+      const take = Math.min(i.count, count); i.count -= take; count -= take
+      if (i.count <= 0) slots.delete(i.slot)
+    }
+    assert.strictEqual(count, 0, `removeItem ${name} 不够`)
+  }
+  for (const [slot, name, count] of invSpec) addItem(name, count, slot)
+  const world = new Map()
+  for (const [key, name] of Object.entries(worldSpec)) world.set(key, name)
+  const chestContents = new Map() // "x,y,z" -> [{name,count,type}]
+  const bot = {
+    entity: { position: new Vec3(0, 64, 0), yaw: 0, effects: {} },
+    entities: {}, players: {}, health: 20, food: 20,
+    time: { timeOfDay: 1000 }, game: { dimension: 'overworld' },
+    heldItem: null,
+    inventory: {
+      inventoryStart: 9, inventoryEnd: 45, hotbarStart: 36,
+      items: () => [...slots.values()].sort((a, b) => a.slot - b.slot)
+    },
+    registry: {
+      itemsByName: new Proxy({}, { get: (_, n) => ({ id: idOf(String(n)) }) }),
+      blocksByName: new Proxy({}, { get: (_, n) => ({ id: idOf(String(n)) }) })
+    },
+    on () {},
+    pathfinder: {
+      setMovements () {}, isMoving: () => false, isMining: () => false, isBuilding: () => false,
+      setGoal (goal) { if (goal && goal.x != null) bot.entity.position = new Vec3(goal.x, goal.y, goal.z) }
+    },
+    clearControlStates () {}, setControlState () {},
+    findBlocks: () => [],
+    findBlock ({ matching }) {
+      for (const [key, name] of world) {
+        if (idOf(name) === matching) {
+          const [x, y, z] = key.split(',').map(Number)
+          return { name, type: matching, position: new Vec3(x, y, z) }
+        }
+      }
+      return null
+    },
+    blockAt (v) {
+      const p = v.floored()
+      const name = world.get(`${p.x},${p.y},${p.z}`) || (p.y < 64 ? 'grass_block' : 'air')
+      return { name, type: idOf(name), position: p }
+    },
+    async moveSlotItem (src, dst) {
+      const a = slots.get(src); const b = slots.get(dst)
+      if (!a) return
+      if (!b) { slots.delete(src); a.slot = dst; slots.set(dst, a); return }
+      if (a.name === b.name) {
+        const add = Math.min(64 - b.count, a.count); b.count += add; a.count -= add
+        if (a.count <= 0) slots.delete(src)
+        return
+      }
+      slots.set(src, b); b.slot = src; slots.set(dst, a); a.slot = dst
+    },
+    recipesFor (id, _meta, times, table) {
+      const item = nameOf(id)
+      const count = n => bot.inventory.items().filter(i => i.name === n).reduce((s, i) => s + i.count, 0)
+      const planks = bot.inventory.items().filter(i => i.name.endsWith('_planks')).reduce((s, i) => s + i.count, 0)
+      if (item.endsWith('_planks')) {
+        const log = item.replace('_planks', '_log')
+        return count(log) >= times ? [{ item, result: { count: 4 } }] : []
+      }
+      if (item === 'crafting_table') return planks >= 4 * times ? [{ item, result: { count: 1 } }] : []
+      if (item === 'chest') return (table && planks >= 8 * times) ? [{ item, result: { count: 1 } }] : []
+      return []
+    },
+    async craft (recipe, times) {
+      const consumePlanks = n => {
+        for (const i of bot.inventory.items().filter(i => i.name.endsWith('_planks'))) {
+          const take = Math.min(i.count, n); removeItem(i.name, take); n -= take; if (!n) break
+        }
+        assert.strictEqual(n, 0)
+      }
+      if (recipe.item.endsWith('_planks')) { removeItem(recipe.item.replace('_planks', '_log'), times); addItem(recipe.item, 4 * times) } else if (recipe.item === 'crafting_table') { consumePlanks(4 * times); addItem('crafting_table', times) } else if (recipe.item === 'chest') { consumePlanks(8 * times); addItem('chest', times) }
+    },
+    async equip (item) { bot.heldItem = item },
+    async lookAt () {},
+    async placeBlock (ref, face) {
+      const target = ref.position.plus(face)
+      world.set(`${target.x},${target.y},${target.z}`, bot.heldItem.name)
+      removeItem(bot.heldItem.name, 1)
+    },
+    async openContainer (blk) {
+      const key = `${blk.position.x},${blk.position.y},${blk.position.z}`
+      if (!chestContents.has(key)) chestContents.set(key, [])
+      const inside = chestContents.get(key)
+      return {
+        inventoryStart: 27,
+        containerItems: () => inside.map(i => ({ ...i })),
+        async deposit (type, _m, count) {
+          const name = nameOf(type); removeItem(name, count)
+          const cur = inside.find(i => i.name === name)
+          if (cur) cur.count += count; else inside.push({ name, count, type })
+        },
+        async withdraw (type, _m, count) {
+          const name = nameOf(type)
+          const cur = inside.find(i => i.name === name)
+          assert(cur && cur.count >= count, '箱子里不够取')
+          cur.count -= count; if (cur.count <= 0) inside.splice(inside.indexOf(cur), 1)
+          addItem(name, count)
+        },
+        async close () {}
+      }
+    }
+  }
+  return { bot, slots, world, chestContents, addItem }
+}
+const invMap = bot => {
+  const m = {}
+  for (const i of bot.inventory.items()) m[i.name] = (m[i.name] || 0) + i.count
+  return m
+}
+
+const keepAlive = setInterval(() => {}, 1000) // skills 的 sleep 是 unref 定时器, 测试进程别提前退出
+async function main () {
+  // 纯逻辑: 分类/存入计划/记忆结构
+  assert.strictEqual(_test.classifyItem('wooden_pickaxe'), 'tool')
+  assert.strictEqual(_test.classifyItem('bread'), 'food')
+  assert.strictEqual(_test.classifyItem('oak_log'), 'material')
+  const plan = _test.depositPlan(
+    [{ name: 'oak_log', count: 20 }, { name: 'torch', count: 20 }, { name: 'bread', count: 5 }, { name: 'wooden_axe', count: 1 }],
+    { allMaterials: true })
+  assert.deepStrictEqual(plan.map(p => [p.name, p.count]), [['oak_log', 16], ['torch', 4]])
+  const mem0 = { lessons: ['别丢'] }
+  _test.recordChestInMemory(mem0, { x: 1, y: 64, z: 2 }, { oak_log: 16 }, null)
+  assert.strictEqual(mem0.lessons[0], '别丢')
+  assert.strictEqual(mem0.chests[0].items.oak_log, 16)
+  assert.strictEqual(mem0.places[0].name, '临时储物箱')
+  assert(mem0.places[0].note.includes('oak_logx16'))
+  assert.strictEqual(_test.findChestsForItem(mem0, 'oak_log', { x: 0, y: 64, z: 0 }).length, 1)
+  assert.strictEqual(_test.findChestsForItem(mem0, 'diamond', null).length, 0)
+  console.log('ok 纯逻辑 classify/depositPlan/recordChest/findChests')
+
+  // organize: 同类合并 + 工具/食物/随身/材料分区(快捷栏优先)
+  {
+    const { bot, slots } = makeBot([[9, 'oak_log', 30], [10, 'bread', 5], [11, 'wooden_pickaxe', 1],
+      [12, 'oak_log', 40], [13, 'torch', 20], [14, 'cobblestone', 64]])
+    const skills = skillsLib.attach(bot, { log: () => {} })
+    const r = await skills.run('organize', {})
+    assert(r.ok, r.detail)
+    assert.strictEqual(slots.get(36).name, 'wooden_pickaxe')
+    assert.strictEqual(slots.get(37).name, 'bread')
+    assert.strictEqual(slots.get(38).name, 'torch')
+    assert.strictEqual(slots.get(39).name, 'cobblestone')
+    assert.strictEqual(slots.get(40).name, 'oak_log'); assert.strictEqual(slots.get(40).count, 64)
+    assert.strictEqual(slots.get(41).name, 'oak_log'); assert.strictEqual(slots.get(41).count, 6)
+    assert(r.detail.includes('空位30格'), r.detail)
+    console.log('ok organize 合并分区:', r.detail)
+  }
+
+  // store: 没箱子没工作台 -> 锯/用木板合成工作台+箱子, 放安全点, 存材料, 写记忆; retrieve 取回更新记忆
+  {
+    const { bot } = makeBot([[9, 'oak_log', 20], [10, 'oak_planks', 20], [11, 'wooden_axe', 1],
+      [12, 'bread', 3], [13, 'torch', 20]])
+    const memory = { places: [], lessons: ['保命第一'] }
+    let saves = 0
+    const skills = skillsLib.attach(bot, {
+      log: () => {},
+      getMemory: () => memory,
+      saveMemory: m => { saves++; assert.strictEqual(m, memory) }
+    })
+    const r = await skills.run('store', { allMaterials: true })
+    assert(r.ok, r.detail)
+    assert.strictEqual(memory.chests.length, 1)
+    assert.strictEqual(memory.chests[0].items.oak_log, 16)
+    assert.strictEqual(memory.chests[0].items.torch, 4)
+    assert(memory.chests[0].updatedAt)
+    assert.strictEqual(memory.places[0].name, '临时储物箱')
+    assert(memory.places[0].note.includes('oak_logx16'), memory.places[0].note)
+    assert.strictEqual(memory.lessons[0], '保命第一')
+    assert(saves >= 1)
+    const inv = invMap(bot)
+    assert.strictEqual(inv.wooden_axe, 1); assert.strictEqual(inv.bread, 3)
+    assert.strictEqual(inv.oak_planks, 8); assert.strictEqual(inv.oak_log, 4); assert.strictEqual(inv.torch, 16)
+    assert.strictEqual(skills.state().chests[0].items.oak_log, 16)
+    console.log('ok store 合成放置存入写记忆:', r.detail)
+
+    bot.entity.position = new Vec3(30, 64, 30) // 走远了再按记忆找回去取
+    const r2 = await skills.run('retrieve', { item: 'oak_log', count: 10 })
+    assert(r2.ok, r2.detail)
+    assert.strictEqual(invMap(bot).oak_log, 14)
+    assert.strictEqual(memory.chests[0].items.oak_log, 6)
+    assert(memory.places[0].note.includes('oak_logx6'), memory.places[0].note)
+    console.log('ok retrieve 查记忆取物更新记忆:', r2.detail)
+
+    const r3 = await skills.run('retrieve', { item: 'diamond', count: 1 })
+    assert(!r3.ok && r3.detail.includes('记忆里没有'), r3.detail)
+    console.log('ok retrieve 记忆没有就报告:', r3.detail)
+  }
+
+  // store 缺材料明确报错, 不乱放箱子
+  {
+    const { bot } = makeBot([[9, 'iron_ingot', 5]])
+    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => ({}), saveMemory: () => {} })
+    const r = await skills.run('store', { allMaterials: true })
+    assert(!r.ok && r.detail.includes('材料不够') && r.detail.includes('12 木板'), r.detail)
+    console.log('ok store 缺材料报错:', r.detail)
+  }
+
+  // organize 背包满自动触发 store 存材料
+  {
+    const spec = [[9, 'wooden_pickaxe', 1]]
+    for (let s = 10; s < 45; s++) spec.push([s, 'material_' + s, 10])
+    const { bot } = makeBot(spec, { '2,64,0': 'chest' })
+    const memory = { chests: [{ x: 2, y: 64, z: 0, items: {}, updatedAt: null, note: '临时储物箱' }], places: [] }
+    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
+    const r = await skills.run('organize', {})
+    assert(r.ok, r.detail)
+    assert(r.detail.includes('背包满自动存材料'), r.detail)
+    assert.deepStrictEqual(invMap(bot), { wooden_pickaxe: 1 })
+    assert.strictEqual(Object.keys(memory.chests[0].items).length, 35)
+    console.log('ok organize 满包自动 store')
+  }
+
+  // 无回调时读写 memory.json 并保留其他字段
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-chest-'))
+    const file = path.join(dir, 'memory.json')
+    fs.writeFileSync(file, JSON.stringify({ otherField: '保留', places: [],
+      chests: [{ x: 2, y: 64, z: 0, items: {}, updatedAt: null, note: '临时储物箱' }] }))
+    const { bot } = makeBot([[9, 'iron_ingot', 5]], { '2,64,0': 'chest' })
+    const skills = skillsLib.attach(bot, { log: () => {}, memoryPath: file })
+    const r = await skills.run('store', { item: 'iron_ingot', count: 5 })
+    assert(r.ok, r.detail)
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.strictEqual(saved.otherField, '保留')
+    assert.strictEqual(saved.chests[0].items.iron_ingot, 5)
+    assert.strictEqual(saved.places[0].name, '临时储物箱')
+    assert.strictEqual(skills.state().chests[0].items.iron_ingot, 5)
+    console.log('ok memory.json 文件读写保留其他字段')
+  }
+
+  console.log('ALL PASS')
+  clearInterval(keepAlive)
+}
+main().catch(e => { console.error(e); process.exit(1) })
