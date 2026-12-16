@@ -51,3 +51,8 @@ setInterval(() => { if (bot.entity) console.log('[state] ' + JSON.stringify(skil
 - 单测：`node core/humanize.test.js`（零依赖隔离，不连机器人不写真实记忆）。
 - 待统一同步后接：死亡/发现等核心侧事件进经历流（需改 skills.js，本批避冲突未动）、
   游戏内天数（现用自然日做跨日反思，阈值反思为主）、记忆页展示反思/经历（WPF 未动）。
+
+## 面板↔核心协议版本（握手）
+- 当前协议 v1。核心目录放 `blockbuddy-core.json`：`{"protocol":1,"version":"核心版本号"}`。
+- 面板（server.js）启动机器人前握手：协议号不一致明确报错不启动；文件缺失=旧核心，警告后兼容启动。
+- 依赖版本以仓库根 `package.json`/`package-lock.json` 为准（mineflayer 4.39.1、mineflayer-pathfinder 2.4.5、vec3 0.2.0，Node ≥18），`npm ci && npm test` 在干净环境可复现全部单测。

@@ -10,9 +10,16 @@ const fs = require('fs')
 const path = require('path')
 const { spawn, execFile } = require('child_process')
 const net = require('net')
+const crypto = require('crypto')
 
-const APP_DIR = __dirname
+const IS_MAIN = require.main === module
+// BLOCKBUDDY_APP_DIR 仅供隔离测试/便携部署改数据目录; 代码与 public/ 仍在 __dirname
+const APP_DIR = process.env.BLOCKBUDDY_APP_DIR || __dirname
 const PORT = Number(process.env.APP_PORT || 8791)
+// 面板鉴权: 每次启动随机 token, 网页由服务端注入, WPF 读 runtime/panel-token.txt
+const PANEL_TOKEN = process.env.BLOCKBUDDY_PANEL_TOKEN || crypto.randomBytes(32).toString('hex')
+const CORE_PROTOCOL = 1 // 面板<->机器人核心协议版本, 见 README/core/README.md
+const PANEL_VERSION = '1.3.0'
 const SETTINGS_FILE = path.join(APP_DIR, 'settings.json')
 const RUNTIME = path.join(APP_DIR, 'runtime')
 const SKIN_DIR = path.join(APP_DIR, 'skins')
@@ -24,7 +31,7 @@ const DEFAULTS = {
   useViaProxy: true, viaProxyPort: 25568,
   botName: 'BlockBuddy', ownerName: '',
   coreDir: 'D:\\ygb13\\Documents\\work\\muse-bot',
-  aiEnabled: false, aiBaseUrl: 'https://api.openai.com/v1', aiApiKey: '', aiModel: 'gpt-4o-mini',
+  aiEnabled: false, aiBaseUrl: 'https://api.openai.com/v1', aiApiKey: '', aiModel: 'gpt-4o-mini', aiDailyLimit: 0, // 0=不限, 超限周期决策自动降频
   personality: 'playful', personalityCustom: '', role: 'default',
   behavior: {
     survivalFirst: true, chatFrequency: 5, prankFrequency: 2,
@@ -41,17 +48,52 @@ const PERSONALITIES = {
   quiet: '安静发育: 少说话, 专心生存发育, 只在重要事情和被问到时开口。'
 }
 
+// ---------- 数据可靠性: 原子写 + .bak 恢复 ----------
+// 写: 临时文件(同目录)+rename, 覆盖前把当前可解析版本复制为 .bak; 崩溃/断电不写坏原文件。
+const pendingErrors = [] // appendLog 定义前的关键错误先攒着, 定义后补记
+let errorSinkReady = false
+function noteEarlyError (msg) { if (errorSinkReady) recordError(msg); else pendingErrors.push(msg) }
+function atomicWriteFile (file, text) {
+  const dir = path.dirname(file)
+  fs.mkdirSync(dir, { recursive: true })
+  try { // 当前版本能解析才进 .bak, 坏文件不覆盖好备份
+    JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    fs.copyFileSync(file, file + '.bak')
+  } catch {}
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
+  const fd = fs.openSync(tmp, 'w')
+  try { fs.writeSync(fd, text); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  try { fs.renameSync(tmp, file) } catch (e) { try { fs.unlinkSync(tmp) } catch {}; throw e }
+}
+function atomicWriteJson (file, doc) { atomicWriteFile(file, JSON.stringify(doc, null, 2)) }
+// 读 JSON: 主文件损坏自动退 .bak(及旧 .bak-memorypage), 并记录关键错误; 都坏才返回 null
+function readJsonWithBak (file, label) {
+  let mainErr = null
+  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch (e) { mainErr = e }
+  if (mainErr && mainErr.code === 'ENOENT') return null
+  for (const bak of [file + '.bak', file + '.bak-memorypage']) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(bak, 'utf8').replace(/^\uFEFF/, ''))
+      noteEarlyError(`${label || file} 主文件损坏(${mainErr.message}), 已从备份 ${path.basename(bak)} 恢复`)
+      try { atomicWriteJson(file, doc) } catch (e) { noteEarlyError(`${label || file} 恢复写回失败: ${e.message}`) }
+      return doc
+    } catch {}
+  }
+  if (mainErr) noteEarlyError(`${label || file} 损坏且无可用备份(${mainErr.message}), 用默认值/空数据`)
+  return null
+}
 function loadSettings () {
-  try {
-    const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))
-    const s = { ...DEFAULTS, ...raw, behavior: { ...DEFAULTS.behavior, ...(raw.behavior || {}) } }
-    // 旧版默认机器人名 Muse 迁移为软件名 BlockBuddy, 其他自定义名不动
-    if (!s.botName || /^muse$/i.test(String(s.botName).trim())) s.botName = 'BlockBuddy'
-    return s
-  } catch { return JSON.parse(JSON.stringify(DEFAULTS)) }
+  const raw = readJsonWithBak(SETTINGS_FILE, 'settings.json')
+  if (!raw || typeof raw !== 'object') return JSON.parse(JSON.stringify(DEFAULTS))
+  const s = { ...DEFAULTS, ...raw, behavior: { ...DEFAULTS.behavior, ...(raw.behavior || {}) } }
+  // 旧版默认机器人名 Muse 迁移为软件名 BlockBuddy, 其他自定义名不动
+  if (!s.botName || /^muse$/i.test(String(s.botName).trim())) s.botName = 'BlockBuddy'
+  return s
 }
 function cleanKey (k) { return String(k || '').trim().replace(/^["'“”]+|["'“”]+$/g, '').replace(/[\s\u0000-\u001F\u007F\u200B-\u200D\uFEFF•·]/g, '') }
-function saveSettings (s) { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(s, null, 2)) }
+function saveSettings (s) {
+  try { atomicWriteJson(SETTINGS_FILE, s) } catch (e) { recordError('保存 settings.json 失败: ' + e.message); throw e }
+}
 function publicSettings (s) {
   const c = JSON.parse(JSON.stringify(s))
   c.aiApiKeySet = !!s.aiApiKey
@@ -61,33 +103,133 @@ function publicSettings (s) {
 }
 let settings = loadSettings()
 
+// ---------- settings 白名单合并 + aiBaseUrl 白名单 (P0) ----------
+// 接口只收下列字段并做类型/范围校验; coreDir/viaProxyPort 等敏感字段不经接口改
+// (WPF 或手改 settings.json), 未知字段直接丢弃不落盘。
+const AI_PROVIDER_HOSTS = new Set([
+  'api.openai.com', 'api.deepseek.com', 'dashscope.aliyuncs.com', 'open.bigmodel.cn',
+  'api.moonshot.cn', 'ark.cn-beijing.volces.com', 'api.siliconflow.cn',
+  'generativelanguage.googleapis.com', 'openrouter.ai', 'api.groq.com',
+  'api.together.xyz', 'api.mistral.ai', 'api.x.ai'
+])
+function isPrivateHost (host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '')
+  if (h === 'localhost' || h.endsWith('.local') || h === '::1') return true
+  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+  if (!m) return false
+  const [a, b] = [Number(m[1]), Number(m[2])]
+  return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)
+}
+// 返回 {ok,url,host,known} 或 {ok:false,error}; 非白名单域名必须 confirm=true(二次确认),
+// 且一律 https、禁止本机/内网地址(防密钥被发到攻击者或内网地址)。
+function validateAiBaseUrl (raw, confirm) {
+  let u
+  try { u = new URL(String(raw || '').trim()) } catch { return { ok: false, error: 'AI 接口地址不对, 要填完整的 https:// 地址' } }
+  if (u.protocol !== 'https:') return { ok: false, error: 'AI 接口地址必须用 https://（http 会明文泄露密钥）, 本机地址也不支持, 请选云端服务商' }
+  if (u.username || u.password) return { ok: false, error: 'AI 接口地址不能带账号密码' }
+  if (isPrivateHost(u.hostname)) return { ok: false, error: '不支持本地/内网 AI: 接口地址不能是本机或内网地址, 请选云端服务商' }
+  const known = AI_PROVIDER_HOSTS.has(u.hostname.toLowerCase())
+  if (!known && !confirm) return { ok: false, error: `接口域名 ${u.hostname} 不在常用服务商白名单里, 确认是你的服务商再保存（面板会弹窗确认）`, needConfirm: true, host: u.hostname }
+  return { ok: true, url: u.toString().replace(/\/+$/, ''), host: u.hostname, known }
+}
+const clampInt = (v, lo, hi, dflt) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : dflt }
+const cleanStr = (v, max) => String(v == null ? '' : v).replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, max)
+// 把 body 按白名单并入 current, 返回 {settings, rejected:[字段名]}; aiApiKey 由调用方单独处理
+function mergeSettingsWhitelist (current, body) {
+  const out = { ...current, behavior: { ...(current.behavior || {}) } }
+  const rejected = []
+  if (!body || typeof body !== 'object') return { settings: out, rejected }
+  const str = (k, max) => { if (k in body) out[k] = cleanStr(body[k], max) }
+  const bool = k => { if (k in body) out[k] = !!body[k] }
+  str('serverHost', 255); str('botName', 32); str('ownerName', 32)
+  str('aiModel', 128); str('personalityCustom', 500)
+  if ('serverHost' in body && /\s/.test(out.serverHost)) { out.serverHost = current.serverHost; rejected.push('serverHost') }
+  if ('serverPort' in body) out.serverPort = clampInt(body.serverPort, 1, 65535, current.serverPort || 25565)
+  if ('serverVersion' in body) {
+    const v = cleanStr(body.serverVersion, 32)
+    if (/^[0-9]+(\.[0-9]+){1,3}([\-+.][0-9A-Za-z\-.]+)?$/.test(v)) out.serverVersion = v; else rejected.push('serverVersion')
+  }
+  bool('useViaProxy'); bool('aiEnabled')
+  if ('aiDailyLimit' in body) out.aiDailyLimit = clampInt(body.aiDailyLimit, 0, 100000, 0)
+  if ('personality' in body) {
+    if (PERSONALITIES[body.personality]) out.personality = body.personality; else rejected.push('personality')
+  }
+  if ('role' in body) {
+    if (['default', 'architect', 'miner', 'guard', 'redstone'].includes(body.role)) out.role = body.role; else rejected.push('role')
+  }
+  if ('skin' in body) {
+    const f = path.basename(cleanStr(body.skin, 128))
+    if (/\.png$/i.test(f)) out.skin = f; else if (body.skin) rejected.push('skin')
+  }
+  if ('aiBaseUrl' in body && cleanStr(body.aiBaseUrl, 512)) {
+    const v = validateAiBaseUrl(body.aiBaseUrl, body.confirmAiBaseUrl === true)
+    if (v.ok) out.aiBaseUrl = v.url; else { rejected.push('aiBaseUrl'); out.__aiBaseUrlError = v.error }
+  }
+  const b = body.behavior
+  if (b && typeof b === 'object') {
+    for (const k of ['survivalFirst', 'buildHouse', 'autoSurvival']) if (k in b) out.behavior[k] = !!b[k]
+    if ('chatFrequency' in b) out.behavior.chatFrequency = clampInt(b.chatFrequency, 0, 60, 5)
+    if ('prankFrequency' in b) out.behavior.prankFrequency = clampInt(b.prankFrequency, 0, 60, 2)
+    if ('developmentStage' in b) out.behavior.developmentStage = clampInt(b.developmentStage, 1, 9, 1)
+    if ('followDistance' in b) out.behavior.followDistance = clampInt(b.followDistance, 1, 32, 2)
+    for (const k of ['homeX', 'homeZ', 'markX', 'markZ']) {
+      if (k in b) out.behavior[k] = (b[k] === '' || b[k] == null) ? '' : clampInt(b[k], -30000000, 30000000, '')
+    }
+  }
+  const allowed = new Set(['serverHost', 'serverPort', 'serverVersion', 'useViaProxy', 'botName', 'ownerName',
+    'aiEnabled', 'aiBaseUrl', 'aiApiKey', 'aiModel', 'aiDailyLimit', 'personality', 'personalityCustom',
+    'role', 'skin', 'behavior', 'confirmAiBaseUrl'])
+  for (const k of Object.keys(body)) if (!allowed.has(k)) rejected.push(k)
+  return { settings: out, rejected }
+}
+
 // ---------- 状态 ----------
 const state = {
   botProc: null, viaProc: null, startedAt: null,
   logFile: path.join(RUNTIME, 'bot.log'),
   cmdFile: path.join(RUNTIME, 'commands.txt'),
   lastError: '', aiLog: [],
-  intentionalStop: false, restartCount: 0, restartWindowAt: 0, restartTimer: null
+  intentionalStop: false, restartCount: 0, restartWindowAt: 0, restartTimer: null,
+  recentErrors: [] // 关键错误环形缓冲(面板可见), 上限50
+}
+// 关键路径错误统一记录: 日志文件 + 面板最近错误, 不再 catch{} 吞掉
+function pushAiLog (entry) { state.aiLog.push(entry); while (state.aiLog.length > 100) state.aiLog.shift() }
+function recordError (msg) {
+  const line = String(msg || '').slice(0, 300)
+  state.lastError = line
+  state.recentErrors.push({ at: new Date().toISOString(), error: line })
+  while (state.recentErrors.length > 50) state.recentErrors.shift()
+  appendLog('[error] ' + line)
 }
 // 防杀自愈: 面板自身异常不崩进程, 只记日志
-process.on('uncaughtException', e => { try { appendLog('面板未捕获异常(已兜底不退出): ' + (e && e.message)) } catch {} })
-process.on('unhandledRejection', e => { try { appendLog('面板未处理拒绝(已兜底不退出): ' + (e && e.message || e)) } catch {} })
+process.on('uncaughtException', e => { try { recordError('面板未捕获异常(已兜底不退出): ' + (e && e.message)) } catch {} })
+process.on('unhandledRejection', e => { try { recordError('面板未处理拒绝(已兜底不退出): ' + (e && e.message || e)) } catch {} })
 let _logCheckAt = 0
-function rotateLogIfBig () { // 日志轮转: 超2MB转存一份, 防日志无限涨拖慢界面/状态读取
+const LOG_MAX_BYTES = 2 * 1024 * 1024, LOG_KEEP = 3 // bot.log + .1/.2/.3, 总量封顶约8MB
+function rotateLogFile (file, maxBytes = LOG_MAX_BYTES, keep = LOG_KEEP) {
+  try {
+    if (fs.statSync(file).size <= maxBytes) return false
+    for (let i = keep - 1; i >= 1; i--) {
+      try { fs.renameSync(file + '.' + i, file + '.' + (i + 1)) } catch {}
+    }
+    fs.renameSync(file, file + '.1')
+    return true
+  } catch { return false }
+}
+function rotateLogIfBig () { // 日志轮转: 超2MB转存, 最多留3份, 防无限涨
   const now = Date.now()
   if (now - _logCheckAt < 30000) return
   _logCheckAt = now
-  try {
-    if (fs.statSync(state.logFile).size > 2 * 1024 * 1024) {
-      try { fs.unlinkSync(state.logFile + '.1') } catch {}
-      fs.renameSync(state.logFile, state.logFile + '.1')
-    }
-  } catch {}
+  rotateLogFile(state.logFile)
 }
 function appendLog (line) {
   rotateLogIfBig()
   try { fs.appendFileSync(state.logFile, `[${new Date().toISOString()}] [app] ${line}\n`) } catch {}
 }
+errorSinkReady = true
+for (const m of pendingErrors.splice(0)) recordError(m) // 启动期(settings恢复等)关键错误补记
+if (IS_MAIN) rotateLogFile(state.logFile) // 启动先轮转一次, 旧大日志不拖状态读取
 function tailFile (file, n) { // 只读文件尾部256KB, 日志再大状态接口也不卡
   try {
     const size = fs.statSync(file).size
@@ -146,20 +288,50 @@ function parseStatus () {
   return {
     running, spawned: running && spawned && (heartbeatFresh || !!state.botProc), pos: running ? pos : null, hp: running ? hp : null, food: running ? food : null, mode,
     intentionalStop: state.intentionalStop,
-    startedAt: state.startedAt, lastError: state.lastError,
+    startedAt: state.startedAt, lastError: state.lastError, recentErrors: state.recentErrors.slice(-10),
     chat: chat.slice(-30), plan,
     inventoryNote: '背包由机器人核心管理, 面板显示位置/血量/饥饿/计划; 问它“你有什么”可在游戏里查看。',
-    aiMode: settings.aiEnabled && settings.aiApiKey ? 'AI 大脑已启用' : '基础模式（没填云端 API 密钥也能玩）'
+    aiMode: settings.aiEnabled && settings.aiApiKey ? 'AI 大脑已启用' : '基础模式（没填云端 API 密钥也能玩）',
+    aiUsage: usageView()
   }
+}
+
+// ---------- AI 用量统计(今日次数/token估算, 超限周期决策降频) ----------
+const USAGE_FILE = path.join(RUNTIME, 'ai-usage.json')
+let aiUsage = (() => {
+  const doc = readJsonWithBak(USAGE_FILE, 'ai-usage.json')
+  const today = new Date().toISOString().slice(0, 10)
+  return (doc && doc.date === today) ? doc : { date: today, requests: 0, ok: 0, failed: 0, estInputTokens: 0, estOutputTokens: 0 }
+})()
+function usageToday () {
+  const today = new Date().toISOString().slice(0, 10)
+  if (aiUsage.date !== today) aiUsage = { date: today, requests: 0, ok: 0, failed: 0, estInputTokens: 0, estOutputTokens: 0 }
+  return aiUsage
+}
+const estTokens = text => Math.ceil(String(text || '').length / 1.5) // 粗估(中文约1.5字/token), 只作提醒不作账单
+function recordUsage (inputText, outputText, ok) {
+  const u = usageToday()
+  u.requests++; if (ok) u.ok++; else u.failed++
+  u.estInputTokens += estTokens(inputText); if (outputText) u.estOutputTokens += estTokens(outputText)
+  try { atomicWriteJson(USAGE_FILE, u) } catch (e) { appendLog('AI用量保存失败: ' + e.message) }
+}
+function usageView () {
+  const u = usageToday()
+  const limit = Number(settings.aiDailyLimit) || 0
+  return { ...u, limit, overLimit: limit > 0 && u.requests >= limit,
+    note: 'token 为按字数粗估, 实际以服务商账单为准' + (limit > 0 ? `; 今日上限 ${limit} 次, 超限周期决策自动降频(聊天仍可用)` : '; 未设每日上限') }
 }
 
 // ---------- AI 大脑 ----------
 let penaltyUnsupported = false
 async function aiChat (messages, timeoutMs = 30000, opts = {}) {
   if (!settings.aiApiKey) throw new Error('还没填云端 AI 密钥, 现在是基础模式')
-  const base = (settings.aiBaseUrl || '').replace(/\/+$/, '')
-  if (!/^https?:\/\//.test(base)) throw new Error('AI 接口地址不对, 要以 http:// 或 https:// 开头')
-  if (/^https?:\/\/(localhost|127\.|\[::1\]|0\.0\.0\.0)/i.test(base)) throw new Error('不支持本地运行 AI: 接口地址不能是本机地址, 请选云端服务商')
+  // 发请求前再验一次地址(防 settings.json 被改成内网/http 后密钥外泄); 白名单外域名
+  // 已在保存时二次确认过, 这里只拦 https/内网硬线, 不重复拦已确认的自定义服务商。
+  const checked = validateAiBaseUrl(settings.aiBaseUrl, true)
+  if (!checked.ok) throw new Error(checked.error)
+  const base = checked.url
+  const inputText = messages.map(m => m.content || '').join('\n')
   // glm-4.7-flash 是推理模型: 429限流退避重试, content可能为空(推理占满)要给足max_tokens并兜底reasoning_content
   let lastErr = null
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -189,6 +361,7 @@ async function aiChat (messages, timeoutMs = 30000, opts = {}) {
       const msg = data.choices && data.choices[0] && data.choices[0].message
       const out = msg && (msg.content || msg.reasoning_content)
       if (!out || !String(out).trim()) { lastErr = new Error('AI 回复为空, 重试'); continue }
+      recordUsage(inputText, out, true)
       return String(out).trim()
     } catch (e) {
       if (e.name === 'AbortError') { lastErr = new Error('AI 接口超时, 重试'); continue }
@@ -196,6 +369,8 @@ async function aiChat (messages, timeoutMs = 30000, opts = {}) {
       lastErr = new Error('AI 接口连不上: ' + e.message)
     } finally { clearTimeout(timer) }
   }
+  recordUsage(inputText, '', false)
+  recordError('AI 请求失败: ' + (lastErr ? lastErr.message : '无回复'))
   throw lastErr || new Error('AI 接口无回复')
 }
 
@@ -283,11 +458,12 @@ function mergedKnowledge () {
   return out
 }
 function readJsonDoc (file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) || {} } catch { return {} }
+  const doc = readJsonWithBak(file, path.basename(file))
+  return (doc && typeof doc === 'object') ? doc : {}
 }
 function writeJsonDoc (file, doc) {
   try { if (fs.existsSync(file) && !fs.existsSync(file + '.bak-memorypage')) fs.copyFileSync(file, file + '.bak-memorypage') } catch {}
-  fs.writeFileSync(file, JSON.stringify(doc, null, 2))
+  try { atomicWriteJson(file, doc) } catch (e) { recordError(`保存 ${path.basename(file)} 失败: ${e.message}`); throw e }
 }
 function memoryEntries () {
   const mem = readJsonDoc(memFile())
@@ -821,11 +997,34 @@ function detectSpeakEvent () {
 }
 // 周期决策: 每 8 秒看一次结构化状态选技能; AI 思考期间本地技能照常执行, 身体不停。
 // 同一技能 20 秒内不重复下发(本地还在执行), 避免打断连续动作。
+// 省 token: 状态指纹没变且技能正常执行时跳过本轮(最长60秒必决策一次);
+// 今日用量超限同样跳过周期决策(聊天回复不受影响)。
+function decisionFingerprint (st, results, chatLen) {
+  const sum = stateSummary(st || {})
+  const pos = sum.pos ? [Math.floor((sum.pos.x ?? sum.pos[0] ?? 0) / 16), Math.floor((sum.pos.z ?? sum.pos[2] ?? 0) / 16)] : null
+  return JSON.stringify({ ...sum, pos, results: (results || []).length,
+    lastResult: (results || []).length ? JSON.stringify(results[results.length - 1]).slice(0, 120) : '',
+    chatLen: chatLen || 0 })
+}
 let deciding = false, lastDispatch = { skill: '', at: 0 }
-setInterval(async () => {
+let lastDecisionFingerprint = '', lastDecisionAt = 0, lastSkipLogAt = 0
+if (IS_MAIN) setInterval(async () => {
   if (deciding || !state.botProc || !settings.aiEnabled || !settings.aiApiKey) return
   const st = parseStatus()
   if (!st.spawned) return
+  const nowMs = Date.now()
+  if (usageView().overLimit && nowMs - lastDecisionAt < 300000) { // 超限降频到5分钟一次
+    if (nowMs - lastSkipLogAt > 300000) { lastSkipLogAt = nowMs; appendLog('AI 今日用量已达上限, 周期决策降频到5分钟一次(聊天仍可用)') }
+    return
+  }
+  const ss = structuredState() || {}
+  const fp = decisionFingerprint(ss, collectSkillResults(), chatHistory.length)
+  const curSkill = ss.currentSkill
+  if (fp === lastDecisionFingerprint && curSkill && nowMs - lastDecisionAt < 60000) {
+    if (nowMs - lastSkipLogAt > 60000) { lastSkipLogAt = nowMs; appendLog('状态无变化且技能执行中, 跳过本轮周期决策省 token') }
+    return
+  }
+  lastDecisionFingerprint = fp; lastDecisionAt = nowMs
   deciding = true
   try {
     const sys = decisionSystemPrompt() +
@@ -863,7 +1062,7 @@ setInterval(async () => {
 }, 8000)
 // 监听游戏聊天 -> 云端 AI 回复 (基础生存逻辑已处理指令, AI 只补聊天/计划理解, 防刷屏冷却)
 let chatOffset = 0, lastAiAt = 0
-setInterval(async () => {
+if (IS_MAIN) setInterval(async () => {
   if (!state.botProc || !settings.aiEnabled || !settings.aiApiKey) return
   let size = 0
   try { size = fs.statSync(state.logFile).size } catch { return }
@@ -907,7 +1106,7 @@ setInterval(async () => {
         camp: '好, 我去建营地', develop: '好, 我自己生存发育去' }[cmdSkill] || `收到 ${m[1]}, 这就去`
       sendSay(ok ? ack : `${m[1]} 我现在被拦住了没派发成功, 你再喊我一次`)
       appendLog(`玩家指令优先: ${m[1]}「${msg}」-> ${cmdSkill} ok=${ok}`)
-      state.aiLog.push({ at: new Date().toISOString(), player: m[1], msg, reply: cmdSkill, action: cmdSkill })
+      pushAiLog({ at: new Date().toISOString(), player: m[1], msg, reply: cmdSkill, action: cmdSkill })
       continue
     }
     const addressed = msg.includes(settings.botName) || /[?？]|计划|我们|帮|怎么|需要|去|来|跟/.test(msg)
@@ -923,7 +1122,7 @@ setInterval(async () => {
       }
       if (reply && dispatched) sendSay(reply)
       else if (reply && !dispatched) sendSay(`${m[1]} 我想去但现在被当前任务拦住了, 等我忙完这一下或者你再喊我一次`)
-      state.aiLog.push({ at: new Date().toISOString(), player: m[1], msg, reply, action })
+      pushAiLog({ at: new Date().toISOString(), player: m[1], msg, reply, action })
     } catch (e) {
       appendLog('云端 AI 回复失败, 退回基础模式: ' + e.message)
     }
@@ -1047,9 +1246,27 @@ function sendCommand (cmd) {
 }
 
 // ---------- 启停机器人 ----------
+// 核心版本握手: coreDir/blockbuddy-core.json 写 {"protocol":1}; 没有该文件=旧核心,
+// 只警告不拦截(不破坏现有部署); 协议号不一致明确报错不启动。
+function coreHandshake () {
+  const botJs = path.join(settings.coreDir, 'bot.js')
+  if (!fs.existsSync(botJs)) return { ok: false, error: '找不到机器人核心 bot.js（核心目录不对或核心没同步）' }
+  const metaFile = path.join(settings.coreDir, 'blockbuddy-core.json')
+  if (!fs.existsSync(metaFile)) return { ok: true, warn: '核心未声明协议版本(blockbuddy-core.json 缺失), 按旧核心兼容启动' }
+  try {
+    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))
+    if (Number(meta.protocol) !== CORE_PROTOCOL) {
+      return { ok: false, error: `机器人核心协议版本不匹配: 核心=${meta.protocol} 面板需要=${CORE_PROTOCOL}, 请同步核心后再启动` }
+    }
+    return { ok: true, protocol: CORE_PROTOCOL, coreVersion: meta.version || '' }
+  } catch (e) { return { ok: false, error: '核心版本文件 blockbuddy-core.json 读不了: ' + e.message } }
+}
 function startBot (cb) {
   if (state.botProc) return cb(null, '机器人已经在运行')
   if (!settings.serverHost) return cb(new Error('先填服务器地址再启动'))
+  const hs = coreHandshake()
+  if (!hs.ok) { recordError('启动拦截: ' + hs.error); return cb(new Error(hs.error)) }
+  if (hs.warn) appendLog(hs.warn)
   // 直连只支持到 26.1 (Mineflayer testedVersions), 其余版本自动开翻译工具
   const DIRECT = ['1.8.8','1.9.4','1.10.2','1.11.2','1.12.2','1.13.2','1.14.4','1.15.2','1.16.5','1.17.1','1.18.2','1.19','1.19.2','1.19.3','1.19.4','1.20.1','1.20.2','1.20.4','1.20.6','1.21.1','1.21.3','1.21.4','1.21.5','1.21.6','1.21.8','1.21.9','1.21.11','26.1']
   if (!DIRECT.includes(settings.serverVersion) && !settings.useViaProxy) {
@@ -1077,6 +1294,7 @@ function startBot (cb) {
       })
       state.botProc = proc; state.startedAt = new Date().toISOString(); state.lastError = ''
       try { fs.writeFileSync(path.join(settings.coreDir, 'bot.pid'), String(proc.pid)) } catch {}
+      proc.on('error', e => { recordError('机器人进程启动失败: ' + e.message); if (state.botProc === proc) state.botProc = null })
       proc.stdout.on('data', d => { rotateLogIfBig(); try { fs.appendFileSync(state.logFile, d) } catch {} })
       proc.stderr.on('data', d => { rotateLogIfBig(); try { fs.appendFileSync(state.logFile, '[stderr] ' + d) } catch {} })
       proc.on('exit', code => {
@@ -1112,6 +1330,7 @@ function startBot (cb) {
         '--backend-version', `"${settings.serverVersion}"`,
         '--auth-method', 'NONE', '--frontend-online-mode', 'false', '--log-ips', 'false']
       state.viaProc = spawn('java', args, { cwd: path.join(settings.coreDir, 'viaproxy'), windowsHide: true })
+      state.viaProc.on('error', e => { recordError('翻译工具 ViaProxy 启动失败(检查 Java): ' + e.message); state.viaProc = null })
       state.viaProc.on('exit', () => { state.viaProc = null })
       let tries = 0
       const wait = setInterval(() => {
@@ -1193,7 +1412,7 @@ async function fetchOfficialVersions () {
     }
     if (!versions.length) throw new Error('官方清单为空')
     const cache = { fetchedAt: new Date().toISOString(), latest: (doc.latest && doc.latest.release) || versions[0], versions }
-    try { fs.writeFileSync(VERSION_CACHE, JSON.stringify(cache, null, 2)) } catch {}
+    try { atomicWriteJson(VERSION_CACHE, cache) } catch (e) { appendLog('官方版本缓存保存失败: ' + e.message) }
     return { ok: true, source: 'official', ...cache }
   } finally { clearTimeout(timer) }
 }
@@ -1207,20 +1426,111 @@ async function officialVersions (force) {
   }
 }
 
+// ---------- 面板鉴权: Host 白名单 + Origin 同源 + 随机 token (P0) ----------
+// 防 DNS 重绑定(Host 不是本机名直接拒)与跨站 CSRF(外部网页 Origin 不符/没 token)。
+function hostAllowed (req) {
+  const host = String(req.headers.host || '').toLowerCase()
+  const m = host.match(/^(127\.0\.0\.1|localhost|\[::1\])(:(\d+))?$/)
+  if (!m) return false
+  // 实际监听端口(测试用临时端口时以它为准); 未监听时用配置端口
+  const listenPort = (server.address() && server.address().port) || PORT
+  return !m[3] || Number(m[3]) === listenPort
+}
+function originAllowed (req) {
+  const origin = req.headers.origin
+  if (!origin) return true // WPF/本机工具无 Origin, 靠 token 把关
+  try {
+    const u = new URL(origin)
+    const listenPort = (server.address() && server.address().port) || PORT
+    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(u.hostname) &&
+      Number(u.port || 80) === listenPort
+  } catch { return false }
+}
+function tokenOk (req) {
+  const given = String(req.headers['x-blockbuddy-token'] || '')
+  if (given.length !== PANEL_TOKEN.length) return false
+  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(PANEL_TOKEN))
+}
+function selfCheck () {
+  const checks = []
+  const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail: detail || '' })
+  const nodeMajor = Number(process.versions.node.split('.')[0])
+  add('Node 版本', nodeMajor >= 18, process.version + (nodeMajor >= 18 ? '' : '（需要 18 以上）'))
+  add('面板鉴权', true, 'Host 白名单 + Origin 同源 + 随机 token 已开启')
+  let settingsOk = true
+  try { JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) } catch (e) { settingsOk = e.code === 'ENOENT' }
+  add('settings.json', settingsOk, settingsOk ? '可解析（损坏会自动从 .bak 恢复）' : '损坏且无备份, 已用默认值')
+  const hs = coreHandshake()
+  add('机器人核心', hs.ok, hs.ok ? (hs.warn || `协议 v${CORE_PROTOCOL} 对齐`) : hs.error)
+  add('技能库 core/skills.js', fs.existsSync(path.join(__dirname, 'core', 'skills.js')), '')
+  add('拟人化 core/humanize.js', !!humanizeStore, humanizeStore ? '' : '模块未同步, 经历流暂关')
+  const aiUrl = validateAiBaseUrl(settings.aiBaseUrl, true)
+  add('AI 接口地址', aiUrl.ok, aiUrl.ok ? (aiUrl.known ? '常用服务商白名单内' : '自定义域名（保存时已确认）') : aiUrl.error)
+  add('AI 密钥', !settings.aiEnabled || !!settings.aiApiKey,
+    settings.aiApiKey ? '已填（脱敏显示）' : '没填, 现在是基础模式')
+  let writable = true
+  try { fs.accessSync(RUNTIME, fs.constants.W_OK) } catch { writable = false }
+  add('运行目录可写', writable, writable ? '' : 'runtime 目录写不了, 日志/用量存不下')
+  return { ok: checks.every(c => c.ok), version: PANEL_VERSION, protocol: CORE_PROTOCOL,
+    checks, recentErrors: state.recentErrors.slice(-10), aiUsage: usageView() }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   try {
+    if (!hostAllowed(req)) return json(res, 403, { ok: false, error: 'Host 不在白名单, 已拒绝（防 DNS 重绑定）' })
+    if (!originAllowed(req)) return json(res, 403, { ok: false, error: '跨站请求已拒绝（Origin 不是本机面板）' })
+    if (url.pathname.startsWith('/api/') && !tokenOk(req)) {
+      return json(res, 401, { ok: false, error: '面板 token 不对或缺失, 刷新面板页面再试' })
+    }
     if (url.pathname === '/api/settings' && req.method === 'GET') return json(res, 200, publicSettings(settings))
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const body = await readBody(req)
       const key = cleanKey(body.aiApiKey)
       const oldKey = cleanKey(loadSettings().aiApiKey)
-      settings = { ...settings, ...body, behavior: { ...settings.behavior, ...(body.behavior || {}) } }
+      const merged = mergeSettingsWhitelist(settings, body) // 白名单外字段(coreDir等)丢弃不落盘
+      if (merged.settings.__aiBaseUrlError) {
+        return json(res, 400, { ok: false, error: merged.settings.__aiBaseUrlError, needConfirm: true })
+      }
+      settings = merged.settings
       // 留空/脱敏/截断短密钥不覆盖完整真密钥
       if (!key || key.length < 20 || (oldKey.length >= 40 && key.length < oldKey.length / 2)) settings.aiApiKey = oldKey
       else settings.aiApiKey = key
       saveSettings(settings)
-      return json(res, 200, { ok: true, settings: publicSettings(settings) })
+      if (merged.rejected.length) appendLog('settings 已忽略白名单外/不合法字段: ' + merged.rejected.join(','))
+      return json(res, 200, { ok: true, settings: publicSettings(settings), rejected: merged.rejected })
+    }
+    if (url.pathname === '/api/selfcheck' && req.method === 'GET') return json(res, 200, selfCheck())
+    if (url.pathname === '/api/usage' && req.method === 'GET') return json(res, 200, { ok: true, usage: usageView() })
+    if (url.pathname === '/api/export' && req.method === 'GET') {
+      // 导出不含密钥与核心目录; 记忆为原始 memory.json + 本地 knowledge.json
+      const pub = publicSettings(settings)
+      delete pub.aiApiKey; delete pub.aiApiKeySet; delete pub.aiApiKeyLength; delete pub.coreDir
+      return json(res, 200, { ok: true, app: 'BlockBuddy', version: PANEL_VERSION,
+        exportedAt: new Date().toISOString(), settings: pub,
+        memory: readJsonDoc(memFile()), knowledge: readJsonDoc(knowFile()),
+        note: '导出不含 AI 密钥和核心目录, 导入后密钥需重新填' })
+    }
+    if (url.pathname === '/api/import' && req.method === 'POST') {
+      const body = await readBody(req)
+      if (body.confirm !== true) return json(res, 400, { ok: false, error: '导入会覆盖当前设置/记忆, 需要确认（confirm=true）' })
+      const done = []
+      if (body.settings && typeof body.settings === 'object') {
+        const merged = mergeSettingsWhitelist(settings, { ...body.settings, confirmAiBaseUrl: body.confirmAiBaseUrl === true }) // 密钥/coreDir 不导入
+        if (merged.settings.__aiBaseUrlError) return json(res, 400, { ok: false, error: merged.settings.__aiBaseUrlError, needConfirm: true })
+        settings = merged.settings; saveSettings(settings); done.push('settings')
+      }
+      if (body.memory && typeof body.memory === 'object' && !Array.isArray(body.memory)) {
+        writeJsonDoc(memFile(), body.memory); done.push('memory') // 原子写自带 .bak 备份
+      }
+      if (body.knowledge && typeof body.knowledge === 'object' && !Array.isArray(body.knowledge)) {
+        const know = { ...body.knowledge }
+        for (const k of defaultKnowledgeKeys()) delete know[k] // 默认锁定知识不被导入覆盖
+        writeJsonDoc(knowFile(), know); done.push('knowledge')
+      }
+      if (!done.length) return json(res, 400, { ok: false, error: '导入文件里没有可导入的 settings/memory/knowledge' })
+      appendLog('已导入配置: ' + done.join(',') + '（旧文件已备份 .bak）')
+      return json(res, 200, { ok: true, imported: done, settings: publicSettings(settings) })
     }
     if (url.pathname === '/api/status') return json(res, 200, parseStatus())
     if (url.pathname === '/api/versions') return json(res, 200, await officialVersions(url.searchParams.get('refresh') === '1'))
@@ -1230,7 +1540,7 @@ const server = http.createServer(async (req, res) => {
       try {
         memoryMutate(action, cat, entry, title, body)
         return json(res, 200, { ok: true, memory: memoryEntries() })
-      } catch (e) { return json(res, 400, { ok: false, error: e.message }) }
+      } catch (e) { appendLog('记忆修改失败: ' + e.message); return json(res, 400, { ok: false, error: e.message }) }
     }
     if (url.pathname === '/api/start' && req.method === 'POST') {
       return startBot((err, msg) => err ? json(res, 400, { ok: false, error: err.message }) : json(res, 200, { ok: true, message: msg }))
@@ -1249,9 +1559,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/ai/test' && req.method === 'POST') {
       const body = await readBody(req)
+      // 测试地址先过白名单/确认, 没确认的域名绝不发请求(防把密钥发到攻击者地址)
+      if (body.aiBaseUrl) {
+        const v = validateAiBaseUrl(body.aiBaseUrl, body.confirmAiBaseUrl === true)
+        if (!v.ok) return json(res, 400, { ok: false, error: v.error, needConfirm: !!v.needConfirm })
+        body.aiBaseUrl = v.url
+      }
       const backup = { ...settings }
       if (body.aiBaseUrl) settings.aiBaseUrl = body.aiBaseUrl
-      if (body.aiModel) settings.aiModel = body.aiModel
+      if (body.aiModel) settings.aiModel = cleanStr(body.aiModel, 128)
       const testKey = cleanKey(body.aiApiKey)
       if (testKey && testKey.length >= 20) settings.aiApiKey = testKey
       try {
@@ -1291,21 +1607,38 @@ const server = http.createServer(async (req, res) => {
       if (fs.existsSync(file)) { res.writeHead(200, { 'Content-Type': 'image/png' }); return res.end(fs.readFileSync(file)) }
       res.writeHead(404); return res.end('not found')
     }
-    // 静态面板
+    // 静态面板(public 永远在代码目录; index.html 注入本次启动 token)
     const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
-    const file = path.join(APP_DIR, 'public', rel)
-    if (file.startsWith(path.join(APP_DIR, 'public')) && fs.existsSync(file) && fs.statSync(file).isFile()) {
-      res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'text/plain' })
-      return res.end(fs.readFileSync(file))
+    const file = path.join(__dirname, 'public', rel)
+    if (file.startsWith(path.join(__dirname, 'public')) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+      let data = fs.readFileSync(file)
+      if (rel === 'index.html') {
+        data = Buffer.from(data.toString('utf8').replaceAll('__BLOCKBUDDY_TOKEN__', PANEL_TOKEN))
+      }
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'text/plain',
+        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+      return res.end(data)
     }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('没找到这个页面')
   } catch (e) {
+    recordError(`面板接口 ${req.method} ${url.pathname} 出错: ${e.message}`)
     json(res, 500, { ok: false, error: e.message })
   }
 })
-server.on('error', e => { if (e.code === 'EADDRINUSE') { console.log('面板已在运行(单实例), 本进程退出'); process.exit(0) } throw e })
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`BlockBuddy 方块伙伴面板: http://127.0.0.1:${PORT}`)
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE') { console.log('面板已在运行(单实例), 本进程退出'); process.exit(0) }
+  recordError('面板服务出错: ' + e.message)
 })
+if (IS_MAIN) {
+  server.listen(PORT, '127.0.0.1', () => {
+    // token 写 runtime 供 WPF 停止按钮调用 /api/stop; 文件只在本机, 已被 .gitignore 排除
+    try { fs.writeFileSync(path.join(RUNTIME, 'panel-token.txt'), PANEL_TOKEN, { mode: 0o600 }) } catch (e) { recordError('面板 token 文件保存失败, WPF 停止按钮可能调不动面板: ' + e.message) }
+    console.log(`BlockBuddy 方块伙伴面板: http://127.0.0.1:${server.address().port}`)
+  })
+}
 
-if (require.main !== module) module.exports = { splitSay, saySimilar, sayGate, cleanSay, recordChat, recentDialogueText, chatHistory, recentSays, PERSONALITY_SPEECH, detectSpeakEvent, aiChat, aiReply, chatSystemPrompt, decisionSystemPrompt, stateSummary, stateSummaryText, queryStateDetail, queryTopicForMessage, visibleEntities, parseDecision, nudgeMood, moodText, mood: () => ({ ...mood }), settings: () => settings }
+if (!IS_MAIN) module.exports = { splitSay, saySimilar, sayGate, cleanSay, recordChat, recentDialogueText, chatHistory, recentSays, PERSONALITY_SPEECH, detectSpeakEvent, aiChat, aiReply, chatSystemPrompt, decisionSystemPrompt, stateSummary, stateSummaryText, queryStateDetail, queryTopicForMessage, visibleEntities, parseDecision, nudgeMood, moodText, mood: () => ({ ...mood }), settings: () => settings,
+  // 节七软件工程: 供隔离单测
+  atomicWriteJson, readJsonWithBak, validateAiBaseUrl, mergeSettingsWhitelist, decisionFingerprint,
+  rotateLogFile, recordError, recentErrors: () => state.recentErrors.slice(), usageView, selfCheck,
+  coreHandshake, hostAllowed, originAllowed, tokenOk, PANEL_TOKEN, CORE_PROTOCOL, server }

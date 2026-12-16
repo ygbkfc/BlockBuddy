@@ -19,3 +19,7 @@ capture.*
 screenshots/
 fluency-test/
 settings.json.bak*
+*.bak
+*.tmp-*
+panel-token.txt
+ai-usage.json
