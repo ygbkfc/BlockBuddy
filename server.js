@@ -1410,7 +1410,8 @@ function dispatchSkill (skill, args) {
   }
   // 硬规则: 地下储备不够先回地面, AI 选 hunt/collect 只会洞里饿死, 改 develop(escape_up 优先)
   const _y = _st.pos && _st.pos.y
-  if (_y != null && _y < 55 && cookedReserve() < 16 && !['develop', 'flee', 'eat', 'sleep', 'stop', 'come', 'follow', 'goto'].includes(skill)) {
+  if (_y != null && _y < 55 && cookedReserve() < 16 && !['develop', 'eat', 'sleep', 'stop', 'come', 'follow'].includes(skill) &&
+      !(args && args.playerCommand) && !((skill === 'flee' || skill === 'goto') && (_st.hp == null || _st.hp <= 8))) { // 地下escape中AI flee/goto穿墙失败只重置逃生, 血>8改develop继续上挖
     appendLog(`地下门槛拦截 ${skill}: y=${_y} 熟食${cookedReserve()}/16, 改 develop 回地面烤肉做床补储备`)
     skill = 'develop'; args = { target: 'diamond', minutes: 5 }
   }
@@ -1607,7 +1608,7 @@ if (IS_MAIN) setInterval(async () => {
     }
     const events = detectSpeakEvent()
     if (d.reply && events.length && Date.now() - lastProactiveSayAt >= 75000 &&
-        structuredState().players && structuredState().players.length) {
+        visibleEntities(structuredState(), structuredState().players).some(pl => pl.name !== settings.botName)) { // 没人(视线内无其他玩家)不主动说话
       if (sendSay(d.reply, { proactive: true })) { lastProactiveSayAt = Date.now(); appendLog('事件驱动主动说话: ' + events.join(',')) }
     } else if (d.reply) appendLog(`主动说话拦截(事件=${events.join(',') || '无'} 冷却=${Math.max(0, 75 - Math.round((Date.now() - lastProactiveSayAt) / 1000))}s): ${d.reply}`)
     if (!d.skill) { const planned = applyGoalChoice(d); if (planned) { d.skill = planned.skill; d.args = planned.args } } else applyGoalChoice(d)
