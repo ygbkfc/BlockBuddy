@@ -219,7 +219,7 @@ const FAILURE_CAUSES = [
   ['timeout', /超时|timeout/, '把大任务拆小步做, 每步确认有进展再继续, 不一次派太远太久的活'],
   ['unreachable', /够不着|太远|超出范围|隔墙/, '先走到能看见目标的位置再动手, 隔墙不挖不打']
 ]
-const NON_LESSON_FAILURE = /被.*替换.*未执行|死亡取消|已停下|未知技能|重复派发|排队.*取消/
+const NON_LESSON_FAILURE = /被.*替换.*未执行|死亡取消|已停下|未知技能|重复派发|排队.*取消|冷却中未执行/
 function classifyFailure (detail) {
   const d = String(detail || '')
   for (const [cause, re, advice] of FAILURE_CAUSES) if (re.test(d)) return { cause, advice}
@@ -532,13 +532,58 @@ function dayPlan (state = {}, goalId, opts = {}) {
   return { today: chosen.label, goal: chosen.id, phases, nextStep: plan.nextStep, candidates}
 }
 
+// ---------- 记忆分层(Gemini方案): 固定档案 + 滚动近期事件 + 实时快照 ----------
+// 固定档案不随事件刷掉(家/营地/床/箱子/玩家规矩), 近期只留最近15条关键事件,
+// 快照是当前真实状态; 三层分开注入, 模型不拿旧事件冒充现在。
+function layeredMemory (mem, state = {}) {
+  ensure(mem)
+  const profile = []
+  if (mem.home && mem.home.x != null) profile.push(`家在${mem.home.x},${mem.home.z}`)
+  if (mem.campBed && mem.campBed.x != null) profile.push(`营地床在${mem.campBed.x},${mem.campBed.y},${mem.campBed.z}`)
+  for (const pl of (mem.places || []).slice(0, 8)) {
+    if (pl && pl.x != null) profile.push(`地点${pl.name || pl.category || '标记'}(${pl.category || '地点'})在${pl.x},${pl.z}`)
+  }
+  for (const c of (mem.chests || []).slice(0, 5)) {
+    const inside = Object.entries(c.items || {}).map(([n, n2]) => `${n}x${n2}`).join(',')
+    profile.push(`分类箱(${c.category || '杂物'})在${c.x},${c.y},${c.z}有${inside || '空'}`)
+  }
+  for (const n of (mem.playerNotes || []).slice(0, 5)) {
+    if (n && n.note) profile.push(`玩家${n.name}: ${String(n.note).slice(0, 60)}`)
+  }
+  if (mem.markedLocation) profile.push(`标记地点${mem.markedLocation.x},${mem.markedLocation.z}`)
+  const recent = [...(mem.experience || [])]
+    .sort((a, b) => (b.at || 0) - (a.at || 0))
+    .slice(0, 15)
+    .map(e => ({ type: e.type, text: String(e.text || '').slice(0, 100), importance: e.importance, at: e.at }))
+  const pos = state.pos || null
+  const snapshot = {
+    pos: pos ? { x: pos.x ?? pos[0], y: pos.y ?? pos[1], z: pos.z ?? pos[2] } : null,
+    hp: state.hp ?? null, food: state.food ?? null,
+    isNight: state.isNight ?? null,
+    currentSkill: (state.currentSkill && state.currentSkill.name) || null,
+    taskState: state.taskState || null,
+    inventory: state.inventory || {}
+  }
+  return { profile: profile.slice(0, 16), recent, snapshot }
+}
+function layeredMemoryText (mem, state = {}) {
+  const L = layeredMemory(mem, state)
+  const parts = []
+  if (L.profile.length) parts.push('固定档案(长期不变): ' + L.profile.join('；'))
+  if (L.recent.length) parts.push('近期事件(最近15条, 旧事别当现在): ' +
+    L.recent.map(e => e.text).join('；'))
+  const sn = L.snapshot
+  parts.push(`实时快照: 位置${sn.pos ? `${sn.pos.x},${sn.pos.y},${sn.pos.z}` : '未知'} 血${sn.hp ?? '?'} 饥饿${sn.food ?? '?'} ${sn.isNight ? '夜里' : '白天'} 任务状态${sn.taskState || '未知'}${sn.currentSkill ? ' 正在' + sn.currentSkill : ''}`)
+  return parts.join('\n').slice(0, 900)
+}
+
 // ---------- 注入接口: 决策用全量版 / 聊天用轻量版(不念规矩) ----------
 function injectionText (mem, ctx = {}) {
   ensure(mem)
   const state = ctx.state || {}
   const queryText = [ctx.text || '', ctx.skill || '',
     state.currentSkill? state.currentSkill.name: ''].join(' ')
-  const parts = []
+  const parts = [layeredMemoryText(mem, state)]
   const reflections = mem.reflections.slice(-3)
   if (reflections.length) parts.push('你的反思认识: ' + reflections.map(r => r.text).join('；'))
   const lessons = lessonsFor(mem, ctx.skill || (state.currentSkill && state.currentSkill.name),
@@ -563,7 +608,7 @@ function injectionText (mem, ctx = {}) {
       .map(c => `${c.id}(${c.label},进度${c.progress}%)`).join('、') +
       '。在 JSON 里用 "goal" 选一个目标 id, skill 与下一步一致或留空由本地执行下一步, 不要自己编发育步骤。')
   }
-  return parts.join('\n').slice(0, 1400)
+  return parts.join('\n').slice(0, 2000)
 }
 function chatInjectionText (mem, ctx = {}) {
   ensure(mem)
@@ -633,5 +678,5 @@ module.exports = {
   recordSkillFailure, lessonsFor, saveLearnedSkill, findLearnedSkills, recordLearnedUse,
   recordSkillResult, recordChatEvent, retrieve,
   NODES, GOALS, planForGoal, goalCandidates, validateGoalChoice, dayPlan,
-  injectionText, chatInjectionText, createStore
+  layeredMemory, layeredMemoryText, injectionText, chatInjectionText, createStore
 }

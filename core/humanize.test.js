@@ -166,4 +166,20 @@ ok('容量上限: 经历流超限丢低重要性旧事件', () => {
   assert.ok(mem.experience.some(e => e.text === '重要死亡事件'))
 })
 
+ok('记忆分层: 固定档案/近期15条/实时快照分开', () => {
+  const mem = { home: { x: 1, z: 2 }, campBed: { x: 3, y: 64, z: 4 },
+    places: [{ name: '营地', category: 'survival_base', x: 5, z: 6 }],
+    chests: [{ category: 'food', x: 7, y: 64, z: 8, items: { cooked_beef: 9 } }],
+    playerNotes: [{ name: '主人', note: '别闹我' }], experience: [] }
+  for (let i = 0; i < 20; i++) h.recordEvent(mem, { type: 'event', text: '事件' + i }, { now: T0 + i * 1000 })
+  const L = h.layeredMemory(mem, { pos: { x: 9, y: 65, z: 10 }, hp: 18, food: 12, taskState: 'RUNNING', currentSkill: { name: 'develop' } })
+  assert.ok(L.profile.some(x => x.includes('营地床')), '固定档案含营地床')
+  assert.ok(L.profile.some(x => x.includes('cooked_beef')), '固定档案含分类箱清单')
+  assert.strictEqual(L.recent.length, 15, '近期只留15条')
+  assert.strictEqual(L.snapshot.taskState, 'RUNNING')
+  const text = h.layeredMemoryText(mem, { hp: 18, food: 12 })
+  assert.ok(text.includes('固定档案') && text.includes('近期事件') && text.includes('实时快照'))
+  assert.ok(h.injectionText(mem, { state: { inventory: {}, hp: 18, food: 12 } }).includes('固定档案'), '决策注入带分层记忆')
+})
+
 console.log(`\n全部 ${passed} 组单测通过`)
