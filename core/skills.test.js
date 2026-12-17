@@ -387,6 +387,9 @@ main().catch(e => { console.error(e); process.exit(1) })
     furnace: 1, torch: 16, cobblestone: 20 } })
   assert.strictEqual(smeltRaw.action, 'smelt')
   assert.strictEqual(developPlan({ hp: 20, food: 12, inventory: {} }).action, 'collect_log') // 饥饿10-12空背包先做工具, 不空手远猎(监测教训)
+  // 08:45实测: 石镐+石剑齐、缺石斧石锹熔炉、饥饿11没食物 -> 先hunt, 不卡collect_stone饿到9
+  assert.strictEqual(developPlan({ hp: 13, food: 11, isNight: true, hasCamp: true, campDist: 300, inventory: {
+    stone_pickaxe: 1, stone_sword: 1, dark_oak_log: 39, oak_log: 14, rotten_flesh: 2, white_wool: 1 } }).action, 'hunt')
   assert.strictEqual(developPlan({ hp: 20, food: 6, inventory: {} }).action, 'hunt')
   // 地下低血没储备: 先 escape_up 合成木镐/垫柱回地面, 不在洞里 hunt 空转
   assert.strictEqual(developPlan({ hp: 7, food: 13, y: 44, inventory: { birch_planks: 4, crafting_table: 6, stick: 10 } }).action, 'escape_up')
@@ -587,6 +590,84 @@ main().catch(e => { console.error(e); process.exit(1) })
   assert.strictEqual(lessons.length, 1); assert.strictEqual(lessons[0].count, 2)
   console.log('death review tests ok')
 }
+
+// ---- 受伤记攻击者 source / 死亡分清怪还是玩家轻拍 ----
+{
+  const { classifyHitSource, heldKindOf, attackerText, classifyDeath, deathLesson, mergeLesson } = _test
+  const now = 1000000
+  assert.strictEqual(heldKindOf(null), 'hand')
+  assert.strictEqual(heldKindOf('iron_sword'), 'weapon')
+  assert.strictEqual(heldKindOf('dirt'), 'item')
+  // 玩家空手轻拍: 刚挥手+贴身+击退对+伤害1
+  const tap = classifyHitSource({ now, damage: 1, hpBefore: 20, hpAfter: 19, env: { food: 20 },
+    candidates: [{ kind: 'player', name: 'player', username: 'Steve', dist: 1.8, heldItem: null, swingAgeMs: 120, knockAlign: 0.9 }] })
+  assert.strictEqual(tap.type, 'player'); assert.strictEqual(tap.severity, 'light')
+  assert.strictEqual(tap.reaction, 'tease_reply'); assert.strictEqual(tap.username, 'Steve')
+  assert.ok(attackerText(tap).includes('玩家Steve轻拍') && attackerText(tap).includes('空手'))
+  // 玩家拿剑打: 重打撤退问原因
+  const sword = classifyHitSource({ now, damage: 6, hpBefore: 20, hpAfter: 14, env: { food: 20 },
+    candidates: [{ kind: 'player', name: 'player', username: 'Steve', dist: 2.2, heldItem: 'iron_sword', swingAgeMs: 100, knockAlign: 0.8 }] })
+  assert.strictEqual(sword.type, 'player'); assert.strictEqual(sword.severity, 'heavy')
+  assert.strictEqual(sword.reaction, 'retreat_ask'); assert.strictEqual(sword.heldKind, 'weapon')
+  // 空手连续拍3次(10秒窗口)=重打
+  const repeat = classifyHitSource({ now, damage: 1, hpBefore: 17, hpAfter: 16, env: { food: 20 },
+    recentHits: [{ key: 'Steve', at: now - 3000, damage: 1 }, { key: 'Steve', at: now - 1500, damage: 1 }],
+    candidates: [{ kind: 'player', name: 'player', username: 'Steve', dist: 1.5, heldItem: null, swingAgeMs: 90, knockAlign: 0.7 }] })
+  assert.strictEqual(repeat.severity, 'heavy'); assert.strictEqual(repeat.hits, 3)
+  // 僵尸打: 怪, 反射战斗/逃
+  const zombie = classifyHitSource({ now, damage: 3, hpBefore: 20, hpAfter: 17, env: { food: 20 },
+    candidates: [{ kind: 'mob', name: 'zombie', dist: 1.6, heldItem: null, swingAgeMs: 150, knockAlign: 0.85 }] })
+  assert.strictEqual(zombie.type, 'mob'); assert.strictEqual(zombie.name, 'zombie')
+  assert.strictEqual(zombie.reaction, 'combat_or_flee')
+  // 骷髅远射: 12格挥手也认
+  const skel = classifyHitSource({ now, damage: 4, hpBefore: 20, hpAfter: 16, env: { food: 20 },
+    candidates: [{ kind: 'mob', name: 'skeleton', dist: 12, heldItem: 'bow', swingAgeMs: 400, knockAlign: 0.6 }] })
+  assert.strictEqual(skel.type, 'mob'); assert.strictEqual(skel.name, 'skeleton')
+  // 摔落时玩家站旁边没挥手: 环境摔落, 不冤枉玩家
+  const fall = classifyHitSource({ now, damage: 5, hpBefore: 20, hpAfter: 15,
+    env: { food: 20, onGround: true, minVy: -1.1 },
+    candidates: [{ kind: 'player', name: 'player', username: 'Steve', dist: 2, heldItem: null, swingAgeMs: null, knockAlign: null }] })
+  assert.strictEqual(fall.type, 'environment'); assert.strictEqual(fall.envKind, 'fall')
+  // 岩浆/溺水/窒息/饥饿
+  assert.strictEqual(classifyHitSource({ now, damage: 4, env: { inLava: true }, candidates: [] }).envKind, 'lava')
+  assert.strictEqual(classifyHitSource({ now, damage: 1, env: { headInWater: true, oxygen: 0 }, candidates: [] }).envKind, 'drown')
+  assert.strictEqual(classifyHitSource({ now, damage: 1, env: { headSolid: true }, candidates: [] }).envKind, 'suffocation')
+  assert.strictEqual(classifyHitSource({ now, damage: 1, env: { food: 0 }, candidates: [] }).envKind, 'starve')
+  // 空手玩家在旁但掉6血: 空手打不出, 不认他 -> unknown
+  const notTap = classifyHitSource({ now, damage: 6, hpBefore: 20, hpAfter: 14, env: { food: 20 },
+    candidates: [{ kind: 'player', name: 'player', username: 'Steve', dist: 2, heldItem: null, swingAgeMs: 100, knockAlign: 0.9 }] })
+  assert.strictEqual(notTap.type, 'unknown')
+  // 两人贴身都没挥手证据: unknown 不瞎猜
+  const amb = classifyHitSource({ now, damage: 1, env: { food: 20 },
+    candidates: [
+      { kind: 'player', name: 'player', username: 'Steve', dist: 1.6, heldItem: null, swingAgeMs: null, knockAlign: null },
+      { kind: 'player', name: 'player', username: 'Alex', dist: 1.9, heldItem: null, swingAgeMs: null, knockAlign: null }] })
+  assert.strictEqual(amb.type, 'unknown')
+  // 没候选没环境: unknown
+  assert.strictEqual(classifyHitSource({ now, damage: 2, env: { food: 20 }, candidates: [] }).type, 'unknown')
+  // 死亡分清: 怪杀 / 玩家重打 / 残血轻拍(不记仇, 教训残血先回血) / 摔死
+  const mobDeath = deathLesson({ hp: 3, food: 18, pos: { x: 1, y: 64, z: 2 }, gear: 'stone_sword',
+    attacker: { type: 'mob', name: 'zombie', damage: 3, dist: 1.5, at: now }, attackerAgeMs: 500, at: now })
+  assert.strictEqual(mobDeath.cause, 'mob'); assert.ok(mobDeath.text.includes('被zombie打死') && mobDeath.text.includes('攻击者[怪zombie'))
+  const playerDeath = deathLesson({ hp: 5, food: 18, pos: { x: 1, y: 64, z: 2 },
+    attacker: { type: 'player', username: 'Steve', severity: 'heavy', heldItem: 'iron_sword', heldKind: 'weapon', damage: 6, dist: 2, at: now }, attackerAgeMs: 300, at: now })
+  assert.strictEqual(playerDeath.cause, 'player'); assert.ok(playerDeath.text.includes('被玩家Steve拿iron_sword打死'))
+  assert.ok(playerDeath.text.includes('不主动攻击玩家'))
+  const tapDeath = deathLesson({ hp: 1, food: 18, pos: { x: 1, y: 64, z: 2 }, hostile: 'zombie',
+    attacker: { type: 'player', username: 'Steve', severity: 'light', heldItem: null, heldKind: 'hand', damage: 1, dist: 1.8, at: now }, attackerAgeMs: 200, at: now })
+  assert.strictEqual(tapDeath.cause, 'player_tap_lowhp', '残血轻拍不记成怪杀')
+  assert.strictEqual(tapDeath.noGrudge, true)
+  assert.ok(tapDeath.text.includes('残血') && tapDeath.text.includes('残血先回血') && tapDeath.text.includes('不记仇'))
+  // 残血轻拍重复合并计数 xN(不同玩家也合并, 教训是回血不是记仇)
+  let tapLessons = mergeLesson([], tapDeath)
+  tapLessons = mergeLesson(tapLessons, deathLesson({ hp: 1, food: 18, pos: { x: 9, y: 64, z: 9 },
+    attacker: { type: 'player', username: 'Alex', severity: 'light', heldKind: 'hand', damage: 1, at: now }, attackerAgeMs: 100, at: now }))
+  assert.strictEqual(tapLessons.length, 1); assert.strictEqual(tapLessons[0].count, 2)
+  // 攻击者记录太旧(>8秒)不冒充死因, 回落环境判定
+  assert.strictEqual(classifyDeath({ vy: -1.2, food: 20, attackerAgeMs: 60000,
+    attacker: { type: 'player', username: 'Steve', severity: 'light', heldKind: 'hand', damage: 1, at: now - 60000 }, at: now }).cause, 'fall')
+  console.log('hit source + death attacker tests ok')
+}
 // 战斗判断
 assert.strictEqual(_test.combatDecision({ hostiles: [], hp: 20 }).act, 'none')
 assert.strictEqual(_test.combatDecision({ hostiles: [{ name: 'creeper', dist: 5 }], hp: 20, hasSword: true }).act, 'flee', '苦力怕没弓不贴身')
@@ -668,6 +749,17 @@ console.log('orePickable OK')
   assert.strictEqual(_test.cleanChatText('哈哈, 我来得刚刚好, 你最近有什么新发现吗？", "skill'), '哈哈, 我来得刚刚好, 你最近有什么新发现吗？')
   assert.strictEqual(_test.cleanChatText('{"say":"哎呀不好意思啦"} {"skill":"follow","args":{}}'), '哎呀不好意思啦')
   assert.strictEqual(_test.cleanChatText('普通人话一句'), '普通人话一句')
+  // 说话触发源: 没人尝试记冷却且不发, 同类10分钟只说一次, 变体句共享冷却
+  {
+    const m = new Map(); const t0 = 1000000
+    assert.strictEqual(_test.chatGate(m, '我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?', { now: t0, hasPlayers: false, key: 'blocked:1,2' }), false, '没人不发')
+    assert.strictEqual(_test.chatGate(m, '我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?', { now: t0 + 60000, hasPlayers: true, key: 'blocked:9,9' }), false, '没人尝试已记账, 换地点同类10分钟内不重复')
+    assert.strictEqual(_test.chatGate(m, '我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?', { now: t0 + 600001, hasPlayers: true, key: 'blocked:1,2' }), true, '10分钟后有人可再说')
+    const m2 = new Map()
+    assert.strictEqual(_test.chatGate(m2, '天黑了, 我想睡一觉跳夜, 你们睡吗?', { now: t0, hasPlayers: true }), true)
+    assert.strictEqual(_test.chatGate(m2, '夜里怪多, 睡一觉天亮再干活?', { now: t0 + 1000, hasPlayers: true }), false, '睡觉变体句同类冷却')
+    assert.strictEqual(_test.chatCategory('谁有羊毛吗, 我想做床睡觉'), 'wool')
+  }
   console.log('wool-bed/chat-clean tests ok')
 }
 
@@ -881,4 +973,104 @@ console.log('orePickable OK')
   assert.strictEqual(bedPlanks.item, 'oak_planks', '羊毛够木板不够先合木板做床')
   assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 100, isNight: true, hp: 20, food: 20, y: 70, packedForTravel: true, cooked: 0 }).action, 'camp', '死亡掉光packed残留不拦回营地')
   console.log('night camp closure tests ok')
+}
+
+// ---- hunt搜索死循环修复: 已搜排除/最近未搜/分段步长(2026-12-17饥饿5->2饿死) ----
+{
+  const { huntSearchCandidates, huntSearchPick, huntStepTarget } = _test
+  const cands = huntSearchCandidates({ x: 0, z: 0 })
+  assert.strictEqual(cands.length, 32, '四圈八方向候选点')
+  const now = Date.now()
+  const p1 = huntSearchPick(cands, { x: 0, z: 0 }, [], now)
+  assert.ok(Math.hypot(p1.x, p1.z) < 30, '先选最近圈未搜点')
+  const p2 = huntSearchPick(cands, { x: 0, z: 0 }, [{ x: p1.x, z: p1.z, at: now }], now)
+  assert.ok(Math.hypot(p2.x - p1.x, p2.z - p1.z) >= 24, '已搜区域24格内不回头')
+  const p3 = huntSearchPick(cands, { x: 0, z: 0 }, [{ x: p1.x, z: p1.z, at: now - 1300000 }], now)
+  assert.deepStrictEqual(p3, p1, '已搜记忆20分钟过期可再搜')
+  assert.strictEqual(huntSearchPick(cands, { x: 0, z: 0 }, cands.map(c => ({ ...c, at: now })), now), null, '全搜完返回null由调用方清记忆')
+  const step = huntStepTarget({ x: 0, z: 0 }, { x: 90, z: 0 }, 32)
+  assert.strictEqual(step.x, 32, '远目标单段最多32格停下重扫')
+  assert.strictEqual(huntStepTarget({ x: 0, z: 0 }, { x: 10, z: 0 }, 32).x, 10, '近目标直达不截断')
+  console.log('hunt search tests ok')
+}
+{
+  const { huntPreyAllowed } = _test
+  const camp = { x: -131, z: 77 }
+  assert.strictEqual(huntPreyAllowed({ x: -300, z: 77 }, { x: -360, z: 77 }, camp), false, '离营地>128不追更远猎物')
+  assert.strictEqual(huntPreyAllowed({ x: -300, z: 77 }, { x: -250, z: 77 }, camp), true, '朝营地方向猎物可打')
+  assert.strictEqual(huntPreyAllowed({ x: -150, z: 77 }, { x: -200, z: 77 }, camp), true, '营地128内自由打猎')
+  assert.strictEqual(huntPreyAllowed({ x: 0, z: 0 }, { x: 500, z: 0 }, null), true, '没营地不拴')
+  console.log('hunt camp leash tests ok')
+}
+
+// ---- 防跳崖: movements统一配置 + 落点生死判断矩阵(2026-12-17用户要求) ----
+{
+  const { movementsConfig, fallVerdict, fallDamageFor, scanLanding } = _test
+  // 配置: 落水无限下坠关、跑酷关、maxDropDown血低1/正常2、保命场景1、默认禁挖
+  for (const hp of [20, 12, 11, 4]) {
+    const cfg = movementsConfig({ hp })
+    assert.strictEqual(cfg.infiniteLiquidDropdownDistance, false, `hp=${hp} 不许为落水无限下坠`)
+    assert.strictEqual(cfg.allowParkour, false, '禁跑酷跳崖')
+    assert.strictEqual(cfg.canDig, false, '默认禁挖')
+  }
+  assert.strictEqual(movementsConfig({ hp: 20 }).maxDropDown, 2, '正常血最多掉2格')
+  assert.strictEqual(movementsConfig({ hp: 12 }).maxDropDown, 2, '血12仍2格')
+  assert.strictEqual(movementsConfig({ hp: 11 }).maxDropDown, 1, '血低只掉1格')
+  assert.strictEqual(movementsConfig({ hp: 20, safe: true }).maxDropDown, 1, '逃跑/追猎保命场景只掉1格')
+  assert.strictEqual(movementsConfig({ hp: 20, allowDig: true }).canDig, true, '脱困才开挖')
+  // 源码守卫: 全文件只许一个 Movements 创建处(统一工厂), 且配置走 movementsConfig
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.strictEqual((src.match(/new Movements\(/g) || []).length, 1, '只许一个 movements 工厂, 技能不许自建宽松 movements')
+  assert.ok(src.includes('infiniteLiquidDropdownDistance: false'), '源码必须关落水无限下坠')
+  assert.ok(!/allowParkour\s*=\s*true/.test(src), '不许任何地方开跑酷')
+
+  // 摔伤公式
+  assert.strictEqual(fallDamageFor(3, 'stone'), 0)
+  assert.strictEqual(fallDamageFor(4, 'stone'), 1)
+  assert.strictEqual(fallDamageFor(23, 'stone'), 20, '23格摔满血')
+  assert.strictEqual(fallDamageFor(30, 'water'), 0, '落水免摔伤')
+  assert.strictEqual(fallDamageFor(13, 'hay_block'), 2, '干草减80%')
+
+  // 落点矩阵: 高差/血量/危险块/水/虚空
+  const V = (heightDiff, hp, landing, extra = {}) => fallVerdict({ heightDiff, hp, landing, ...extra }).ok
+  assert.strictEqual(V(2, 20, 'grass_block'), true, '2格台阶下安全')
+  assert.strictEqual(V(2, 4, 'grass_block'), true, '残血下2格无摔伤可走')
+  assert.strictEqual(V(3, 20, 'stone'), true, '3格无摔伤')
+  assert.strictEqual(V(4, 20, 'stone'), true, '满血4格摔1血可接受上限')
+  assert.strictEqual(V(5, 20, 'stone'), false, '5格超主动上限绕路不跳崖')
+  assert.strictEqual(V(4, 11, 'stone'), false, '血低4格超上限3')
+  assert.strictEqual(V(4, 8, 'stone'), false, '残血不主动掉血')
+  assert.strictEqual(V(10, 20, 'stone'), false, '10格悬崖不跳')
+  assert.strictEqual(V(1, 20, 'lava'), false, '落点岩浆不跳')
+  assert.strictEqual(V(0, 20, 'cactus'), false, '落点仙人掌不跳')
+  assert.strictEqual(V(1, 20, 'magma_block'), false, '落点岩浆块不跳')
+  assert.strictEqual(V(1, 20, 'fire'), false, '落点火不跳')
+  assert.strictEqual(V(null, 20, null), false, '无落点/虚空不跳')
+  assert.strictEqual(V(20, 20, null), false, '虚空不跳')
+  assert.strictEqual(V(4, 20, 'water', { waterDepth: 3 }), true, '深水接4格')
+  assert.strictEqual(V(15, 20, 'water', { waterDepth: 1 }), false, '浅水接不住15格高坠')
+  assert.strictEqual(V(15, 20, 'water', { waterDepth: 3 }), false, '15格超主动上限, 深水也不盲跳(绕路/搭桥)')
+  assert.strictEqual(V(2, 20, 'stone', { maxHeightDiff: 2 }), true, '浅沟上限2内可跳')
+  assert.strictEqual(V(3, 20, 'stone', { maxHeightDiff: 2 }), false, '浅沟上限2外不跳')
+  // 留余量: 预计摔伤逼近血量不跳(放宽上限时也拦)
+  assert.strictEqual(fallVerdict({ heightDiff: 8, hp: 7, landing: 'stone', maxHeightDiff: 99 }).ok, false, '摔伤5血7留不够余量')
+  assert.strictEqual(fallVerdict({ heightDiff: 8, hp: 20, landing: 'stone', maxHeightDiff: 99 }).ok, true, '满血放宽上限可下8格')
+
+  // scanLanding: 假世界扫描
+  const world = { '0,63,0': 'grass_block', '1,60,0': 'water', '1,59,0': 'water', '1,58,0': 'sand',
+    '2,55,0': 'lava', '3,62,0': 'cactus', '3,61,0': 'sand' }
+  const nameAt = (x, y, z) => world[`${x},${y},${z}`] || (y < 40 ? null : 'air')
+  const solidAt = (x, y, z) => ['grass_block', 'sand', 'cactus'].includes(world[`${x},${y},${z}`])
+  let r = scanLanding(nameAt, solidAt, 0, 64, 0)
+  assert.deepStrictEqual([r.found, r.heightDiff, r.landing], [true, 0, 'grass_block'], '脚下实心落差0')
+  r = scanLanding(nameAt, solidAt, 1, 64, 0)
+  assert.deepStrictEqual([r.heightDiff, r.landing, r.waterDepth], [3, 'water', 2], '水面落差3水深2')
+  r = scanLanding(nameAt, solidAt, 2, 64, 0)
+  assert.deepStrictEqual([r.heightDiff, r.landing], [8, 'lava'], '岩浆落点被识别')
+  assert.strictEqual(fallVerdict({ heightDiff: r.heightDiff, hp: 20, landing: r.landing }).ok, false, '岩浆落点判定不跳')
+  r = scanLanding(nameAt, solidAt, 3, 64, 0)
+  assert.strictEqual(r.landing, 'cactus', '仙人掌落点被识别')
+  r = scanLanding(nameAt, solidAt, 9, 64, 9)
+  assert.strictEqual(r.found, false, '扫不到底=无落点')
+  console.log('cliff fall verdict tests ok')
 }

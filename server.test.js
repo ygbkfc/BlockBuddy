@@ -100,6 +100,16 @@ async function startPanel (appDir) {
     assert.notStrictEqual(a, srv.decisionFingerprint({ ...base, hp: 10 }, [], 0))
     assert.notStrictEqual(a, srv.decisionFingerprint({ ...base, currentSkill: { name: 'mine' } }, [], 0))
   })
+  await ok('主动说话抑制: 被拦同类10分钟不再生成, 提示词带抑制清单', () => {
+    const t0 = 2000000
+    assert.strictEqual(srv.proactiveSayCategory('饥饿危急，需要立刻找食物'), 'food')
+    assert.strictEqual(srv.noteSuppressedSay('饥饿危急，需要立刻找食物。', t0), true, '首次拦截记账')
+    assert.strictEqual(srv.noteSuppressedSay('饥饿危急，需要立即找食物。', t0 + 12000), false, '12秒后同类不再记账刷日志')
+    assert.strictEqual(srv.proactiveSaySuppressed('我好饿，想找点吃的', t0 + 60000), true, '同类变体句也被抑制')
+    assert.strictEqual(srv.proactiveSaySuppressed('我好饿，想找点吃的', t0 + 600001), false, '10分钟后解除')
+    assert.ok(srv.suppressedSayPrompt(t0 + 60000).includes('不要再生成'), '抑制清单写回提示词')
+    assert.strictEqual(srv.proactiveSaySuppressed('前面有钻石矿', t0 + 60000), false, '无关新事件不误伤')
+  })
 
   // ---- 十一节: 技能校验/状态结论+候选/知识检索/5题自检/兜底/陪玩优先 ----
   await ok('十一节技能枚举校验: 中文别名/枚举/钳制/未知参数本地修复', () => {

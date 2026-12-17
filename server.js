@@ -48,40 +48,17 @@ const PERSONALITIES = {
   quiet: '安静发育: 少说话, 专心生存发育, 只在重要事情和被问到时开口。'
 }
 
-// ---------- 数据可靠性: 原子写 + .bak 恢复 ----------
-// 写: 临时文件(同目录)+rename, 覆盖前把当前可解析版本复制为 .bak; 崩溃/断电不写坏原文件。
-const pendingErrors = [] // appendLog 定义前的关键错误先攒着, 定义后补记
+// ---------- 数据可靠性: 原子写 + .bak 恢复 + 字段合并防覆盖 ----------
+// 实现统一在 core/memory-store.js(面板/技能库共用同一写入通道, 见该文件头注释);
+// 这里只保留错误记录口径: appendLog 定义前的关键错误先攒着, 定义后补记。
+const memStore = require('./core/memory-store')
+const { validateAiBaseUrl } = require('./core/ai-url')
+const pendingErrors = []
 let errorSinkReady = false
 function noteEarlyError (msg) { if (errorSinkReady) recordError(msg); else pendingErrors.push(msg) }
-function atomicWriteFile (file, text) {
-  const dir = path.dirname(file)
-  fs.mkdirSync(dir, { recursive: true })
-  try { // 当前版本能解析才进 .bak, 坏文件不覆盖好备份
-    JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-    fs.copyFileSync(file, file + '.bak')
-  } catch {}
-  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
-  const fd = fs.openSync(tmp, 'w')
-  try { fs.writeSync(fd, text); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-  try { fs.renameSync(tmp, file) } catch (e) { try { fs.unlinkSync(tmp) } catch {}; throw e }
-}
-function atomicWriteJson (file, doc) { atomicWriteFile(file, JSON.stringify(doc, null, 2)) }
-// 读 JSON: 主文件损坏自动退 .bak(及旧 .bak-memorypage), 并记录关键错误; 都坏才返回 null
-function readJsonWithBak (file, label) {
-  let mainErr = null
-  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch (e) { mainErr = e }
-  if (mainErr && mainErr.code === 'ENOENT') return null
-  for (const bak of [file + '.bak', file + '.bak-memorypage']) {
-    try {
-      const doc = JSON.parse(fs.readFileSync(bak, 'utf8').replace(/^\uFEFF/, ''))
-      noteEarlyError(`${label || file} 主文件损坏(${mainErr.message}), 已从备份 ${path.basename(bak)} 恢复`)
-      try { atomicWriteJson(file, doc) } catch (e) { noteEarlyError(`${label || file} 恢复写回失败: ${e.message}`) }
-      return doc
-    } catch {}
-  }
-  if (mainErr) noteEarlyError(`${label || file} 损坏且无可用备份(${mainErr.message}), 用默认值/空数据`)
-  return null
-}
+function atomicWriteFile (file, text) { memStore.atomicWriteFile(file, text) }
+function atomicWriteJson (file, doc) { memStore.atomicWriteJson(file, doc) }
+function readJsonWithBak (file, label) { return memStore.readJsonWithBak(file, label, noteEarlyError) }
 function loadSettings () {
   const raw = readJsonWithBak(SETTINGS_FILE, 'settings.json')
   if (!raw || typeof raw !== 'object') return JSON.parse(JSON.stringify(DEFAULTS))
@@ -106,33 +83,8 @@ let settings = loadSettings()
 // ---------- settings 白名单合并 + aiBaseUrl 白名单 (P0) ----------
 // 接口只收下列字段并做类型/范围校验; coreDir/viaProxyPort 等敏感字段不经接口改
 // (WPF 或手改 settings.json), 未知字段直接丢弃不落盘。
-const AI_PROVIDER_HOSTS = new Set([
-  'api.openai.com', 'api.deepseek.com', 'dashscope.aliyuncs.com', 'open.bigmodel.cn',
-  'api.moonshot.cn', 'ark.cn-beijing.volces.com', 'api.siliconflow.cn',
-  'generativelanguage.googleapis.com', 'openrouter.ai', 'api.groq.com',
-  'api.together.xyz', 'api.mistral.ai', 'api.x.ai'
-])
-function isPrivateHost (host) {
-  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '')
-  if (h === 'localhost' || h.endsWith('.local') || h === '::1') return true
-  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
-  if (!m) return false
-  const [a, b] = [Number(m[1]), Number(m[2])]
-  return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)
-}
-// 返回 {ok,url,host,known} 或 {ok:false,error}; 非白名单域名必须 confirm=true(二次确认),
-// 且一律 https、禁止本机/内网地址(防密钥被发到攻击者或内网地址)。
-function validateAiBaseUrl (raw, confirm) {
-  let u
-  try { u = new URL(String(raw || '').trim()) } catch { return { ok: false, error: 'AI 接口地址不对, 要填完整的 https:// 地址' } }
-  if (u.protocol !== 'https:') return { ok: false, error: 'AI 接口地址必须用 https://（http 会明文泄露密钥）, 本机地址也不支持, 请选云端服务商' }
-  if (u.username || u.password) return { ok: false, error: 'AI 接口地址不能带账号密码' }
-  if (isPrivateHost(u.hostname)) return { ok: false, error: '不支持本地/内网 AI: 接口地址不能是本机或内网地址, 请选云端服务商' }
-  const known = AI_PROVIDER_HOSTS.has(u.hostname.toLowerCase())
-  if (!known && !confirm) return { ok: false, error: `接口域名 ${u.hostname} 不在常用服务商白名单里, 确认是你的服务商再保存（面板会弹窗确认）`, needConfirm: true, host: u.hostname }
-  return { ok: true, url: u.toString().replace(/\/+$/, ''), host: u.hostname, known }
-}
+// AI 接口地址校验在 core/ai-url.js: https 硬线 + 内网(含IPv6/映射/尾点)拒绝 +
+// 白名单外域名二次确认 + 非标端口/query/凭据拒绝, 密钥不发未确认地址。
 const clampInt = (v, lo, hi, dflt) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : dflt }
 const cleanStr = (v, max) => String(v == null ? '' : v).replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, max)
 // 把 body 按白名单并入 current, 返回 {settings, rejected:[字段名]}; aiApiKey 由调用方单独处理
@@ -349,8 +301,12 @@ async function aiChat (messages, timeoutMs = 30000, opts = {}) {
           temperature: opts.temperature != null ? opts.temperature : 0.8,
           max_tokens: opts.maxTokens || 1200,
           ...(!penaltyUnsupported && opts.penalties ? { frequency_penalty: 0.5, presence_penalty: 0.3 } : {}) }),
-        signal: ctrl.signal
+        signal: ctrl.signal,
+        redirect: 'manual' // 禁重定向: 已确认域名也不能把带密钥的请求转到别处
       })
+      if (res.status >= 300 && res.status < 400) {
+        throw new Error(`AI 接口返回重定向 ${res.status}, 已拒绝跟随（防密钥被转到未确认地址）, 检查接口地址`)
+      }
       const text = await res.text()
       if (res.status === 429 || res.status >= 500) { lastErr = new Error(`AI 接口限流/繁忙 ${res.status}, 退避重试`); continue }
       if (!res.ok) {
@@ -368,7 +324,7 @@ async function aiChat (messages, timeoutMs = 30000, opts = {}) {
       return String(out).trim()
     } catch (e) {
       if (e.name === 'AbortError') { lastErr = new Error('AI 接口超时, 重试'); continue }
-      if (/AI 接口返回/.test(e.message)) throw e
+      if (/AI 接口返回/.test(e.message)) throw e // 含重定向拒绝, 不重试
       lastErr = new Error('AI 接口连不上: ' + e.message)
     } finally { clearTimeout(timer) }
   }
@@ -460,13 +416,26 @@ function mergedKnowledge () {
   for (const k of locked) out[k] = bundled[k] // 默认条目锁定, 不被本地覆盖
   return out
 }
-function readJsonDoc (file) {
-  const doc = readJsonWithBak(file, path.basename(file))
-  return (doc && typeof doc === 'object') ? doc : {}
+const docBases = new WeakMap() // 文档对象 -> 加载时快照; 基准绑文档不绑文件,
+function readJsonDoc (file) { // 免得中间一次读(GET 记忆页)刷新基准后误判改动
+  const doc = memStore.readJsonDoc(file, noteEarlyError)
+  docBases.set(doc, JSON.parse(JSON.stringify(doc)))
+  return doc
 }
+// 统一写入: 写前重读磁盘最新版, 只应用相对加载快照改动的字段(防覆盖机器人/WPF 的新写入)
 function writeJsonDoc (file, doc) {
   try { if (fs.existsSync(file) && !fs.existsSync(file + '.bak-memorypage')) fs.copyFileSync(file, file + '.bak-memorypage') } catch {}
-  try { atomicWriteJson(file, doc) } catch (e) { recordError(`保存 ${path.basename(file)} 失败: ${e.message}`); throw e }
+  try {
+    const merged = memStore.saveJsonDocMerged(file, docBases.get(doc) || null, doc, noteEarlyError)
+    docBases.set(doc, JSON.parse(JSON.stringify(merged)))
+    return merged
+  } catch (e) { recordError(`保存 ${path.basename(file)} 失败: ${e.message}`); throw e }
+}
+// 明确整表替换(仅导入配置用, 已二次确认): 不合并, 原子写+.bak 兜底
+function writeJsonDocReplace (file, doc) {
+  try { if (fs.existsSync(file) && !fs.existsSync(file + '.bak-memorypage')) fs.copyFileSync(file, file + '.bak-memorypage') } catch {}
+  try { atomicWriteJson(file, doc); if (doc && typeof doc === 'object') docBases.set(doc, JSON.parse(JSON.stringify(doc))) }
+  catch (e) { recordError(`保存 ${path.basename(file)} 失败: ${e.message}`); throw e }
 }
 function memoryEntries () {
   const mem = readJsonDoc(memFile())
@@ -1450,7 +1419,7 @@ function decisionSystemPrompt (opts = {}) {
 规矩: 质量红线不许傻(挖方块必装备对应工具/战斗必拿最强武器跳劈/建筑斜屋顶柱子地基玻璃窗不搭火柴盒); 视角平视前方, 遇障碍挖方块才短暂低头; 保命第一(血低/夜晚怪多先 flee/eat/sleep); 食物储备硬规则: 身上熟食<16 不许 travel 远行, 先 hunt/develop 在附近采食烤熟储备, 食物箱储备32; 潜行防掉落/搭路垫脚过沟上高用 sneak/bridge/pillar; 家规则: 已有家标记就不再建第二个家, 回现有家维护/扩建需用户同意; 没家才选址且先聊天确认; build shelter 只是临时遮挡不算家; 多基地标记: 玩家说标记生电基地/生存基地/农场/刷怪塔等用 mark 记名称坐标类别备注, 问路用 places 查, 赶路选目标地点; 地狱路线: 跟随玩家走地狱交通时 route_record 记录路径点/传送门/维度, 下次 route 复走, 装备储备不够不单独走地狱, 不惹猪灵避岩浆; 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。玩家在场时陪玩优先: 跟随陪聊、回应玩家计划, 不独自远行/长时间挖矿把玩家晾着; 只有保命紧急才先处理危险。
 ${profile.promptLine}
 你只做高层决策: 从技能库选一个技能, 本地会连续执行, 你不用管走路细节。技能库: ${SKILL_CATALOG}。
-只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","goal":"发育目标id或空","args":{}}。状态只是视线内16格摘要, 看不见的别猜别说看见; 需要背包/箱子/地点/附近细节时 skill 留空输出 {"query":"inventory|chests|places|nearby"}, 系统会把详情给你再决策一轮。say 默认留空: 日常执行技能不汇报, 只有新事件(危险/发现重要资源/任务完成/夜晚回家)才说一句短话(60字内), 同一件事只说一次。标记地点 ${settings.behavior.markX},${settings.behavior.markZ}: 储备达标(身上熟食>=16)后边发育边 travel 过去, 遇水坐船, 到附近停下不建房。
+只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","goal":"发育目标id或空","args":{}}。状态只是视线内16格摘要, 看不见的别猜别说看见; 需要背包/箱子/地点/附近细节时 skill 留空输出 {"query":"inventory|chests|places|nearby"}, 系统会把详情给你再决策一轮。say 默认留空: 日常执行技能不汇报, 只有新事件(危险/发现重要资源/任务完成/夜晚回家)才说一句短话(60字内), 同一件事只说一次。没玩家在场或没有新事件时 say 必须留空; 饥饿/储备不足等持续状态不是新事件, 不要每轮汇报。标记地点 ${settings.behavior.markX},${settings.behavior.markZ}: 储备达标(身上熟食>=16)后边发育边 travel 过去, 遇水坐船, 到附近停下不建房。
 你的长期记忆: ${memorySummary() || '（暂无）'}。按记忆里的玩家规矩和教训做事，学习默默进行不要汇报。
 知识库(按当前处境检索注入, 官方规则为准): ${knowledgeSummary(st, opts.message || '')}
 ${humanizeContext()}
@@ -1555,6 +1524,34 @@ function detectSpeakEvent () {
   prevEventState = { hp: st.hp, hostiles, valuable, isNight }
   return events
 }
+// 被拦的主动话抑制表: 同类10分钟内不再生成/不再刷日志, 并写回提示词让模型别再想这句。
+// 只管周期决策的主动 say, 玩家提问的回复(aiReply)不受影响, 不会把聊天改哑。
+const suppressedSays = []
+function proactiveSayCategory (text) {
+  const t = String(text || '')
+  if (/被挡住|不能挖/.test(t)) return 'blocked'
+  if (/羊毛/.test(t)) return 'wool'
+  if (/饿|饥饿|找吃|食物|吃的|储备/.test(t)) return 'food'
+  if (/天黑|睡觉|睡一觉|跳夜|夜里|床/.test(t)) return 'sleep'
+  if (/怪|救命|危险|受伤|掉血/.test(t)) return 'danger'
+  if (/生存学习|保命第一|自己生存|先发育/.test(t)) return 'survival'
+  return 'other'
+}
+function proactiveSaySuppressed (text, now = Date.now()) {
+  const norm = sayNorm(text); const cat = proactiveSayCategory(text)
+  return suppressedSays.some(r => now - r.at < 600000 &&
+    (saySimilar(norm, r.norm) || (cat !== 'other' && r.cat === cat)))
+}
+function noteSuppressedSay (text, now = Date.now()) {
+  if (!text || proactiveSaySuppressed(text, now)) return false
+  suppressedSays.push({ norm: sayNorm(text), cat: proactiveSayCategory(text), text: String(text).slice(0, 60), at: now })
+  while (suppressedSays.length > 10) suppressedSays.shift()
+  return true
+}
+function suppressedSayPrompt (now = Date.now()) {
+  const live = suppressedSays.filter(r => now - r.at < 600000)
+  return live.length ? `\n以下同类话10分钟内已说过或被拦, say 不要再生成类似内容: ${live.map(r => r.text).join('；')}` : ''
+}
 // 周期决策: 每 8 秒看一次结构化状态选技能; AI 思考期间本地技能照常执行, 身体不停。
 // 同一技能 20 秒内不重复下发(本地还在执行), 避免打断连续动作。
 // 省 token: 状态指纹没变且技能正常执行时跳过本轮(最长60秒必决策一次);
@@ -1589,9 +1586,16 @@ if (IS_MAIN) setInterval(async () => {
   lastDecisionFingerprint = fp; lastDecisionAt = nowMs; lastDecisionTickAt = nowMs
   deciding = true
   try {
+    // 先判事件与玩家再生成: 没人/无新事件/主动冷却中, 提示词直接要求 say 留空, 不生成模板句再拦截
+    const events = detectSpeakEvent()
+    const playersPresent = visibleEntities(ss, ss.players).some(pl => pl.name !== settings.botName)
+    const maySpeak = playersPresent && events.length > 0 && Date.now() - lastProactiveSayAt >= 75000
+    const sayDirective = maySpeak
+      ? `\n本轮有新事件(${events.join(',')})且有玩家在场, 可以说一句短话, 也可以留空。`
+      : `\n本轮${!playersPresent ? '没有玩家在场' : !events.length ? '没有新事件' : '主动说话冷却中'}, say 必须留空, 只选技能干活。`
     const sys = decisionSystemPrompt({ state: ss, profile }) +
       `\n你的状态摘要(视线内16格): ${stateSummaryText(ss)}\n最近技能结果: ${JSON.stringify(collectSkillResults())}` +
-      `\n最近对话(say 别重复):\n${recentDialogueText()}` +
+      `\n最近对话(say 别重复):\n${recentDialogueText()}` + sayDirective + suppressedSayPrompt() +
       `\n根据【状态结论】和【候选动作】决定下一步, 正在执行的技能没出问题就 skill 留空别打断。`
     const out = await aiChat([
       { role: 'system', content: sys },
@@ -1606,11 +1610,15 @@ if (IS_MAIN) setInterval(async () => {
       const d2 = parseDecision(out2, { state: ss })
       if (d2.skill || d2.reply) d = d2
     }
-    const events = detectSpeakEvent()
-    if (d.reply && events.length && Date.now() - lastProactiveSayAt >= 75000 &&
-        visibleEntities(structuredState(), structuredState().players).some(pl => pl.name !== settings.botName)) { // 没人(视线内无其他玩家)不主动说话
+    if (d.reply && proactiveSaySuppressed(d.reply)) {
+      d.reply = '' // 同类10分钟内已抑制: 静默丢弃, 不刷日志
+    } else if (d.reply && maySpeak) {
       if (sendSay(d.reply, { proactive: true })) { lastProactiveSayAt = Date.now(); appendLog('事件驱动主动说话: ' + events.join(',')) }
-    } else if (d.reply) appendLog(`主动说话拦截(事件=${events.join(',') || '无'} 冷却=${Math.max(0, 75 - Math.round((Date.now() - lastProactiveSayAt) / 1000))}s): ${d.reply}`)
+      else noteSuppressedSay(d.reply) // 被去重/同类冷却拦下也记抑制, 下轮别再生成
+    } else if (d.reply) {
+      if (noteSuppressedSay(d.reply)) appendLog(`主动说话拦截(事件=${events.join(',') || '无'} 玩家=${playersPresent ? '在场' : '不在场'} 冷却=${Math.max(0, 75 - Math.round((Date.now() - lastProactiveSayAt) / 1000))}s, 同类10分钟抑制): ${d.reply}`)
+      d.reply = ''
+    }
     if (!d.skill) { const planned = applyGoalChoice(d); if (planned) { d.skill = planned.skill; d.args = planned.args } } else applyGoalChoice(d)
     // 自主权重: 弱只许候选内选, 中保命/陪玩候选压过自选, 强只受硬规则
     const guarded = applyAutonomyPolicy(d, deriveSituation(ss), profile)
@@ -2096,12 +2104,12 @@ const server = http.createServer(async (req, res) => {
         settings = merged.settings; saveSettings(settings); done.push('settings')
       }
       if (body.memory && typeof body.memory === 'object' && !Array.isArray(body.memory)) {
-        writeJsonDoc(memFile(), body.memory); done.push('memory') // 原子写自带 .bak 备份
+        writeJsonDocReplace(memFile(), body.memory); done.push('memory') // 原子写自带 .bak 备份
       }
       if (body.knowledge && typeof body.knowledge === 'object' && !Array.isArray(body.knowledge)) {
         const know = { ...body.knowledge }
         for (const k of defaultKnowledgeKeys()) delete know[k] // 默认锁定知识不被导入覆盖
-        writeJsonDoc(knowFile(), know); done.push('knowledge')
+        writeJsonDocReplace(knowFile(), know); done.push('knowledge')
       }
       if (!done.length) return json(res, 400, { ok: false, error: '导入文件里没有可导入的 settings/memory/knowledge' })
       appendLog('已导入配置: ' + done.join(',') + '（旧文件已备份 .bak）')
@@ -2222,7 +2230,7 @@ if (IS_MAIN) {
   })
 }
 
-if (!IS_MAIN) module.exports = { splitSay, saySimilar, sayGate, cleanSay, recordChat, recentDialogueText, chatHistory, recentSays, PERSONALITY_SPEECH, detectSpeakEvent, aiChat, aiReply, chatSystemPrompt, decisionSystemPrompt, stateSummary, stateSummaryText, queryStateDetail, queryTopicForMessage, visibleEntities, parseDecision, nudgeMood, moodText, mood: () => ({ ...mood }), settings: () => settings,
+if (!IS_MAIN) module.exports = { splitSay, saySimilar, sayGate, proactiveSayCategory, proactiveSaySuppressed, noteSuppressedSay, suppressedSayPrompt, suppressedSays, cleanSay, recordChat, recentDialogueText, chatHistory, recentSays, PERSONALITY_SPEECH, detectSpeakEvent, aiChat, aiReply, chatSystemPrompt, decisionSystemPrompt, stateSummary, stateSummaryText, queryStateDetail, queryTopicForMessage, visibleEntities, parseDecision, nudgeMood, moodText, mood: () => ({ ...mood }), settings: () => settings,
   // 节七软件工程: 供隔离单测
   atomicWriteJson, readJsonWithBak, validateAiBaseUrl, mergeSettingsWhitelist, decisionFingerprint,
   rotateLogFile, recordError, recentErrors: () => state.recentErrors.slice(), usageView, selfCheck,
