@@ -108,6 +108,8 @@ function makeBot (invSpec, worldSpec = {}) {
       if (recipe.item.endsWith('_planks')) { removeItem(recipe.item.replace('_planks', '_log'), times); addItem(recipe.item, 4 * times) } else if (recipe.item === 'crafting_table') { consumePlanks(4 * times); addItem('crafting_table', times) } else if (recipe.item === 'chest') { consumePlanks(8 * times); addItem('chest', times) }
     },
     async equip (item) { bot.heldItem = item },
+    async dig (blk) { const k = `${blk.position.x},${blk.position.y},${blk.position.z}`; const n = world.get(k); world.delete(k); if (n) addItem(n, 1) },
+    stopDigging () {},
     async lookAt () {},
     async placeBlock (ref, face) {
       const target = ref.position.plus(face)
@@ -186,7 +188,7 @@ async function main () {
   {
     const { bot } = makeBot([[9, 'oak_log', 20], [10, 'oak_planks', 20], [11, 'wooden_axe', 1],
       [12, 'bread', 3], [13, 'torch', 20]])
-    const memory = { places: [], lessons: ['保命第一'] }
+    const memory = { places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }], lessons: ['保命第一'] }
     let saves = 0
     const skills = skillsLib.attach(bot, {
       log: () => {},
@@ -200,7 +202,7 @@ async function main () {
     assert.strictEqual(memory.chests.find(c => c.category === 'misc').items.torch, 4)
     assert(memory.chests[0].updatedAt)
     assert(memory.places.some(p2 => p2.name === '木材建筑箱'))
-    assert(memory.places.some(p2 => p2.note.includes('oak_logx16')))
+    assert(memory.places.some(p2 => (p2.note || '').includes('oak_logx16')))
     assert.strictEqual(memory.lessons[0], '保命第一')
     assert(saves >= 1)
     const inv = invMap(bot)
@@ -214,7 +216,7 @@ async function main () {
     assert(r2.ok, r2.detail)
     assert.strictEqual(invMap(bot).oak_log, 14)
     assert.strictEqual(memory.chests[0].items.oak_log, 6)
-    assert(memory.places[0].note.includes('oak_logx6'), memory.places[0].note)
+    assert(memory.places.find(p2 => p2.name === '木材建筑箱').note.includes('oak_logx6'))
     console.log('ok retrieve 查记忆取物更新记忆:', r2.detail)
 
     const r3 = await skills.run('retrieve', { item: 'diamond', count: 1 })
@@ -225,10 +227,51 @@ async function main () {
   // store 缺材料明确报错, 不乱放箱子
   {
     const { bot } = makeBot([[9, 'iron_ingot', 5]])
-    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => ({}), saveMemory: () => {} })
+    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => ({ places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }] }), saveMemory: () => {} })
     const r = await skills.run('store', { allMaterials: true })
     assert(!r.ok && r.detail.includes('材料不够') && r.detail.includes('12 木板'), r.detail)
     console.log('ok store 缺材料报错:', r.detail)
+  }
+
+  // 分类箱只放营地: 没营地不放 / 空杂物箱复用收编不新建 / 空重复箱回收
+  {
+    const { bot, world } = makeBot([[9, 'oak_log', 20], [10, 'oak_planks', 20]])
+    const memory = { places: [] }
+    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
+    const r = await skills.run('store', { allMaterials: true })
+    assert(!r.ok && r.detail.includes('只放营地'), r.detail)
+    assert(![...world.values()].includes('chest'), '没营地绝不放箱子')
+    console.log('ok 没营地不四处放箱子:', r.detail)
+  }
+  {
+    // 营地已有空杂物箱+空重复箱: 存食物复用空箱改食物箱, 另一个空箱回收, 不新建第三个
+    const { bot, world } = makeBot([[9, 'cooked_beef', 20], [10, 'wooden_axe', 1]],
+      { '-2,64,-2': 'chest', '2,64,2': 'chest' })
+    const memory = { places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }],
+      chests: [{ x: -2, y: 64, z: -2, category: 'misc', items: {}, note: '杂物箱(自己放的, 不是建房)' },
+               { x: 2, y: 64, z: 2, category: 'misc', items: {}, note: '杂物箱(自己放的, 不是建房)' }] }
+    const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
+    const r = await skills.run('store', { category: 'food' })
+    assert(r.ok, r.detail)
+    assert.strictEqual(memory.chests.length, 1, JSON.stringify(memory.chests))
+    assert.strictEqual(memory.chests[0].category, 'food')
+    assert.strictEqual(memory.chests[0].items.cooked_beef, 4) // 随身留16, 多余4存箱
+    assert.strictEqual([...world.values()].filter(n => n === 'chest').length, 1, '空重复箱已回收只剩食物箱')
+    assert(r.detail.includes('回收营地空箱x1'), r.detail)
+    console.log('ok 空箱复用收编+空重复箱回收:', r.detail)
+  }
+  {
+    const d0 = _test.chestStoreDecision({ places: [] }, 'food')
+    assert(!d0.ok && d0.action === 'refuse')
+    const mem = { places: [{ name: '生存基地', category: 'survival_base', x: 10, y: 70, z: 10 }], chests: [] }
+    const d1 = _test.chestStoreDecision(mem, 'food')
+    assert.strictEqual(d1.action, 'place_at_camp'); assert.deepStrictEqual([d1.slot.x, d1.slot.z], [8, 8])
+    const memEmpty = { places: mem.places, chests: [{ x: 12, y: 70, z: 12, category: 'misc', items: {}, note: '杂物箱(自己放的)' }] }
+    assert.strictEqual(_test.chestStoreDecision(memEmpty, 'tool').action, 'reuse')
+    const memBlank = { chests: [] }
+    _test.recordChestInMemory(memBlank, { x: 1, y: 64, z: 1 }, {}, null)
+    assert.strictEqual(memBlank.chests[0].category, undefined, '空箱不默认标杂物')
+    console.log('ok chestStoreDecision 纯逻辑')
   }
 
   // organize 背包满自动触发 store 存材料
@@ -236,7 +279,7 @@ async function main () {
     const spec = [[9, 'wooden_pickaxe', 1]]
     for (let s = 10; s < 45; s++) spec.push([s, 'material_' + s, 10])
     const { bot } = makeBot(spec, { '2,64,0': 'chest' })
-    const memory = { chests: [{ x: 2, y: 64, z: 0, items: {}, updatedAt: null, note: '临时储物箱' }], places: [] }
+    const memory = { chests: [{ x: 2, y: 64, z: 0, items: {}, updatedAt: null, note: '临时储物箱' }], places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }] }
     const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
     const r = await skills.run('organize', {})
     assert(r.ok, r.detail)
@@ -251,7 +294,8 @@ async function main () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-chest-'))
     const file = path.join(dir, 'memory.json')
     fs.writeFileSync(file, JSON.stringify({ otherField: '保留', places: [],
-      chests: [{ x: 2, y: 64, z: 0, items: {}, updatedAt: null, note: '临时储物箱' }] }))
+      chests: [{ x: 2, y: 64, z: 0, items: {}, updatedAt: null, note: '临时储物箱' }],
+      places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }] }))
     const { bot } = makeBot([[9, 'iron_ingot', 5]], { '2,64,0': 'chest' })
     const skills = skillsLib.attach(bot, { log: () => {}, memoryPath: file })
     const r = await skills.run('store', { item: 'iron_ingot', count: 5 })
@@ -259,7 +303,7 @@ async function main () {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.strictEqual(saved.otherField, '保留')
     assert.strictEqual(saved.chests[0].items.iron_ingot, 5)
-    assert.strictEqual(saved.places[0].name, '矿石材料箱')
+    assert(saved.places.some(p2 => p2.name === '矿石材料箱'))
     assert.strictEqual(skills.state().chests[0].items.iron_ingot, 5)
     console.log('ok memory.json 文件读写保留其他字段')
   }
@@ -339,7 +383,8 @@ main().catch(e => { console.error(e); process.exit(1) })
   assert.strictEqual(developPlan({ hp: 4, food: 20, inventory: { cooked_beef: 2 } }).action, 'eat')
   assert.strictEqual(developPlan({ hp: 20, food: 9, inventory: {} }).action, 'hunt')
   assert.strictEqual(developPlan({ hp: 20, food: 15, inventory: {} }).action, 'collect_log') // 石套优先, 饥饿<=12才紧急采食
-  assert.notStrictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: { cooked_beef: 1 } }).action, 'hide')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: { cooked_beef: 1 } }).action, 'hide') // 夜里没核心件树不在手边不远搜
+  assert.notStrictEqual(developPlan({ hp: 20, food: 20, isNight: true, treeNear: true, inventory: { cooked_beef: 1 } }).action, 'hide') // 树在手边夜里也干活
   assert.strictEqual(developPlan({ hp: 2, food: 12, isNight: true, inventory: {} }).action, 'hide') // 残血夜里没食物不打猎送死
   const wood = developPlan({ hp: 20, food: 20, chestFood: 32, inventory: { cooked_beef: 16 } })
   assert.strictEqual(wood.action, 'collect_log')
@@ -493,12 +538,83 @@ main().catch(e => { console.error(e); process.exit(1) })
   console.log('fast develop nuance tests ok')
 }
 
+// ---- 材料转成品/余量存箱/腐肉应急(2026-12-17: 收集了不会用/暂时用不到存分类箱) ----
+{
+  const { developPlan, depositPlan } = _test
+  // 血1饥饿5只有腐肉: 立刻吃腐肉保命, 不打猎采树叶空转等死
+  assert.strictEqual(developPlan({ hp: 2, food: 5, inventory: { rotten_flesh: 4, wooden_pickaxe: 1 } }).action, 'eat')
+  // 不饿极不吃腐肉: 饥饿10先打猎采食
+  assert.strictEqual(developPlan({ hp: 20, food: 10, inventory: { rotten_flesh: 4, wooden_pickaxe: 1 } }).action, 'hunt')
+  // 箱里有原木: 先取用合木板做木镐, 不重复砍树
+  const chestLog = developPlan({ hp: 20, food: 20, chestFood: 32, hasCamp: true, campDist: 10,
+    inventory: { cooked_beef: 16 }, chestItems: { dark_oak_log: 11, spruce_log: 8 } })
+  assert.strictEqual(chestLog.action, 'retrieve_material'); assert.strictEqual(chestLog.item, 'dark_oak_log')
+  // 箱里有圆石: 先取用合成石套, 不重复挖石
+  const chestCobble = developPlan({ hp: 20, food: 20, chestFood: 32, hasCamp: true, campDist: 10, tableNear: true,
+    inventory: { cooked_beef: 16, wooden_pickaxe: 1, stick: 8 }, chestItems: { cobblestone: 20 } })
+  assert.strictEqual(chestCobble.action, 'retrieve_material'); assert.strictEqual(chestCobble.item, 'cobblestone')
+  assert.strictEqual(chestCobble.count, 17)
+  // 箱里铁锭够做铁工具: 先取铁跳过石套收集
+  const chestIron = developPlan({ hp: 20, food: 20, chestFood: 32, hasCamp: true, campDist: 10,
+    inventory: { cooked_beef: 16, wooden_pickaxe: 1, stick: 7, dark_oak_planks: 20 }, chestItems: { iron_ingot: 9 } })
+  assert.strictEqual(chestIron.action, 'retrieve_material'); assert.strictEqual(chestIron.item, 'iron_ingot')
+  // 营地附近暂时用不到的余量存分类箱; 离营地远不专程存
+  const surplusInv = { cooked_beef: 16, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, stone_shovel: 1,
+    furnace: 1, cobblestone: 16, oak_log: 30, stick: 8 }
+  assert.strictEqual(developPlan({ hp: 20, food: 20, chestFood: 0, hasCamp: true, campDist: 10,
+    inventory: surplusInv }).action, 'store_surplus')
+  assert.notStrictEqual(developPlan({ hp: 20, food: 20, chestFood: 0, hasCamp: true, campDist: 100,
+    inventory: surplusInv }).action, 'store_surplus')
+  // 存箱计划: 生肉留烤熟不存/苹果随身不存/腐肉留4应急只存余量
+  const dep = depositPlan([{ name: 'beef', count: 10 }, { name: 'apple', count: 10 },
+    { name: 'rotten_flesh', count: 10 }, { name: 'oak_log', count: 20 }], { allMaterials: true })
+  assert.deepStrictEqual(dep.map(p => [p.name, p.count]), [['oak_log', 16], ['rotten_flesh', 6]])
+  // 取箱刚失败5分钟内不重复派同一物品, 先本地砍树防卡死
+  const retrieveCooldown = developPlan({ hp: 20, food: 20, chestFood: 32, hasCamp: true, campDist: 10,
+    inventory: { cooked_beef: 16 }, chestItems: { dark_oak_log: 11 },
+    retrieveFail: { item: 'dark_oak_log', at: 1000 }, now: 2000 })
+  assert.strictEqual(retrieveCooldown.action, 'collect_log')
+  console.log('material use/store/emergency food tests ok')
+}
+
+// ---- 死亡复盘实质化: 同类死亡改参数阈值, 决策真变 ----
+{
+  const { deathThresholds, developPlan, combatDecision, oxygenDecision, movementsConfig } = _test
+  const base = deathThresholds([])
+  assert.strictEqual(base.huntFood, 14); assert.strictEqual(base.fleeHp, 8); assert.strictEqual(base.maxDropCap, 2)
+  const th = deathThresholds([
+    { cause: 'starve', key: 'starve:', count: 2 },
+    { cause: 'mob', key: 'mob:zombie', count: 2 },
+    { cause: 'fall', key: 'fall:', count: 1 },
+    { cause: 'drown', key: 'drown:', count: 2 },
+    { cause: 'lava', key: 'lava:', count: 1 }])
+  assert.strictEqual(th.huntFood, 16); assert.strictEqual(th.eatFood, 12); assert.strictEqual(th.sprintFoodGate, 12)
+  assert.strictEqual(th.fleeHp, 10); assert.strictEqual(th.fightMinHp, 18)
+  assert.strictEqual(th.maxDropCap, 1); assert.strictEqual(th.oxygenTrigger, 9); assert.strictEqual(th.liquidCost, 5)
+  // 阈值真影响决策: 饥饿15没食物, 默认先石套, 饿死过两次立刻打猎
+  const inv15 = { wooden_pickaxe: 1 }
+  assert.notStrictEqual(developPlan({ hp: 20, food: 15, inventory: inv15 }).action, 'hunt')
+  assert.strictEqual(developPlan({ hp: 20, food: 15, inventory: inv15, thresholds: th }).action, 'hunt')
+  // 血17有石剑单怪: 默认打, 被怪打死过两次撤退回血
+  assert.strictEqual(combatDecision({ hostiles: [{ name: 'zombie', dist: 3 }], hp: 17, hasSword: true }).act, 'fight')
+  assert.strictEqual(combatDecision({ hostiles: [{ name: 'zombie', dist: 3 }], hp: 17, hasSword: true, fightMinHp: th.fightMinHp }).act, 'flee')
+  // 氧气8: 默认不触发, 溺死过提前上浮
+  assert.strictEqual(oxygenDecision({ oxygen: 8, headInWater: true }).act, 'none')
+  assert.strictEqual(oxygenDecision({ oxygen: 8, headInWater: true, trigger: th.oxygenTrigger }).act, 'surface')
+  // 摔死过: 满血满饥饿寻路下落也只许1格, 饥饿11禁疾跑
+  assert.strictEqual(movementsConfig({ hp: 20, food: 20 }).maxDropDown, 2)
+  assert.strictEqual(movementsConfig({ hp: 20, food: 20, thresholds: th }).maxDropDown, 1)
+  assert.strictEqual(movementsConfig({ hp: 20, food: 11, thresholds: th }).allowSprinting, false)
+  console.log('death threshold adaptation tests ok')
+}
+
 // ---- 床优先跳夜 ----
 {
   const { developPlan } = _test
   assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: { white_bed: 1 } }).action, 'sleep')
   assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, bedNear: true, inventory: {} }).action, 'sleep')
-  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: {} }).action, 'collect_log')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, treeNear: true, inventory: {} }).action, 'collect_log')
+  assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, inventory: {} }).action, 'hide')
   assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, hostileNear: true, inventory: { stone_sword: 1 } }).action, 'fight')
   assert.strictEqual(developPlan({ hp: 15, food: 20, isNight: true, hostileNear: true, inventory: { stone_sword: 1 } }).action, 'flee')
   assert.strictEqual(developPlan({ hp: 20, food: 20, isNight: true, hostileNear: true, hostileCount: 2, inventory: { stone_sword: 1 } }).action, 'flee')
@@ -573,6 +689,43 @@ main().catch(e => { console.error(e); process.exit(1) })
   assert.strictEqual(digGate(undefined).ok, false)
   assert.strictEqual(digGate('wander').ok, false)
   console.log('dig gate tests ok')
+}
+
+// ---- 挖前统一检查 digCheck + 绕行决策 ----
+{
+  const { digCheck, digDetourSpots, digDetourDecision, pickTierOf, requiredPickTier } = _test
+  const base = { purpose: 'collect_stone', blockName: 'stone', pickTier: 2, exposed: true, distance: 3, visible: true, diggable: true }
+  assert.strictEqual(digCheck(base).ok, true) // 露头可见可挖
+  assert.strictEqual(digCheck({ ...base, visible: false }).code, 'blocked') // 隔墙不挖->绕
+  assert.strictEqual(digCheck({ ...base, visible: false }).action, 'detour')
+  assert.strictEqual(digCheck({ ...base, exposed: false }).code, 'not_exposed') // 石头没露头换目标
+  assert.strictEqual(digCheck({ ...base, purpose: 'mine', exposed: false }).ok, true) // 巷道挖自己开的面不拦
+  assert.strictEqual(digCheck({ ...base, distance: 8 }).code, 'too_far')
+  assert.strictEqual(digCheck({ ...base, diggable: false }).code, 'undiggable') // 基岩类
+  assert.strictEqual(digCheck({ ...base, pickTier: 0 }).code, 'no_pick') // 空手不挖石
+  assert.strictEqual(digCheck({ ...base, blockName: 'iron_ore', pickTier: 1 }).code, 'tool_tier') // 木镐挖铁不掉落
+  assert.strictEqual(digCheck({ ...base, blockName: 'diamond_ore', pickTier: 2 }).code, 'tool_tier') // 石镐挖钻不掉
+  assert.strictEqual(digCheck({ ...base, blockName: 'diamond_ore', pickTier: 3 }).ok, true)
+  assert.strictEqual(digCheck({ ...base, blockName: 'obsidian', pickTier: 3 }).code, 'tool_tier')
+  assert.strictEqual(digCheck({ ...base, protectedReason: '家保护区' }).code, 'protected')
+  assert.strictEqual(digCheck({ purpose: 'repair', blockName: 'crafting_table', protectedReason: '家保护区', ownTemp: true, distance: 2, visible: true, diggable: true }).ok, true) // 自己临时台可回收
+  assert.strictEqual(digCheck({ purpose: 'escape', blockName: 'oak_planks', distance: 1, visible: true, diggable: true }).code, 'manmade') // 脱困不挖人造
+  assert.strictEqual(digCheck({ purpose: 'escape', blockName: 'dirt', distance: 1, visible: true, diggable: true }).ok, true)
+  assert.strictEqual(digCheck({ purpose: '', blockName: 'stone', visible: true }).ok, false)
+  assert.strictEqual(pickTierOf(['wooden_pickaxe', 'iron_pickaxe', 'stick']), 3)
+  assert.strictEqual(pickTierOf([]), 0)
+  assert.strictEqual(requiredPickTier('coal_ore'), 1); assert.strictEqual(requiredPickTier('deepslate_iron_ore'), 2)
+  assert.strictEqual(requiredPickTier('oak_log'), 0)
+  // 绕行站位: 只取水平空气邻格, 近的先试
+  const spots = digDetourSpots({ x: 10, y: 64, z: 10 }, [
+    { dx: 1, dy: 0, dz: 0, name: 'air' }, { dx: -1, dy: 0, dz: 0, name: 'stone' },
+    { dx: 0, dy: 1, dz: 0, name: 'air' }, { dx: 0, dy: 0, dz: 1, name: 'cave_air' }], { x: 10, z: 14 })
+  assert.deepStrictEqual(spots.map(s => [s.x, s.z]), [[10, 11], [11, 10]])
+  assert.strictEqual(digDetourDecision({ visible: true }).action, 'dig')
+  assert.strictEqual(digDetourDecision({ visible: false, triedDetours: 0, hasSpots: true }).action, 'detour')
+  assert.strictEqual(digDetourDecision({ visible: false, triedDetours: 2, hasSpots: true }).action, 'blacklist') // 绕2次还不行换目标
+  assert.strictEqual(digDetourDecision({ visible: false, triedDetours: 0, hasSpots: false }).action, 'blacklist')
+  console.log('dig check + detour tests ok')
 }
 
 // ---- 死亡复盘 ----
@@ -724,6 +877,24 @@ console.log('orePickable OK')
   assert.strictEqual(_test.cookBatchDecision({raw:3,cooked:2,target:18,msLeft:300000}).cook, false, '生肉少先攒批量')
   assert.strictEqual(_test.cookBatchDecision({raw:8,cooked:2,target:18}).cook, true, '攒够8批量烤')
   assert.strictEqual(_test.cookBatchDecision({raw:3,cooked:15,target:18}).cook, true, '烤完达标就烤')
+  // 树叶只紧急限量采苹果, 不无目的砍
+  assert.strictEqual(_test.leafForageDecision({food:14,hp:20}).ok, false, '不紧急不采树叶')
+  assert.strictEqual(_test.leafForageDecision({food:5,hp:20,raw:3}).ok, false, '有生肉先烤不采叶')
+  assert.strictEqual(_test.leafForageDecision({food:5,hp:20,apples:2}).ok, false, '有苹果不采叶')
+  assert.strictEqual(_test.leafForageDecision({food:5,hp:20,msSinceLeaf:600000}).ok, false, '30分钟冷却不重复采')
+  assert.strictEqual(_test.leafForageDecision({food:8,hp:7,nearestLeafDist:3}).ok, false, '饥饿8血7不砍叶, 专心打猎回营地(11:18实证)')
+  assert.strictEqual(_test.leafForageDecision({food:5,hp:20,nearestLeafDist:24}).ok, false, '树叶24格外不追')
+  const leafOk = _test.leafForageDecision({food:5,hp:20,nearestLeafDist:4})
+  assert.strictEqual(leafOk.ok, true, '真紧急且树叶在手边才采叶碰苹果')
+  assert.strictEqual(leafOk.limit, 4, '限量4片')
+  // 发育主线写死顺序验收推进
+  assert.strictEqual(_test.mainlineProgress({inventory:{}}).currentName, '砍树')
+  assert.strictEqual(_test.mainlineProgress({inventory:{oak_log:3}}).currentName, '木镐')
+  assert.strictEqual(_test.mainlineProgress({inventory:{wooden_pickaxe:1}}).currentName, '石套')
+  assert.strictEqual(_test.mainlineProgress({inventory:{stone_pickaxe:1,stone_sword:1,stone_axe:1,stone_shovel:1}}).currentName, '食物16')
+  assert.strictEqual(_test.mainlineProgress({inventory:{stone_pickaxe:1,stone_sword:1,stone_axe:1,stone_shovel:1,cooked_beef:16}}).currentName, '营地')
+  assert.strictEqual(_test.mainlineProgress({inventory:{stone_pickaxe:1,stone_sword:1,stone_axe:1,stone_shovel:1,cooked_beef:16},hasCamp:true}).currentName, '储备箱32')
+  assert.strictEqual(_test.mainlineProgress({inventory:{stone_pickaxe:1,stone_sword:1,stone_axe:1,stone_shovel:1,cooked_beef:16},hasCamp:true,chestFood:32}).currentName, '铁套')
   console.log('home/mine/furnace tests ok')
 }
 {
@@ -738,6 +909,73 @@ console.log('orePickable OK')
   assert.strictEqual(_test.armorPlan([{name:'leather_helmet'}], {head:{name:'iron_helmet'}}).length, 0, '不降级换甲')
   assert.strictEqual(_test.armorPlan([{name:'diamond_helmet'}], {head:{name:'iron_helmet'}}).length, 1, '更好立刻换')
   console.log('armor equip tests ok')
+}
+{
+  // 情境选甲: 烈焰人->火焰保护, 细雪->皮革靴, 无情境->最高防御, 附魔字段多形状归一化
+  const ench = (name, e) => ({ name, enchants: Object.entries(e).map(([n, lvl]) => ({ name: n, lvl })) })
+  const fireCtx = _test.armorContextFrom({ entities: [{ name: 'blaze', distance: 10 }] })
+  assert.strictEqual(fireCtx.fire, true, '烈焰人触发火焰情境')
+  assert.strictEqual(fireCtx.combat, true, '烈焰人同时是战斗情境')
+  const ironFire = ench('iron_chestplate', { fire_protection: 4 })
+  const diaPlain = { name: 'diamond_chestplate' }
+  let plan = _test.armorPlan([ironFire], { torso: diaPlain }, fireCtx)
+  assert.strictEqual(plan.length, 1, '打烈焰人: 铁火保IV换下钻石裸甲')
+  assert.strictEqual(plan[0].item.name, 'iron_chestplate')
+  plan = _test.armorPlan([diaPlain], { torso: ironFire }, _test.armorContextFrom({}))
+  assert.strictEqual(plan.length, 1, '情境消失: 换回钻石最高防御')
+  // 取舍阈值: 皮甲火保IV防御差太大, 不压铁裸甲; 铁火保I不压钻石裸甲, II才压
+  assert.strictEqual(_test.armorPlan([ench('leather_chestplate', { fire_protection: 4 })], { torso: { name: 'iron_chestplate' } }, fireCtx).length, 0, '皮火保IV不换铁裸甲, 不为情境裸奔式降防')
+  assert.strictEqual(_test.armorPlan([ench('iron_chestplate', { fire_protection: 1 })], { torso: diaPlain }, fireCtx).length, 0, '铁火保I不压钻石裸甲')
+  assert.strictEqual(_test.armorPlan([ench('iron_chestplate', { fire_protection: 2 })], { torso: diaPlain }, fireCtx).length, 1, '铁火保II压钻石裸甲')
+  assert.strictEqual(_test.armorPlan([ench('leather_chestplate', { fire_protection: 4 })], {}, fireCtx).length, 1, '只有皮火保也穿, 不裸奔')
+  // 地狱/岩浆边是弱火焰情境: 铁火保IV压钻石, 皮火保IV不压铁
+  const mildCtx = _test.armorContextFrom({ dimension: 'the_nether' })
+  assert.strictEqual(mildCtx.fireMild, true); assert.strictEqual(mildCtx.fire, false)
+  assert.strictEqual(_test.armorPlan([ironFire], { torso: diaPlain }, mildCtx).length, 1, '地狱铁火保IV压钻石裸甲')
+  // 细雪: 皮革靴无条件优先于下界合金靴; 雪地预穿压铁靴不压钻石靴; 无情境不换皮靴
+  const powderCtx = _test.armorContextFrom({ powderSnowNear: true })
+  plan = _test.armorPlan([{ name: 'leather_boots' }], { feet: { name: 'netherite_boots' } }, powderCtx)
+  assert.strictEqual(plan.length, 1, '细雪: 皮革靴换下下界合金靴')
+  assert.strictEqual(_test.armorPlan([{ name: 'netherite_boots' }], { feet: { name: 'leather_boots' } }, _test.armorContextFrom({})).length, 1, '离开细雪换回下界合金靴')
+  const snowyCtx = _test.armorContextFrom({ biome: 'snowy_slopes' })
+  assert.strictEqual(snowyCtx.snowy, true)
+  assert.strictEqual(_test.armorPlan([{ name: 'leather_boots' }], { feet: { name: 'iron_boots' } }, snowyCtx).length, 1, '雪地预穿皮靴压铁靴')
+  assert.strictEqual(_test.armorPlan([{ name: 'leather_boots' }], { feet: { name: 'diamond_boots' } }, snowyCtx).length, 0, '雪地无细雪不降防换掉钻石靴')
+  assert.strictEqual(_test.armorPlan([{ name: 'leather_boots' }], { feet: { name: 'iron_boots' } }, _test.armorContextFrom({})).length, 0, '无情境不穿皮靴')
+  // 水下/摔落/战斗
+  const waterCtx = _test.armorContextFrom({ headInWater: true })
+  assert.strictEqual(_test.armorPlan([ench('iron_helmet', { respiration: 3 })], { head: { name: 'diamond_helmet' } }, waterCtx).length, 1, '水下铁水下呼吸III压钻石头盔')
+  assert.strictEqual(_test.armorPlan([{ name: 'turtle_helmet' }], { head: { name: 'iron_helmet' } }, waterCtx).length, 1, '水下海龟壳压铁头盔')
+  assert.strictEqual(_test.armorPlan([{ name: 'turtle_helmet' }], { head: { name: 'iron_helmet' } }, _test.armorContextFrom({})).length, 0, '陆上海龟壳不压铁头盔')
+  const fallCtx = _test.armorContextFrom({ onGround: false, vy: -0.8 })
+  assert.strictEqual(fallCtx.fallRisk, true, '坠落触发摔落情境')
+  assert.strictEqual(_test.armorPlan([ench('iron_boots', { feather_falling: 4 })], { feet: { name: 'diamond_boots' } }, fallCtx).length, 1, '坠落铁摔落保护IV压钻石靴')
+  const combatCtx = _test.armorContextFrom({ entities: [{ name: 'zombie', distance: 8 }] })
+  assert.strictEqual(combatCtx.combat, true); assert.strictEqual(combatCtx.fire, false)
+  assert.strictEqual(_test.armorPlan([ench('iron_chestplate', { protection: 4, thorns: 3 })], { torso: diaPlain }, combatCtx).length, 1, '战斗铁保护IV荆棘III压钻石裸甲')
+  // 附魔字段形状: 组件 {levels:{}} / {levels:[{id,lvl}]} / 平铺 / minecraft:前缀 / getter抛错兜底
+  assert.deepStrictEqual(_test.enchantLevels({ name: 'iron_chestplate', enchants: { levels: { 'minecraft:fire_protection': 4 } } }), { fire_protection: 4 })
+  assert.deepStrictEqual(_test.enchantLevels({ name: 'x', enchants: { levels: [{ id: 'minecraft:protection', lvl: 3 }] } }), { protection: 3 })
+  assert.deepStrictEqual(_test.enchantLevels({ name: 'x', enchantments: { thorns: 2 } }), { thorns: 2 })
+  const throwing = { name: 'iron_boots', get enchants () { throw new Error('unknown version') }, enchantments: { feather_falling: 4 } }
+  assert.deepStrictEqual(_test.enchantLevels(throwing), { feather_falling: 4 }, 'enchants getter抛错不崩, 走兜底字段')
+  // 铜甲(26.1新增)不再漏认
+  assert.ok(_test.armorScore({ name: 'copper_chestplate' }) > _test.armorScore({ name: 'leather_chestplate' }), '铜甲有分')
+  assert.strictEqual(_test.armorPlan([{ name: 'leather_chestplate' }], { torso: { name: 'copper_chestplate' } }).length, 0, '不把铜甲降级换成皮甲')
+  // 滞后防抖: 情境消失后8秒内保持, 过期才放行换回
+  let held = _test.holdArmorContext(null, fireCtx, 1000)
+  assert.strictEqual(held.ctx.fire, true)
+  held = _test.holdArmorContext(held.state, _test.armorContextFrom({}), 5000)
+  assert.strictEqual(held.ctx.fire, true, '烈焰人刚消失仍保持火保甲, 防抖动')
+  held = _test.holdArmorContext(held.state, _test.armorContextFrom({}), 20000)
+  assert.strictEqual(held.ctx.fire, false, '滞后过期放行换回最优甲')
+  // 1.21.4 隔离服实测组件形状: {enchantments:[{id:11,level:4}],showTooltip:true} 数字id
+  assert.deepStrictEqual(_test.enchantLevels({ name: 'iron_chestplate', enchants: { enchantments: [{ id: 11, level: 4 }], showTooltip: true } }), { fire_protection: 4 }, '组件数字id映射火保, showTooltip不当附魔')
+  // protection id 版本错位: 1.21.4=27, 26.1=28, registry 优先于兜底表
+  const reg1214 = { enchantments: { 27: { name: 'protection' }, 30: { name: 'respiration' } } }
+  assert.deepStrictEqual(_test.enchantLevels({ name: 'x', enchants: { enchantments: [{ id: 27, level: 4 }, { id: 30, level: 3 }] } }, reg1214), { protection: 4, respiration: 3 }, 'registry映射优先')
+  assert.strictEqual(_test.armorPlan([{ name: 'iron_chestplate', enchants: { enchantments: [{ id: 11, level: 4 }], showTooltip: true } }], { torso: diaPlain }, fireCtx).length, 1, '组件形状铁火保IV在烈焰人情境压钻石')
+  console.log('armor context tests ok')
 }
 {
   // 营地凑床: 混色羊毛不算够, 同色3才够
@@ -972,6 +1210,9 @@ console.log('orePickable OK')
   const bedPlanks = developPlan({ hp: 20, food: 18, isNight: true, inventory: { white_wool: 7, oak_log: 11, stone_pickaxe: 1, stone_axe: 1, stone_sword: 1, stone_shovel: 1 } })
   assert.strictEqual(bedPlanks.item, 'oak_planks', '羊毛够木板不够先合木板做床')
   assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 100, isNight: true, hp: 20, food: 20, y: 70, packedForTravel: true, cooked: 0 }).action, 'camp', '死亡掉光packed残留不拦回营地')
+  assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 60, timeOfDay: 11500, hp: 19, food: 9, y: 70 }).action, 'camp', '黄昏饥饿9先回营地不猎到天黑')
+  const duskHungry = developPlan({ hp: 19, food: 9, timeOfDay: 11500, hasCamp: true, campDist: 60, y: 70, inventory: { wooden_pickaxe: 1, wooden_sword: 1 } })
+  assert.strictEqual(duskHungry.action, 'camp', 'develop黄昏饥饿优先回营地而非hunt')
   console.log('night camp closure tests ok')
 }
 
@@ -1014,10 +1255,13 @@ console.log('orePickable OK')
     assert.strictEqual(cfg.canDig, false, '默认禁挖')
   }
   assert.strictEqual(movementsConfig({ hp: 20 }).maxDropDown, 2, '正常血最多掉2格')
-  assert.strictEqual(movementsConfig({ hp: 12 }).maxDropDown, 2, '血12仍2格')
+  assert.strictEqual(movementsConfig({ hp: 12 }).maxDropDown, 1, '血12低血只掉1格(2026-12-17摔血后更严)')
   assert.strictEqual(movementsConfig({ hp: 11 }).maxDropDown, 1, '血低只掉1格')
   assert.strictEqual(movementsConfig({ hp: 20, safe: true }).maxDropDown, 1, '逃跑/追猎保命场景只掉1格')
   assert.strictEqual(movementsConfig({ hp: 20, allowDig: true }).canDig, true, '脱困才开挖')
+  assert.strictEqual(movementsConfig({ hp: 20, escapeDrop: true }).maxDropDown, 3, '脱困受控下崖3格无摔伤')
+  assert.strictEqual(movementsConfig({ hp: 7, escapeDrop: true }).maxDropDown, 2, '残血脱困下崖更严只2格(2026-12-17摔血后)')
+  assert.strictEqual(fallDamageFor(3, 'stone'), 0, '下崖3格零摔伤依据')
   // 源码守卫: 全文件只许一个 Movements 创建处(统一工厂), 且配置走 movementsConfig
   const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
   assert.strictEqual((src.match(/new Movements\(/g) || []).length, 1, '只许一个 movements 工厂, 技能不许自建宽松 movements')
@@ -1073,4 +1317,580 @@ console.log('orePickable OK')
   r = scanLanding(nameAt, solidAt, 9, 64, 9)
   assert.strictEqual(r.found, false, '扫不到底=无落点')
   console.log('cliff fall verdict tests ok')
+}
+
+// ---- 氧气管理: 剩1/3上浮/迟滞/预测/封堵出口评分(2026-12-17用户要求) ----
+{
+  const { oxygenDecision, airExitScore, chooseAirExit, airPocketKind, isDiggableCeiling,
+    OXYGEN_TRIGGER, OXYGEN_RECOVER } = _test
+  assert.strictEqual(OXYGEN_TRIGGER, 7, '触发线7/20=100/300ticks剩1/3')
+  // 氧气充足不打断水下作业
+  assert.strictEqual(oxygenDecision({ oxygen: 20, headInWater: true }).act, 'none')
+  assert.strictEqual(oxygenDecision({ oxygen: 12, headInWater: true, depthToAir: 30 }).act, 'none', '氧气>11深水也不预测打断')
+  assert.strictEqual(oxygenDecision({ oxygen: 8, headInWater: true, depthToAir: 2 }).act, 'none', '浅水氧气8够上浮不打断')
+  assert.strictEqual(oxygenDecision({ oxygen: null, headInWater: true }).act, 'none', '氧气未知不凭空打断')
+  assert.strictEqual(oxygenDecision({ oxygen: 5, headInWater: false }).act, 'none', '头已出水不触发')
+  // 剩1/3触发, 告急标记
+  let d = oxygenDecision({ oxygen: 7, headInWater: true })
+  assert.strictEqual(d.act, 'surface'); assert.strictEqual(d.urgent, false)
+  d = oxygenDecision({ oxygen: 3, headInWater: true })
+  assert.strictEqual(d.act, 'surface'); assert.strictEqual(d.urgent, true, '氧气<=3告急')
+  // 深水预测: 氧气10剩余呼吸7.5秒, 上浮20格需8秒+3余量 -> 提前上浮
+  d = oxygenDecision({ oxygen: 10, headInWater: true, depthToAir: 20 })
+  assert.strictEqual(d.act, 'surface'); assert.strictEqual(d.predicted, true)
+  // 快速下降预测: 2秒掉6气泡(3/秒), 氧气9只剩3秒, 上浮5格需2秒+3 -> 提前
+  d = oxygenDecision({ oxygen: 9, headInWater: true, depthToAir: 5, prevOxygen: 15, prevAt: 1000, now: 3000 })
+  assert.strictEqual(d.act, 'surface'); assert.strictEqual(d.predicted, true)
+  // 迟滞: 上浮中没补到18不恢复, 补到18才恢复并带冷却
+  assert.strictEqual(oxygenDecision({ oxygen: 12, headInWater: false, mode: 'surfacing' }).act, 'keep_surfacing', '补到12不恢复作业防抖动')
+  assert.strictEqual(oxygenDecision({ oxygen: 17, headInWater: true, mode: 'surfacing' }).act, 'keep_surfacing')
+  d = oxygenDecision({ oxygen: OXYGEN_RECOVER, headInWater: false, mode: 'surfacing', now: 10000 })
+  assert.strictEqual(d.act, 'recovered'); assert.strictEqual(d.cooldownUntil, 14000)
+  // 冷却内不频繁打断, 告急无视冷却
+  assert.strictEqual(oxygenDecision({ oxygen: 6, headInWater: true, now: 11000, cooldownUntil: 14000 }).act, 'none')
+  assert.strictEqual(oxygenDecision({ oxygen: 2, headInWater: true, now: 11000, cooldownUntil: 14000 }).act, 'surface', '告急无视冷却保命')
+  // 出口评分: 水面>上涌气泡>气穴>门气穴>下沉气泡>挖封堵; 距离扣分
+  const exits = [
+    { kind: 'dig_ceiling', x: 0, y: 65, z: 0, dist: 1, digBlocks: 1, blockName: 'ice' },
+    { kind: 'bubble_down', x: 2, y: 60, z: 0, dist: 2 },
+    { kind: 'door_pocket', x: 3, y: 60, z: 0, dist: 3 },
+    { kind: 'air_pocket', x: 4, y: 61, z: 0, dist: 4 },
+    { kind: 'bubble_up', x: 5, y: 60, z: 0, dist: 5 },
+    { kind: 'surface', x: 6, y: 63, z: 0, dist: 6 }
+  ]
+  assert.strictEqual(chooseAirExit(exits, { oxygen: 7 }).kind, 'surface', '有水面先去水面')
+  assert.strictEqual(chooseAirExit(exits.slice(0, 5), { oxygen: 7 }).kind, 'bubble_up', '封堵时上涌气泡优先')
+  assert.strictEqual(chooseAirExit(exits.slice(0, 4), { oxygen: 7 }).kind, 'air_pocket')
+  assert.strictEqual(chooseAirExit(exits.slice(0, 3), { oxygen: 7 }).kind, 'door_pocket', '门气穴优先于下沉气泡/挖封堵')
+  assert.strictEqual(chooseAirExit(exits.slice(0, 2), { oxygen: 7 }).kind, 'bubble_down', '岩浆下沉气泡能换气优先于挖')
+  assert.strictEqual(chooseAirExit(exits.slice(0, 1), { oxygen: 7 }).kind, 'dig_ceiling', '没出口才挖天然封堵')
+  // 人造/保护区封堵: 平时禁挖, 告急才挖且排天然之后
+  const glass = { kind: 'dig_ceiling', x: 0, y: 65, z: 0, dist: 1, digBlocks: 1, blockName: 'glass', manMade: true }
+  assert.strictEqual(airExitScore(glass, { oxygen: 7 }), -1000, '氧气7不挖人造玻璃封堵先找侧出口')
+  assert.ok(airExitScore(glass, { oxygen: 3 }) > -500, '氧气告急可挖人造封堵保命')
+  assert.strictEqual(chooseAirExit([glass], { oxygen: 7 }), null, '只有人造封堵且未告急: 不挖继续找')
+  assert.strictEqual(chooseAirExit([glass, exits[0]], { oxygen: 3 }).blockName, 'ice', '告急也先挖天然冰不挖玻璃')
+  assert.strictEqual(airExitScore({ kind: 'dig_ceiling', dist: 0, digBlocks: 1, undiggable: true }, { oxygen: 1 }), -1000, '基岩类挖不动')
+  assert.strictEqual(chooseAirExit([], { oxygen: 2 }), null)
+  // 气穴分类与可挖封堵
+  assert.strictEqual(airPocketKind('oak_door'), 'door_pocket')
+  assert.strictEqual(airPocketKind('ladder'), 'ladder_pocket')
+  assert.strictEqual(airPocketKind('iron_trapdoor'), 'trapdoor_pocket')
+  assert.strictEqual(airPocketKind('oak_wall_sign'), 'sign_pocket')
+  assert.strictEqual(airPocketKind('stone'), null)
+  assert.strictEqual(isDiggableCeiling('ice'), true)
+  assert.strictEqual(isDiggableCeiling('bedrock'), false)
+  assert.strictEqual(isDiggableCeiling('obsidian'), false)
+  // 源码守卫: 旧<=6跳2.5秒反射已移除, 氧气抢占在5秒冷却门之前
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(!src.includes('oxygenLevel <= 6'), '旧氧气<=6反射必须移除')
+  assert.ok(src.indexOf('startOxygenRescue(od)') < src.indexOf('reflexBusy || Date.now() - lastReflexAt < 5000'),
+    '氧气保命必须在5秒反射冷却门之前')
+  console.log('oxygen management tests ok')
+}
+
+// ---- 跳劈暴击+疾跑击退选招/充能/门禁 ----
+{
+  const { weaponAttackSpeed, attackCharge, attackChargeWaitMs, critGate, attackMoveDecision, CRIT_CHARGE_MIN } = _test
+  // 攻速表: 剑1.6, 木/石斧0.8, 铁斧0.9, 钻斧1.0, 空手4.0
+  assert.strictEqual(weaponAttackSpeed('iron_sword'), 1.6)
+  assert.strictEqual(weaponAttackSpeed('stone_axe'), 0.8)
+  assert.strictEqual(weaponAttackSpeed('iron_axe'), 0.9)
+  assert.strictEqual(weaponAttackSpeed('diamond_axe'), 1.0)
+  assert.strictEqual(weaponAttackSpeed(null), 4.0)
+  // 充能: 剑625ms满周期, 600ms时(12tick+0.5)/12.5=1.0; 312ms约54%; 石斧1250ms周期650ms约54%
+  assert.strictEqual(attackCharge('iron_sword', 600), 1)
+  assert.ok(Math.abs(attackCharge('iron_sword', 312) - 0.539) < 0.01, '剑312ms充能约54%')
+  assert.ok(Math.abs(attackCharge('stone_axe', 650) - 0.54) < 0.01, '石斧650ms充能约54%')
+  assert.ok(attackCharge('stone_axe', 1000) < 0.9, '旧一刀切1000ms对石斧充能不足90%')
+  assert.strictEqual(attackChargeWaitMs('iron_sword', 600, 0.9), 0)
+  assert.ok(attackChargeWaitMs('stone_axe', 0, 0.9) >= 1100, '石斧等90%充能>=1100ms')
+  assert.strictEqual(CRIT_CHARGE_MIN, 0.848)
+  // 门禁: 全满足才出手
+  const good = { charge: 1, onGround: false, vy: -0.15, sprinting: false, dist: 2.5 }
+  assert.strictEqual(critGate(good).ok, true, '下落+满充能+非疾跑可暴击')
+  assert.strictEqual(critGate({ ...good, charge: 0.8 }).ok, false, '充能80%<84.8%不出手')
+  assert.strictEqual(critGate({ ...good, vy: 0.1 }).ok, false, '上升阶段不出手')
+  assert.strictEqual(critGate({ ...good, vy: -0.02 }).ok, false, 'vy未到-0.08不出手')
+  assert.strictEqual(critGate({ ...good, onGround: true }).ok, false, '脚在地面不出手')
+  assert.strictEqual(critGate({ ...good, sprinting: true }).ok, false, '疾跑中不出手(只击退)')
+  assert.strictEqual(critGate({ ...good, inWater: true }).ok, false, '水中不暴击')
+  assert.strictEqual(critGate({ ...good, onClimbable: true }).ok, false, '梯子上不暴击')
+  assert.strictEqual(critGate({ ...good, inCobweb: true }).ok, false, '蛛网里不暴击')
+  assert.strictEqual(critGate({ ...good, badEffect: '缓降' }).ok, false, '缓降不暴击')
+  assert.strictEqual(critGate({ ...good, dist: 4 }).ok, false, '够不着不出手')
+  // 选招
+  const base = { targetName: 'zombie', dist: 2.5, hp: 18, food: 20, charge: 1 }
+  assert.strictEqual(attackMoveDecision(base).move, 'crit', '单怪血够跳劈求伤害')
+  assert.strictEqual(attackMoveDecision({ ...base, charge: 0.5 }).move, 'wait_charge', '冷却没到等, 不乱砍')
+  assert.strictEqual(attackMoveDecision({ ...base, hp: 8 }).move, 'retreat', '血<=8撤退')
+  assert.strictEqual(attackMoveDecision({ ...base, edgeDanger: true }).move, 'sprint_knockback', '怪逼崖边疾跑击退')
+  assert.strictEqual(attackMoveDecision({ ...base, knockOffLedge: true }).move, 'sprint_knockback', '怪在台阶上击退打下')
+  assert.strictEqual(attackMoveDecision({ ...base, crowded: true, hp: 12 }).move, 'sprint_knockback', '贴脸血低击退拉开')
+  assert.strictEqual(attackMoveDecision({ ...base, crowded: true, hp: 18 }).move, 'crit', '贴脸血够仍跳劈')
+  assert.strictEqual(attackMoveDecision({ ...base, inWater: true }).move, 'sprint_knockback', '水中不能暴击改击退')
+  assert.strictEqual(attackMoveDecision({ ...base, inWater: true, food: 6 }).move, 'retreat', '水中+饥饿不能疾跑先撤')
+  assert.strictEqual(attackMoveDecision({ ...base, targetName: 'creeper', dist: 5 }).move, 'retreat', '苦力怕不贴身')
+  assert.strictEqual(attackMoveDecision({ ...base, targetName: 'creeper', dist: 2 }).move, 'sprint_knockback', '苦力怕贴脸击退推开再撤')
+  assert.strictEqual(attackMoveDecision({ ...base, targetName: 'creeper', dist: 2, charge: 0.5 }).move, 'retreat', '苦力怕贴脸但充能没到直接撤不乱砍')
+  assert.strictEqual(attackMoveDecision({ ...base, edgeDanger: true, charge: 0.5 }).move, 'wait_charge', '崖边也要等充能不打折砍')
+  // 源码守卫: 旧"未等到下落普通攻击"已移除, 出手前停疾跑在跳跃之前
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(!src.includes('普通攻击(未等到下落)'), '等不到下落不许普通砍')
+  assert.ok(src.includes("bot.setControlState('sprint', false)"), '跳劈前停疾跑')
+  assert.ok(src.includes('sprintKnockbackAttack'), '疾跑击退招存在')
+  console.log('crit/knockback move tests ok')
+}
+
+// ---- 技能验收证据判定: 前后快照 diff -> 成功/部分/失败, 不自评 ----
+{
+  const { invDiff, verdictCount, judgeSnapshot, judgeTransfer, evidenceText } = _test
+  assert.deepStrictEqual(invDiff({ oak_log: 2, dirt: 5 }, { oak_log: 6, stone: 1 }),
+    { gained: { oak_log: 4, stone: 1 }, lost: { dirt: 5 } }, '背包diff增减分开')
+  assert.deepStrictEqual(verdictCount(8, 8), { verdict: 'success', ok: true, want: 8, got: 8 })
+  assert.strictEqual(verdictCount(8, 3).verdict, 'partial', '部分到账不报成功')
+  assert.strictEqual(verdictCount(8, 3).ok, false)
+  assert.strictEqual(verdictCount(8, 0).verdict, 'fail', '零到账失败')
+  assert.strictEqual(verdictCount(0, 0).verdict, 'noop', '无需动作是noop不是假成功')
+  const snap = (over = {}) => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, hp: 20, food: 10,
+    saturation: 0, timeOfDay: 6000, equipment: {}, hostiles: 0, ...over })
+  // 采集/合成: 背包到账数判定
+  assert.strictEqual(judgeSnapshot(snap({ inv: { oak_log: 1 } }), snap({ inv: { oak_log: 9 } }),
+    { kind: 'item_gain', item: 'oak_log', want: 8 }).ok, true, '到账8/8成功')
+  assert.strictEqual(judgeSnapshot(snap(), snap({ inv: { oak_log: 3 } }),
+    { kind: 'item_gain', item: 'oak_log', want: 8 }).verdict, 'partial', '到账3/8部分')
+  assert.strictEqual(judgeSnapshot(snap(), snap(),
+    { kind: 'item_gain', item: 'oak_log', want: 8 }).verdict, 'fail', '发了指令没到账失败')
+  // 吃: 饥饿/饱和上升或食物减少; 全无变化失败
+  assert.strictEqual(judgeSnapshot(snap({ food: 10, inv: { bread: 2 } }),
+    snap({ food: 15, inv: { bread: 1 } }), { kind: 'food_up' }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap({ food: 18, saturation: 0, inv: { bread: 1 } }),
+    snap({ food: 20, saturation: 6, inv: {} }), { kind: 'food_up' }).ok, true, '饱和上升也算吃上')
+  assert.strictEqual(judgeSnapshot(snap(), snap(), { kind: 'food_up' }).ok, false, 'consume无变化不报吃成功')
+  // 移动/脱困: 距离与y判定, 只上升未到地面=部分
+  assert.strictEqual(judgeSnapshot(snap(), snap({ pos: { x: 10, y: 64, z: 0 } }),
+    { kind: 'dist_to', x: 12, z: 0, maxDist: 3 }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap(), snap({ pos: { x: 1, y: 64, z: 0 } }),
+    { kind: 'dist_to', x: 100, z: 0, maxDist: 3 }).ok, false, '计时到没走到失败')
+  assert.strictEqual(judgeSnapshot(snap({ pos: { x: 0, y: 40, z: 0 } }), snap({ pos: { x: 0, y: 50, z: 0 } }),
+    { kind: 'y_at_least', minY: 60 }).verdict, 'partial', '上升10格未回地面部分')
+  assert.strictEqual(judgeSnapshot(snap({ pos: { x: 0, y: 40, z: 0 } }), snap({ pos: { x: 0, y: 64, z: 0 } }),
+    { kind: 'y_at_least', minY: 60 }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap(), snap({ pos: { x: 0, y: 66, z: 0 } }),
+    { kind: 'y_gain', minGain: 4 }).verdict, 'partial', '垫脚升2/4部分')
+  // 睡觉: timeOfDay夜->昼跳变才成功, 没跳=部分
+  assert.strictEqual(judgeSnapshot(snap({ timeOfDay: 14000 }), snap({ timeOfDay: 1000 }),
+    { kind: 'time_skip' }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap({ timeOfDay: 14000 }), snap({ timeOfDay: 15000 }),
+    { kind: 'time_skip' }).verdict, 'partial', '睡下未跳夜部分')
+  // 战斗: 怪清零成功, 还剩=部分/失败
+  assert.strictEqual(judgeSnapshot(snap({ hostiles: 2 }), snap({ hostiles: 0 }),
+    { kind: 'hostiles_gone' }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap({ hostiles: 2 }), snap({ hostiles: 1 }),
+    { kind: 'hostiles_gone' }).verdict, 'partial')
+  assert.strictEqual(judgeSnapshot(snap({ hostiles: 2 }), snap({ hostiles: 2 }),
+    { kind: 'hostiles_gone' }).verdict, 'fail', '打了60秒怪还在不报清完')
+  // 穿甲: 装备槽实查
+  assert.strictEqual(judgeSnapshot(snap(), snap({ equipment: { head: 'iron_helmet', torso: 'iron_chestplate' } }),
+    { kind: 'equipment_filled', slots: ['head', 'torso'] }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap(), snap({ equipment: { head: 'iron_helmet' } }),
+    { kind: 'equipment_filled', slots: ['head', 'torso'] }).verdict, 'partial')
+  // 建造: 实块计数
+  assert.strictEqual(judgeSnapshot(snap(), snap(), { kind: 'blocks', want: 46, got: 46 }).ok, true)
+  assert.strictEqual(judgeSnapshot(snap(), snap(), { kind: 'blocks', want: 46, got: 20 }).verdict, 'partial')
+  // 存取双向: 背包与箱子都对上才成功, 单边=部分, 都没变=失败
+  const stored = judgeTransfer({ oak_log: 10 }, { oak_log: 2 }, {}, { oak_log: 8 })
+  assert.strictEqual(stored.ok, true, '存入双向对上'); assert.strictEqual(stored.verified, 8)
+  const oneSide = judgeTransfer({ oak_log: 10 }, { oak_log: 2 }, {}, {})
+  assert.strictEqual(oneSide.ok, false, '背包少了箱子没多不报存入成功')
+  assert.strictEqual(oneSide.verdict, 'fail')
+  const taken = judgeTransfer({}, { bread: 5 }, { bread: 9 }, { bread: 4 }, 'bread')
+  assert.strictEqual(taken.ok, true, '取出双向对上'); assert.strictEqual(taken.verified, 5)
+  const takenPartial = judgeTransfer({}, { bread: 3 }, { bread: 9 }, { bread: 4 }, 'bread')
+  assert.strictEqual(takenPartial.verdict, 'partial', '箱子少5背包只多3部分')
+  assert.strictEqual(judgeTransfer({}, {}, {}, {}).verdict, 'fail', '存取无变化失败')
+  // 证据文本带实际变化量
+  const txt = evidenceText(snap({ inv: { dirt: 3 }, food: 8, hostiles: 1 }),
+    snap({ inv: { oak_log: 4 }, food: 14, hostiles: 0, pos: { x: 3, y: 64, z: 4 } }))
+  assert.ok(/oak_logx4/.test(txt) && /dirtx3/.test(txt) && /饥饿8->14/.test(txt) && /怪1->0/.test(txt),
+    '证据文本含背包/饥饿/怪变化: ' + txt)
+  // 源码守卫: 旧自评成功句不得回来
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(!src.includes("return { ok: true, detail: '战斗结束' }"), 'fight超时不许自评战斗结束')
+  assert.ok(!src.includes('ok: steps.length > 0'), 'develop计时到不许自评成功')
+  assert.ok(src.includes('evidenceText(snapBefore, evidenceSnapshot())'), '运行器统一拍前后证据')
+  console.log('evidence verdict tests ok')
+}
+
+// 矿洞楼梯串分层鱼骨+补地板墙顶+补两次漏停挖(2026-12-17)
+{
+  // 分层规划: 每16格一层, 最后一层目标层
+  const layers = _test.mineLayerPlan({ entranceY: 64, targetY: -54 })
+  assert.deepStrictEqual(layers.map(l => l.y), [48, 32, 16, 0, -16, -32, -48, -54])
+  assert.strictEqual(layers[layers.length - 1].final, true)
+  assert.ok(layers.slice(0, -1).every(l => !l.final))
+  assert.deepStrictEqual(_test.mineLayerPlan({ entranceY: 70, targetY: 54, layerGap: 8 }).map(l => l.y), [62, 54])
+  assert.deepStrictEqual(_test.mineLayerPlan({ entranceY: 16, targetY: 16 }).map(l => l.y), [16], '已在目标层只有一层')
+  assert.deepStrictEqual(_test.mineLayerPlan({ entranceY: 20, targetY: 16 }).map(l => l.y), [16], '浅层不硬分层')
+  console.log('mineLayerPlan OK')
+  // 漏判定
+  assert.strictEqual(_test.classifyLeak({ fluid: 'lava' }), 'lava')
+  assert.strictEqual(_test.classifyLeak({ fluid: 'water' }), 'water')
+  assert.strictEqual(_test.classifyLeak({ drop: 5 }), 'big_cave')
+  assert.strictEqual(_test.classifyLeak({ cavity: 3 }), 'big_cave')
+  assert.strictEqual(_test.classifyLeak({ drop: 2, cavity: 1 }), null, '小缺口补好不算漏')
+  assert.strictEqual(_test.classifyLeak({ patchFailed: true }), 'patch_fail')
+  // 补两次漏不再下挖
+  assert.strictEqual(_test.leakDecision({ count: 0, patchOk: true }).stop, false)
+  assert.strictEqual(_test.leakDecision({ count: 1, patchOk: true }).action, 'patch_and_reroute')
+  assert.strictEqual(_test.leakDecision({ count: 1, patchOk: true }).stop, false, '第一次漏补好绕开继续')
+  assert.strictEqual(_test.leakDecision({ count: 2, patchOk: true }).stop, true, '补两次漏不再下挖')
+  assert.strictEqual(_test.leakDecision({ count: 3, patchOk: true }).stop, true)
+  assert.strictEqual(_test.leakDecision({ count: 1, patchOk: false }).stop, true, '补失败立刻停不硬挖')
+  console.log('leakDecision OK')
+  // 补块优先级: 地板>墙岩浆>墙水>墙洞穴>顶
+  const gaps = [
+    { kind: 'ceiling', hazard: 'cave' }, { kind: 'wall', hazard: 'cave' },
+    { kind: 'wall', hazard: 'water' }, { kind: 'floor', hazard: 'cave' },
+    { kind: 'wall', hazard: 'lava' }]
+  assert.deepStrictEqual(_test.patchPriority(gaps).map(g => g.kind + ':' + g.hazard),
+    ['floor:cave', 'wall:lava', 'wall:water', 'wall:cave', 'ceiling:cave'])
+  // 补块材料只用便宜块
+  assert.strictEqual(_test.patchMaterial({ cobblestone: 5, dirt: 9 }), 'cobblestone')
+  assert.strictEqual(_test.patchMaterial({ dirt: 3, iron_block: 2, diamond_ore: 1 }), 'dirt', '不用贵重材料堵')
+  assert.strictEqual(_test.patchMaterial({ oak_planks: 4 }), 'oak_planks')
+  assert.strictEqual(_test.patchMaterial({ iron_ingot: 9, white_wool: 3 }), null, '没便宜块不拿贵重/羊毛堵')
+  console.log('patchPriority/patchMaterial OK')
+  // 注册表新字段且不覆盖旧数据
+  const mem = { mine: { entrance: { x: 1, y: 64, z: 2 }, branches: [{ x: 3 }], hazards: [{ type: 'lava' }] } }
+  const reg = _test.ensureMineRegistry(mem, null, 16)
+  assert.deepStrictEqual(reg.layers, []); assert.deepStrictEqual(reg.leaks, {}); assert.deepStrictEqual(reg.patches, [])
+  assert.strictEqual(reg.branches.length, 1); assert.strictEqual(reg.hazards.length, 1)
+  console.log('ensureMineRegistry layers/leaks/patches OK')
+}
+
+// ---- 下船清旧载具状态: 乘客名单判定 ----
+{
+  const { vehicleStaleDecision } = _test
+  const base = { hasVehicle: true, selfId: 7, vehicleId: 42, vehicleExists: true, dist: 0.5 }
+  // 无载具不清
+  assert.deepStrictEqual(vehicleStaleDecision({ hasVehicle: false }).clear, false)
+  // 在乘客名单: 正常骑乘不清
+  let d = vehicleStaleDecision({ ...base, passengerIds: [7] })
+  assert.strictEqual(d.clear, false); assert.strictEqual(d.riding, true)
+  d = vehicleStaleDecision({ ...base, passengerIds: [9, 7] })
+  assert.strictEqual(d.clear, false, '名单多人含自己不清')
+  // 不在名单: 先待确认(防同步瞬间误清), 确认满1秒清, force立刻清
+  d = vehicleStaleDecision({ ...base, passengerIds: [9], staleMs: 0 })
+  assert.strictEqual(d.clear, false); assert.strictEqual(d.stale, true); assert.strictEqual(d.riding, false)
+  d = vehicleStaleDecision({ ...base, passengerIds: [9], staleMs: 999 })
+  assert.strictEqual(d.clear, false, '未满确认期不误清')
+  d = vehicleStaleDecision({ ...base, passengerIds: [9], staleMs: 1000 })
+  assert.strictEqual(d.clear, true, '不在名单满确认期清旧状态')
+  d = vehicleStaleDecision({ ...base, passengerIds: [9], force: true })
+  assert.strictEqual(d.clear, true, '下船后force立刻清')
+  // 名单空: 已下船, force/满期清
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [], force: true }).clear, true, '名单空清')
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [], staleMs: 1500 }).clear, true)
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [], staleMs: 0 }).clear, false, '名单空刚出现先待确认')
+  // 载具消失/失效: 立刻清不等确认
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [7], vehicleExists: false }).clear, true, '载具消失清')
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [7], vehicleValid: false }).clear, true, '载具失效清')
+  // 在名单但距离异常(传送残留): 清; 距离正常不清
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [7], dist: 100 }).clear, true, '距载具100格清')
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [7], dist: 24 }).clear, false, '距24格边界不清')
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: [7], dist: 25 }).clear, true)
+  // 名单未知: 距离正常不误清(防dismount变空操作), 距离异常清, 串载具满期清
+  d = vehicleStaleDecision({ ...base, passengerIds: null })
+  assert.strictEqual(d.clear, false); assert.strictEqual(d.riding, true)
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: null, dist: 80 }).clear, true)
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: null, entityVehicleId: 99, staleMs: 0 }).clear, false)
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: null, entityVehicleId: 99, force: true }).clear, true, '串旧载具force清')
+  assert.strictEqual(vehicleStaleDecision({ ...base, passengerIds: null, entityVehicleId: 42 }).clear, false, '指向一致不清')
+  // 源码守卫: 定时+事件校验与上船前/下船后强制校验都在
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes("checkVehicleState('定时校验')"), '500ms定时按名单校验')
+  assert.ok(src.includes("checkVehicleState('dismount事件后', true)"), 'dismount事件后清尾')
+  assert.ok(src.includes("checkVehicleState('重上船前', true)"), '重上船前清旧状态防串')
+  assert.ok(src.includes("dismountVehicle('下船')"), '下船后主动清')
+  assert.ok(src.includes('[vehicle] 清旧载具状态'), '清状态打日志')
+  assert.ok(src.includes("bot._client.on('set_passengers'"), '原始乘客名单包拦截清残留')
+  assert.ok(src.includes('set_passengers名单已无自己'), '名单无自己立刻清')
+  assert.ok(src.includes('async function dismountVehicle'), '真下船助手存在')
+  assert.ok(src.includes("actionId: on ? 'start_sneaking' : 'stop_sneaking'"), '1.21.4 entity_action下船')
+  assert.ok(src.includes("bot._client.write('player_input', { inputs: { shift: on } })"), '新版player_input shift下船')
+  console.log('vehicle stale clear tests ok')
+}
+
+// ---- 落地水/没水桶绕路: 下降决策矩阵 + 坠落反射窗口(2026-12-17用户要求) ----
+{
+  const { descentDecision, waterDropReflexDecision, waterPlaceableLanding, movementsConfig } = _test
+  const D = (heightDiff, hp, landing, extra = {}) =>
+    descentDecision({ heightDiff, hp, landing, ...extra }).action
+  // 无摔伤直接下(有无水桶都一样, 不浪费水)
+  assert.strictEqual(D(2, 20, 'grass_block'), 'direct', '2格直接下')
+  assert.strictEqual(D(3, 4, 'stone', { hasWaterBucket: true }), 'direct', '3格无摔伤残血也直接下不用水')
+  assert.strictEqual(D(20, 20, 'water', { waterDepth: 3 }), 'direct', '深水接20格免摔伤')
+  assert.strictEqual(D(10, 20, 'hay_block', { hasWaterBucket: true }), 'waterdrop', '干草10格仍摔1血, 有桶落地水')
+  assert.strictEqual(D(6, 20, 'hay_block'), 'direct', '干草6格摔伤取整0直接下')
+  // 会摔伤+有水桶+落点可放水 -> 落地水优先(残血也行, 水抵消摔伤)
+  assert.strictEqual(D(4, 20, 'stone', { hasWaterBucket: true }), 'waterdrop', '4格摔1血有桶就落地水')
+  assert.strictEqual(D(20, 20, 'grass_block', { hasWaterBucket: true }), 'waterdrop', '20格有桶落地水')
+  assert.strictEqual(D(20, 3, 'stone', { hasWaterBucket: true }), 'waterdrop', '残血3有桶受控落地水不硬摔')
+  assert.strictEqual(D(12, 8, 'sand', { hasWaterBucket: true, canDigDown: true }), 'waterdrop', '有桶优先落地水不挖柱')
+  // 落点危险/不可放水: 有桶也不跳
+  assert.strictEqual(D(10, 20, 'lava', { hasWaterBucket: true }), 'detour', '岩浆落点有桶也不跳')
+  assert.strictEqual(D(10, 20, 'cactus', { hasWaterBucket: true }), 'detour', '仙人掌落点有桶也不跳')
+  assert.strictEqual(D(10, 20, 'magma_block', { hasWaterBucket: true }), 'detour', '岩浆块落点绕路')
+  assert.strictEqual(D(10, 20, 'oak_leaves', { hasWaterBucket: true, canDigDown: true }), 'dig_down', '树叶不可放水改挖柱缓降')
+  assert.strictEqual(D(null, 20, null, { hasWaterBucket: true }), 'detour', '虚空有桶也不跳')
+  assert.strictEqual(D(15, 20, 'water', { waterDepth: 1, hasWaterBucket: true }), 'detour', '浅水接不住高坠, 放水桶没用绕路')
+  // 没水桶: 会摔伤一律缓降/绕路, 满血也不硬跳(与fallVerdict余量规则一致且更严)
+  assert.strictEqual(D(4, 20, 'stone'), 'detour', '没桶4格摔1血也不硬跳绕路')
+  assert.strictEqual(D(20, 20, 'stone', { canDigDown: true }), 'dig_down', '没桶挖柱逐格缓降')
+  assert.strictEqual(D(20, 20, 'stone', { scaffoldCount: 17 }), 'stairs', '没桶垫块够搭台阶缓降')
+  assert.strictEqual(D(20, 20, 'stone', { scaffoldCount: 5 }), 'detour', '垫块不够绕路不硬跳')
+  assert.strictEqual(D(8, 6, 'stone', { scaffoldCount: 99, canDigDown: true }), 'dig_down', '残血没桶挖柱优先')
+  assert.strictEqual(descentDecision({ heightDiff: 20, hp: 20, landing: 'stone', hasDetour: false }).ok, false, '没桶没绕路目标停高处不硬跳')
+  assert.strictEqual(waterPlaceableLanding('stone'), true)
+  assert.strictEqual(waterPlaceableLanding('lava'), false)
+  assert.strictEqual(waterPlaceableLanding('water'), false, '已有水不重复放')
+  // 寻路禁跳水与受控落地水并存: movements仍关无限落水下坠
+  assert.strictEqual(movementsConfig({ hp: 20 }).infiniteLiquidDropdownDistance, false, '寻路不许跳水, 落地水是技能受控例外')
+  // 坠落反射窗口: vy/离地/落点/水桶
+  const R = st => waterDropReflexDecision(st).act
+  assert.strictEqual(R({ vy: -1.2, groundDist: 3, landing: 'stone', hasWaterBucket: true }), 'place', '高速离地3格放水')
+  assert.strictEqual(R({ vy: -0.6, groundDist: 2, landing: 'grass_block', hasWaterBucket: true }), 'place', '离地2格窗口内放')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 4, landing: 'stone', hasWaterBucket: true }), 'place', '离地4格窗口内放')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 10, landing: 'stone', hasWaterBucket: true }), 'equip', '离地10格先拿桶低头不早放')
+  assert.strictEqual(R({ vy: -1.2, groundDist: null, landing: null, hasWaterBucket: true }), 'equip', '离地不明先拿桶不盲放')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 1, landing: 'stone', hasWaterBucket: true }), 'none', '离地1格太低来不及不乱放')
+  assert.strictEqual(R({ vy: -0.3, groundDist: 3, landing: 'stone', hasWaterBucket: true }), 'none', '普通跳跃vy小不浪费水')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 3, landing: 'stone', hasWaterBucket: false }), 'none', '没水桶反射无水可放')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 3, landing: 'water', hasWaterBucket: true }), 'none', '落点已有水不重复放')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 3, landing: 'lava', hasWaterBucket: true }), 'none', '岩浆落点不放水')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 3, landing: 'cactus', hasWaterBucket: true }), 'none', '仙人掌落点不放水')
+  assert.strictEqual(R({ vy: -1.2, groundDist: 3, landing: 'stone', hasWaterBucket: true, onGround: true }), 'none', '已落地不放')
+  // 源码守卫: descend技能+回收+反射决策都在, 不许删
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes("name: 'descend'"), 'descend受控下降技能在目录')
+  assert.ok(src.includes('reclaimPlacedWater'), '落地回收水源逻辑在')
+  assert.ok(src.includes('waterDropReflexDecision({'), '坠落反射走纯决策')
+  assert.ok(src.includes('受控落地水'), '与寻路禁跳水的关系写清')
+  console.log('waterdrop descent tests ok')
+}
+
+// ---- 2026-12-17 11:33-11:39真机卡点: collect_stone换方法/饥饿禁疾跑/hunt拴绳/垃圾上限 ----
+{
+  const { stoneCollectFallbackPlan, huntEmergencyPlan, huntSearchPick, huntSearchCandidates,
+    junkExcess, dropWorthPicking, sprintDecision, movementsConfig, fallVerdict } = _test
+  // 1) collect_stone: 已知矿洞入口优先, 已在入口/无入口楼梯下探, 低饥饿不下探
+  const memMine = { places: [{ name: '天然矿洞入口', category: 'mine', x: -88, y: 64, z: -11 }] }
+  const goEnt = stoneCollectFallbackPlan(memMine, { x: -179, z: 119 }, { food: 17, hp: 18 })
+  assert.strictEqual(goEnt.action, 'goto_entrance', '无露头石去已知矿洞入口不原地失败')
+  assert.strictEqual(goEnt.entrance.x, -88); assert.strictEqual(goEnt.entrance.z, -11)
+  assert.strictEqual(stoneCollectFallbackPlan(memMine, { x: -88, z: -11 }, { food: 17, hp: 18 }).action,
+    'stair_probe', '已在入口仍无露头石楼梯下探')
+  assert.strictEqual(stoneCollectFallbackPlan({}, { x: 0, z: 0 }, { food: 17, hp: 18 }).action,
+    'stair_probe', '无已知入口就地楼梯下探')
+  assert.strictEqual(stoneCollectFallbackPlan(memMine, { x: 0, z: 0 }, { food: 6, hp: 18 }).action,
+    'abort_survival', '饥饿<=6不下探先找食')
+  assert.strictEqual(stoneCollectFallbackPlan(memMine, { x: 0, z: 0 }, { food: 10, hp: 20 }).action,
+    'abort_survival', '饥饿10不去矿洞挖石耗粮先找食')
+  // 11:49饿死死循环: 有木镐饥饿14没食物食物优先hunt, hunt门禁放行; 空背包仍先做工具
+  const { huntGateDecision, fleeLegPlan, developPlan } = _test
+  assert.strictEqual(developPlan({ hp: 20, food: 14, inventory: { wooden_pickaxe: 1, birch_planks: 3, stick: 2 } }).action,
+    'hunt', '有木镐饥饿14没食物先打猎不等石套')
+  assert.strictEqual(developPlan({ hp: 20, food: 15, inventory: { wooden_pickaxe: 1, birch_planks: 3, stick: 2 } }).action,
+    'collect_stone', '饥饿15继续石套主线')
+  assert.strictEqual(huntGateDecision({ food: 10, hp: 20, hasWoodKit: true }).allow, true, '木工具饥饿10打猎放行不互踢')
+  assert.strictEqual(huntGateDecision({ food: 10, hp: 20, hasWoodKit: false }).allow, false, '空背包饥饿10先做工具')
+  assert.strictEqual(huntGateDecision({ food: 18, hp: 20, hasWoodKit: true }).allow, false, '储备打猎等石核心件')
+  assert.strictEqual(fleeLegPlan({ nearestDist: 10, hp: 20 }).legDist, 12, '怪10格只拉开12格省粮')
+  assert.strictEqual(fleeLegPlan({ nearestDist: 5, hp: 20 }).legDist, 20, '怪贴脸跑20格')
+  assert.strictEqual(fleeLegPlan({ nearestDist: 15, hp: 20, creeperNear: true }).legDist, 20, '苦力怕近跑20格')
+  assert.strictEqual(stoneCollectFallbackPlan({ mine: { entrance: { x: 10, y: 64, z: 10 } } },
+    { x: 100, z: 10 }, { food: 20, hp: 20 }).action, 'goto_entrance', '人工矿井入口记忆也认')
+  // 2) 饥饿<=10禁疾跑耗粮, 保命豁免, <=6原版不能疾跑
+  assert.strictEqual(sprintDecision({ dist: 30, movingMs: 800, food: 10 }).sprint, false, '饥饿10禁疾跑')
+  assert.strictEqual(sprintDecision({ dist: 30, movingMs: 800, food: 7 }).sprint, false, '饥饿7禁疾跑')
+  assert.strictEqual(sprintDecision({ dist: 30, movingMs: 800, food: 11 }).sprint, true, '饥饿11长距离可疾跑')
+  assert.strictEqual(sprintDecision({ dist: 30, movingMs: 800, food: 8, urgent: true }).sprint, true, '保命豁免')
+  assert.strictEqual(sprintDecision({ dist: 30, movingMs: 800, food: 6, urgent: true }).sprint, false, '饥饿6原版不能疾跑')
+  assert.strictEqual(movementsConfig({ hp: 20, food: 10 }).allowSprinting, false, '寻路饥饿10禁疾跑')
+  assert.strictEqual(movementsConfig({ hp: 20, food: 11 }).allowSprinting, true, '寻路饥饿11可疾跑')
+  // 3) hunt拴绳: 紧急4段/营地96格, 超限回营地; 候选点超距不选; 低血低饥饿防摔更严
+  const camp = { x: -100, z: 77 }
+  assert.strictEqual(huntEmergencyPlan({ food: 6, pos: { x: -179, z: 119 }, camp, anchor: camp, searchIdx: 12 }).action,
+    'return_camp', '紧急搜索12段超上限回营地不越走越远')
+  assert.strictEqual(huntEmergencyPlan({ food: 6, pos: { x: -220, z: 77 }, camp, anchor: camp, searchIdx: 1 }).action,
+    'return_camp', '离营地>96格回营地')
+  assert.strictEqual(huntEmergencyPlan({ food: 6, pos: { x: -120, z: 77 }, camp, anchor: camp, searchIdx: 1 }).action,
+    'search', '拴绳内紧急可搜')
+  assert.strictEqual(huntEmergencyPlan({ food: 15, pos: { x: -120, z: 77 }, camp, anchor: camp, searchIdx: 8 }).action,
+    'return_camp', '非紧急8段到上限回营地')
+  assert.strictEqual(huntEmergencyPlan({ food: 12, pos: { x: -120, z: 77 }, camp, anchor: camp, searchIdx: 4 }).action,
+    'return_camp', '饥饿12搜索4段上限回营地不远搜耗粮')
+  const leashed = huntSearchPick(huntSearchCandidates({ x: -179, z: 119 }), { x: -179, z: 119 }, [], Date.now(),
+    { camp, maxCampDist: 96, anchor: camp, maxAnchorDist: 96 })
+  assert.ok(!leashed || Math.hypot(leashed.x - camp.x, leashed.z - camp.z) <= 96, '候选点不超营地拴绳')
+  assert.strictEqual(movementsConfig({ hp: 18, food: 6 }).maxDropDown, 1, '低饥饿寻路只掉1格')
+  assert.strictEqual(movementsConfig({ hp: 15, food: 20 }).maxDropDown, 1, '血<16寻路只掉1格')
+  assert.strictEqual(fallVerdict({ heightDiff: 4, hp: 18, food: 6, landing: 'stone' }).ok, false, '低饥饿4格不跳')
+  assert.strictEqual(fallVerdict({ heightDiff: 3, hp: 10, food: 8, landing: 'stone' }).ok, false, '低血低饥饿3格也不主动下')
+  assert.strictEqual(fallVerdict({ heightDiff: 2, hp: 10, food: 8, landing: 'stone' }).ok, true, '2格无摔伤可下')
+  // 4) 垃圾上限: leaf_litter全丢, dirt留32, 超量不捡
+  const junk = junkExcess({ leaf_litter: 46, dirt: 17, cobblestone: 64 })
+  assert.deepStrictEqual(junk, [{ name: 'leaf_litter', have: 46, keep: 0, excess: 46 }], 'leaf_litter46全超量, dirt17未超32不丢')
+  assert.strictEqual(junkExcess({ dirt: 50 })[0].excess, 18, 'dirt50只留32丢18')
+  assert.strictEqual(dropWorthPicking('leaf_litter', {}), false, 'leaf_litter不捡')
+  assert.strictEqual(dropWorthPicking('dirt', { dirt: 32 }), false, 'dirt满32不捡')
+  assert.strictEqual(dropWorthPicking('dirt', { dirt: 10 }), true, 'dirt未满可捡垫块')
+  assert.strictEqual(dropWorthPicking('diamond', {}), true, '贵重物照捡')
+  // 源码守卫: 兜底/拴绳/丢弃都接线, 不是只写纯函数
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes('digStaircase(Math.floor(pos().y) - 6'), 'collect_stone楼梯下探接线')
+  assert.ok(src.includes('huntEmergencyPlan({ food: bot.food'), 'hunt拴绳接线')
+  assert.ok(src.includes('discardJunk(gen)'), '垃圾丢弃接线')
+  assert.ok(src.includes('sprintKey()'), '直设疾跑走饥饿门禁')
+  console.log('2026-12-17 11:39真机卡点修复 tests ok')
+}
+// 重生保命硬规则: 连死判定+夜里禁回营地
+{
+  const { deathStreakUpdate, respawnSafetyDecision, developPlan } = _test
+  const t0 = 1000000
+  const d1 = deathStreakUpdate(null, { x: -100, z: 80 }, t0)
+  assert.strictEqual(d1.count, 1)
+  const d2 = deathStreakUpdate(d1, { x: -104, z: 76 }, t0 + 60000)
+  assert.strictEqual(d2.count, 2, '同区域5分钟连死计数')
+  assert.ok(d2.campUnsafeUntil > t0 + 60000, '连死2次判定重生点不安全')
+  assert.strictEqual(deathStreakUpdate(d1, { x: 500, z: 500 }, t0 + 60000).count, 1, '远处死亡不算连杀点')
+  assert.strictEqual(respawnSafetyDecision({ campUnsafeUntil: d2.campUnsafeUntil, isNight: true, now: t0 + 70000 }).act, 'respawn_safe')
+  assert.strictEqual(respawnSafetyDecision({ campUnsafeUntil: d2.campUnsafeUntil, isNight: false, hostileNear: false, now: t0 + 70000 }).act, 'none', '天亮无怪可谨慎发育')
+  const plan = developPlan({ inventory: {}, hp: 20, food: 20, isNight: true, hostileNear: true,
+    campUnsafeUntil: d2.campUnsafeUntil, deathStreak: 2, now: t0 + 70000,
+    chestItems: { dark_oak_log: 11 }, hasCamp: true, campDist: 5 })
+  assert.strictEqual(plan.action, 'respawn_safe', '满血空手夜里怪近也不许取箱送死: ' + plan.action)
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes('respawnGrace && hostile'), '反射重生保命接线')
+  assert.ok(src.includes('连杀点是陷阱'), 'flee避开连杀点接线')
+  console.log('respawn-safe tests ok')
+}
+// 营地床识别/回营地睡觉: 营地存在不靠"建成"备注, 床坐标落盘后远了也认
+{
+  const { campPlaceOf, hasCampPlace, campBuiltOf, campBedOf, recordCampBed, recordPlace, campClosureDecision, developPlan } = _test
+  const mem = { places: [
+    { name: '床/重生点', category: 'base', x: -129, z: 79, note: 'y=83; 床/重生点' },
+    { name: '生存基地', category: 'survival_base', x: -131, y: 82, z: 77, note: '安全营地: 床/分类箱/火把/围墙, 夜里回来' }
+  ] }
+  assert.strictEqual(campPlaceOf(mem).x, -131, '床base不抢营地坐标')
+  assert.strictEqual(hasCampPlace(mem), true, '营地标记存在就认营地, 不靠建成二字')
+  assert.strictEqual(campBuiltOf(mem), false, '未验收建成单独判定')
+  assert.deepStrictEqual(campBedOf(mem), { x: -129, y: 83, z: 79, source: 'place' }, '旧床地点解析y并认营地床')
+  const mem2 = { places: [{ name: '生存基地', category: 'survival_base', x: -131, y: 82, z: 77, note: '安全营地建成: 围墙/分类箱/床' }] }
+  recordPlace(mem2, { name: '生存基地', category: 'survival_base', x: -131, y: 82, z: 77, note: '安全营地: 床/分类箱/火把/围墙, 夜里回来' })
+  assert.strictEqual(campBuiltOf(mem2), true, '维护标记不冲掉建成验收')
+  const bed = recordCampBed(mem2, { x: -128.4, y: 83, z: 75.2 }, 'white_bed')
+  assert.strictEqual(bed.x, -128)
+  assert.strictEqual(campBedOf(mem2).source, 'campBed', '营地床结构化落盘')
+  assert.strictEqual(mem2.places.find(x => x.category === 'survival_base').bed.x, -128, '营地条目带床坐标')
+  recordPlace(mem2, { name: '生存基地', category: 'survival_base', x: -131, y: 82, z: 77, note: '安全营地: 维护' })
+  assert.strictEqual(campBedOf(mem2).x, -128, '维护标记不冲掉床坐标')
+  const wildMem = { places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 70, z: 0 },
+    { name: '床/重生点', category: 'bed', x: 500, y: 70, z: 500 }] }
+  assert.strictEqual(campBedOf(wildMem), null, '远野床不冒充营地床')
+  assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 180, isNight: true, hp: 20, food: 20, y: 70, campBedKnown: true }).action,
+    'camp', '夜里180格已知营地床回营地')
+  assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 240, isNight: true, hp: 20, food: 20, y: 70, campBedKnown: true }).action,
+    'camp', '已知营地床黄昏256格内往营地赶')
+  const nightPlan = developPlan({ hp: 20, food: 20, isNight: true, hasCamp: true, campDist: 180, campBedKnown: true,
+    bedNear: false, sheepNear: true, y: 70, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } })
+  assert.strictEqual(nightPlan.action, 'camp', '夜里已知营地床回营地(camp夜里先睡床), 不凑羊毛: ' + nightPlan.action + nightPlan.reason)
+  const dayPlan = developPlan({ hp: 20, food: 20, isNight: false, hasCamp: true, campDist: 180, campBedKnown: true,
+    bedNear: false, sheepNear: true, chestFood: 0, y: 70,
+    inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1, white_wool: 3, oak_planks: 3 } })
+  assert.notStrictEqual(dayPlan.action, 'craft', '白天已知营地床不做第二张床')
+  const atCampPlan = developPlan({ hp: 20, food: 20, isNight: true, hasCamp: true, campDist: 10, campBedKnown: false,
+    bedNear: false, sheepNear: true, y: 70, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } })
+  assert.strictEqual(atCampPlan.action, 'camp', '夜里在营地先扫床识别, 不出去凑羊毛')
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes('scanCampBed({ x: base.x, z: base.z })'), 'camp扫营地床接线')
+  assert.ok(src.includes('夜里回营地已知床'), 'sleep回营地已知床接线')
+  assert.ok(src.includes('hasCamp: hasCampPlace(loadMemory())'), 'develop营地存在接线')
+  console.log('camp-bed tests ok')
+}
+
+{
+  const { reflexInterruptDecision } = _test
+  assert.strictEqual(reflexInterruptDecision({ currentName: 'camp', hp: 20, hostileDist: 9, hpDrop: 0 }).interrupt, false, '回营地怪未贴脸不打断')
+  assert.strictEqual(reflexInterruptDecision({ currentName: 'sleep', hp: 20, hostileDist: 3, hpDrop: 0 }).interrupt, true, '怪贴脸仍打断睡觉保命')
+  assert.strictEqual(reflexInterruptDecision({ currentName: 'camp', hp: 6, hostileDist: 9, hpDrop: 0 }).interrupt, true, '残血回营地仍反射保命')
+  console.log('camp reflex tests ok')
+}
+
+// 夜猎保命(2026-12-17 13:56饥饿9没石剑夜里远搜, 被骷髅/蜘蛛追死) + 远营地无床不横穿
+{
+  const { huntGateDecision, campClosureDecision, developPlan } = _test
+  assert.strictEqual(huntGateDecision({ food: 9, hp: 20, hasWoodKit: true, isNight: true, preyNear: false }).allow,
+    false, '夜里没核心件猎物不在手边不远猎')
+  assert.strictEqual(huntGateDecision({ food: 9, hp: 20, hasWoodKit: true, isNight: true, preyNear: true }).allow,
+    true, '夜里猎物在手边可近猎')
+  assert.strictEqual(huntGateDecision({ food: 6, hp: 20, hasWoodKit: true, isNight: true, preyNear: false }).allow,
+    true, '饥饿紧急夜里也采食保命')
+  assert.strictEqual(huntGateDecision({ food: 9, hp: 20, hasCoreKit: true, isNight: true, preyNear: false }).allow,
+    true, '石核心件齐夜里照常打猎不怂')
+  const nightHide = developPlan({ hp: 20, food: 9, isNight: true, preyNear: false, y: 70,
+    inventory: { wooden_pickaxe: 1, wooden_sword: 1, dark_oak_log: 10 } })
+  assert.strictEqual(nightHide.action, 'hide', '夜里饥饿9没石套先躲藏: ' + nightHide.action + nightHide.reason)
+  const nightNearPrey = developPlan({ hp: 20, food: 9, isNight: true, preyNear: true, y: 70,
+    inventory: { wooden_pickaxe: 1, wooden_sword: 1 } })
+  assert.strictEqual(nightNearPrey.action, 'hunt', '夜里手边有猎物近猎烤肉')
+  assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 161, isNight: true, hp: 20, food: 20, y: 72, cooked: 0, campBedKnown: false }),
+    null, '空背包夜里距无床营地161格不横穿')
+  assert.strictEqual(campClosureDecision({ hasCamp: true, campDist: 60, timeOfDay: 11500, hp: 19, food: 9, y: 70, cooked: 0, campBedKnown: false }).action,
+    'camp', '黄昏60格仍回营地闭环')
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes('夜里没床垫高躲藏'), '夜躲接线')
+  assert.ok(src.includes('怪还没拉开, 不恢复打猎改主线决策'), 'flee未拉开不恢复hunt接线')
+  assert.ok(src.includes('campBed: campBedOf(loadMemory())'), '状态结构化营地床接线')
+  console.log('night-hunt gate tests ok')
+}
+
+// Gemini方案补缺口: 任务状态锁/采集白名单/脚下禁挖/卡死看门狗
+{
+  const { taskStateOf, taskCooldownDecision, recordTaskOutcome, collectWhitelistDecision,
+    stuckWatchdogDecision, digCheck } = _test
+  assert.strictEqual(taskStateOf({}), 'IDLE')
+  assert.strictEqual(taskStateOf({ currentName: 'develop' }), 'RUNNING')
+  assert.strictEqual(taskStateOf({ currentName: 'develop', reflexBusy: true }), 'PAUSED', '反射接管=暂停待恢复')
+  assert.strictEqual(taskStateOf({ cooldownUntil: 2000, now: 1000 }), 'COOLDOWN')
+  const cds = {}
+  recordTaskOutcome(cds, 'collect', { block: 'stone' }, false, 1000)
+  assert.strictEqual(taskCooldownDecision(cds, 'collect', { block: 'stone' }, 2000).blocked, true, '同任务失败冷却不重复派')
+  assert.strictEqual(taskCooldownDecision(cds, 'collect', { block: 'oak_log' }, 2000).blocked, false, '换目标不受冷却')
+  assert.strictEqual(taskCooldownDecision(cds, 'collect', { block: 'stone', playerCommand: true }, 2000).blocked, false, '玩家指令不吃冷却')
+  assert.strictEqual(taskCooldownDecision(cds, 'flee', {}, 2000).blocked, false, '保命豁免')
+  recordTaskOutcome(cds, 'collect', { block: 'stone' }, false, 2000)
+  assert.ok(cds['collect:{"block":"stone"}'].until >= 2000 + 30000, '连败冷却翻倍')
+  recordTaskOutcome(cds, 'collect', { block: 'stone' }, true, 3000)
+  assert.strictEqual(taskCooldownDecision(cds, 'collect', { block: 'stone' }, 3000).blocked, false, '成功清冷却')
+  assert.strictEqual(collectWhitelistDecision('oak_log').ok, true)
+  assert.strictEqual(collectWhitelistDecision('diamond_ore').ok, true)
+  assert.strictEqual(collectWhitelistDecision('chest').ok, false, '箱子不拆')
+  assert.strictEqual(collectWhitelistDecision('white_bed').ok, false, '床不拆')
+  assert.strictEqual(collectWhitelistDecision('oak_planks').ok, false, '建筑木板不拆')
+  assert.strictEqual(collectWhitelistDecision('bedrock').ok, false, '白名单外不挖')
+  assert.strictEqual(digCheck({ purpose: 'collect', blockName: 'dirt', underFoot: true, visible: true, distance: 1 }).code,
+    'under_foot', '脚下支撑不挖')
+  assert.strictEqual(digCheck({ purpose: 'repair', blockName: 'crafting_table', underFoot: true, ownTemp: true, visible: true, distance: 1 }).ok,
+    true, '自己临时物回收例外')
+  assert.strictEqual(stuckWatchdogDecision({ stuckMs: 5000, wantsMove: true }).act, 'unstuck')
+  assert.strictEqual(stuckWatchdogDecision({ stuckMs: 10000, wantsMove: true }).act, 'replan')
+  assert.strictEqual(stuckWatchdogDecision({ stuckMs: 16000, wantsMove: true }).act, 'abandon')
+  assert.strictEqual(stuckWatchdogDecision({ stuckMs: 16000, wantsMove: true, digging: true }).act, 'none', '挖方块开路不算卡死')
+  const src = fs.readFileSync(path.join(__dirname, 'skills.js'), 'utf8')
+  assert.ok(src.includes('[task-lock]'), '任务锁接线')
+  assert.ok(src.includes('[watchdog]'), '看门狗接线')
+  assert.ok(src.includes('本地反射立刻吃不走大模型等待'), '低饥饿反射接线')
+  console.log('gemini-gap tests ok')
 }
