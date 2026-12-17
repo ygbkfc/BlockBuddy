@@ -38,8 +38,9 @@ namespace BlockBuddy
         [STAThread]
         public static void Main(string[] args)
         {
-            // 界面硬件加速; 人物不用 WPF 3D (驱动下塌线), 自研光栅贴图, 见 RenderCharacter
-            RenderOptions.ProcessRenderMode = RenderMode.Default;
+            // 必须软件渲染: 本机显卡驱动下硬件加速整个窗口白屏(离屏正常, 2026-12-17 真机实证);
+            // 人物自研光栅贴图限帧脏区, 软件渲染 CPU 可控, 见 RenderCharacter
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             try
             {
                 App app = new App();
@@ -731,7 +732,13 @@ namespace BlockBuddy
                     ? WindowState.Normal : WindowState.Maximized;
             };
             F<Button>("BtnClose").Click += delegate { win.Close(); };
-            // 拖动/边缘贴靠/双击最大化走 WindowChrome 系统标题区(顶栏 56), 不再 DragMove
+            // WindowChrome 在本机驱动下白屏/隐形已移除, 顶栏拖动走 DragMove, 双击最大化
+            F<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ClickCount == 2)
+                    win.WindowState = win.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+                else if (win.WindowState == WindowState.Normal) win.DragMove();
+            };
             win.StateChanged += delegate
             {
                 bool max = win.WindowState == WindowState.Maximized;

@@ -7,14 +7,7 @@
         Foreground="{DynamicResource Ink}"
         TextOptions.TextFormattingMode="Ideal" Typography.NumeralAlignment="Tabular"
         WindowStartupLocation="CenterScreen">
-  <!-- 十二节 UI 现代美学: 字阶 12/13/14/15/16/20, 间距 4 的倍数, 圆角三档 4/8/12(胶囊除外),
-       颜色全部走 DynamicResource 令牌, 浅/深两套在 Program.cs ApplyTheme 切换(默认跟随系统)。
-       WindowChrome: 顶栏 56 为系统标题区, 拖到屏幕边缘贴靠/Win+方向键/双击最大化都走系统;
-       不再 AllowsTransparency, 阴影与圆角交给 DWM。 -->
-  <shell:WindowChrome.WindowChrome>
-    <shell:WindowChrome CaptionHeight="56" ResizeBorderThickness="6"
-                        GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False"/>
-  </shell:WindowChrome.WindowChrome>
+  <!-- WindowChrome 已移除: 本机驱动下玻璃框白屏/隐形(2026-12-17 真机实证), 拖动走 TitleBar DragMove -->
   <Window.Resources>
     <!-- 颜色令牌(浅色为默认; 深色同名键在 Program.cs ApplyTheme 里整套替换) -->
     <SolidColorBrush x:Key="Paper" Color="#F5F4ED"/>
@@ -515,11 +508,11 @@
               </StackPanel>
             </Border>
             <Button x:Name="BtnMin" Content="—" Style="{StaticResource CaptionBtn}"
-                    shell:WindowChrome.IsHitTestVisibleInChrome="True" ToolTip="最小化"/>
+                    ToolTip="最小化"/>
             <Button x:Name="BtnMax" Content="□" Style="{StaticResource CaptionBtn}"
-                    shell:WindowChrome.IsHitTestVisibleInChrome="True" ToolTip="最大化 / 还原"/>
+                    ToolTip="最大化 / 还原"/>
             <Button x:Name="BtnClose" Content="✕" Style="{StaticResource CloseBtn}"
-                    shell:WindowChrome.IsHitTestVisibleInChrome="True" ToolTip="关闭"/>
+                    ToolTip="关闭"/>
           </StackPanel>
         </Grid>
 
