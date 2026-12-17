@@ -39,7 +39,7 @@ namespace BlockBuddy
         public static void Main(string[] args)
         {
             // 必须软件渲染: 本机显卡驱动下硬件加速整个窗口白屏(离屏正常, 2026-12-17 真机实证);
-            // 人物自研光栅贴图限帧脏区, 软件渲染 CPU 可控, 见 RenderCharacter
+            // 人物用 WPF 内置 Media3D (Viewport3D) 保留模式渲染, 软件光栅下同样走这条管线
             RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
             try
             {
@@ -473,7 +473,21 @@ namespace BlockBuddy
             settings["useViaProxy"] = F<CheckBox>("ChkVia").IsChecked == true;
             settings["coreDir"] = F<TextBox>("TxtCoreDir").Text.Trim();
             settings["aiEnabled"] = F<CheckBox>("ChkAi").IsChecked == true;
-            settings["aiBaseUrl"] = F<TextBox>("TxtAiUrl").Text.Trim();
+            string aiUrlErr = "";
+            {
+                string wantUrl = F<TextBox>("TxtAiUrl").Text.Trim();
+                string normSaveUrl;
+                aiUrlErr = ValidateAiBaseUrl(wantUrl, false, out normSaveUrl);
+                if (aiUrlErr.StartsWith("NEED_CONFIRM:"))
+                {
+                    string host = aiUrlErr.Substring("NEED_CONFIRM:".Length);
+                    if (MessageBox.Show("接口域名 " + host + " 不在常用服务商白名单里。\n确认这是你的服务商, 并把密钥发到这个地址吗?",
+                            "BlockBuddy AI 接口确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+                        aiUrlErr = ValidateAiBaseUrl(wantUrl, true, out normSaveUrl);
+                    else aiUrlErr = "已取消保存新接口地址, 密钥不会发到未确认域名";
+                }
+                if (aiUrlErr == "") settings["aiBaseUrl"] = normSaveUrl; // 不合格保留旧地址, 不落盘
+            }
             string key = CleanKey(F<PasswordBox>("TxtAiKey").Password);
             string oldKey = CleanKey(S("aiApiKey"));
             bool keyRejected = false;
@@ -507,7 +521,8 @@ namespace BlockBuddy
             WriteSettingsFile();
             F<PasswordBox>("TxtAiKey").Password = S("aiApiKey") != "" ? KeyMask : "";
             F<TextBlock>("RunMsg").Text = "设置已保存";
-            F<TextBlock>("AiMsg").Text = keyRejected
+            F<TextBlock>("AiMsg").Text = aiUrlErr != "" ? ("接口地址没保存: " + aiUrlErr + "（旧地址保留）")
+                : keyRejected
                 ? "刚才填的密钥太短像被截断，已保留原完整密钥（长度 " + CleanKey(S("aiApiKey")).Length + "），没有覆盖。"
                 : (S("aiApiKey") != "" ? "已保存密钥 ●●●●（长度 " + CleanKey(S("aiApiKey")).Length + "），已连接云端 AI。掩码不用改，填新密钥会覆盖。" : "还没保存密钥。");
         }
@@ -859,25 +874,22 @@ namespace BlockBuddy
             { camDist = Math.Max(34, Math.Min(110, camDist - e.Delta * 0.05)); };
         }
 
-        // ---------- 人物渲染 (自研光栅) ----------
-        // 不用 WPF Viewport3D: 这台显卡驱动下硬件加速 3D 把人物塌成一条线。
-        // 改为 CPU 光栅化到 WriteableBitmap 再贴图, 界面其余部分走硬件加速。
-        // 第九节修复: 透视校正 UV (插值 u/w,v/w,1/w)、2x 超采样降采样抗锯齿、
-        // 法线·光源实时光照、外层整盒+alpha 剔除 (原版式, 面片几千->几十)、
-        // 软阴影、HD 皮肤保留原分辨率采样。活动 60fps / 待机 30fps。
-        int RW = 384, RH = 456; // 输出缓冲按宿主实际像素尺寸动态定, 1:1 显示不拉长
-        const int SS = 2;       // 超采样倍数: 先渲 2x 再盒式降采样, 边缘有中间 alpha
-        int SSW = 768, SSH = 912;
-        Image skinImage;
-        WriteableBitmap skinBmp;
-        int[] framePx;          // 降采样后的输出 (RW x RH)
-        int[] ssPx;             // 超采样缓冲 (SSW x SSH)
-        float[] ssDepth;        // 存 1/(camDist-z), 越大越近
+        // ---------- 人物渲染 (WPF 内置 Media3D, 现有技术不自创) ----------
+        // FCL 是 OpenGL GLSurfaceView + 最近邻采样贴图; Windows/WPF 对应成熟管线是
+        // Viewport3D + MeshGeometry3D + DiffuseMaterial(ImageBrush), 默认 4x MSAA 只平滑
+        // 几何边缘。皮肤纹理先最近邻整数倍放大到 >=1024, 采样插值只发生在同色块内部,
+        // 像素边缘保持锐利 (原版/FCL 的 GL_NEAREST 效果), 不再自研 CPU 光栅+盒式降采样(发糊)。
+        // 本机驱动硬件加速白屏, 全局 SoftwareOnly 下 Media3D 走 WPF 软件光栅, 模型仅几十面片。
+        Viewport3D skinViewport;
+        PerspectiveCamera skinCamera;
+        Model3DGroup skinRoot;
+        AxisAngleRotation3D[] groupRot = new AxisAngleRotation3D[7];
+        ScaleTransform3D rootScale;
+        TranslateTransform3D rootMove;
         byte[] skinPx;
         int skinImgW = 64, skinImgH = 64;
-        double skinScale = 1;   // HD 倍数: UV 用 64 坐标系, 采样时乘这个
+        double skinScale = 1;   // HD 倍数: UV 用 64 坐标系
         double frameMsAvg = 0;
-        int prevMinX = 0, prevMinY = 0, prevMaxX = -1, prevMaxY = -1;
         class SkinQuad
         {
             public double[] P = new double[12]; // 4 顶点 xyz (模型坐标, y 向上 0..32)
@@ -892,43 +904,84 @@ namespace BlockBuddy
 
         void Build3D()
         {
-            skinImage = F<Image>("SkinImage");
-            skinBmp = new WriteableBitmap(RW, RH, 96, 96, PixelFormats.Bgra32, null);
-            framePx = new int[RW * RH];
-            SSW = RW * SS; SSH = RH * SS;
-            ssPx = new int[SSW * SSH];
-            ssDepth = new float[SSW * SSH];
-            skinImage.Source = skinBmp;
-            // 已超采样降采样过, 显示缩放用 Linear 避免尺寸微差时再出锯齿 (1:1 时恒等)
-            RenderOptions.SetBitmapScalingMode(skinImage, BitmapScalingMode.Linear);
-            Border host = F<Border>("ViewportHost");
-            host.SizeChanged += delegate { ResizeSkinBuffer(host); };
-            ResizeSkinBuffer(host);
+            skinViewport = F<Viewport3D>("SkinViewport");
+            skinCamera = new PerspectiveCamera();
+            skinCamera.FieldOfView = 40;
+            skinCamera.NearPlaneDistance = 1;
+            skinCamera.FarPlaneDistance = 300;
+            skinViewport.Camera = skinCamera;
+            Model3DGroup lights = new Model3DGroup();
+            lights.Children.Add(new AmbientLight(Color.FromRgb(168, 168, 168)));
+            DirectionalLight sun = new DirectionalLight(Colors.White, new Vector3D(0.35, -0.65, -0.67));
+            lights.Children.Add(sun);
+            skinViewport.Children.Add(new ModelVisual3D { Content = lights });
+            skinRoot = new Model3DGroup();
+            Transform3DGroup rootT = new Transform3DGroup();
+            rootScale = new ScaleTransform3D(1, 1, 1, 0, 0, 0);
+            rootMove = new TranslateTransform3D(0, 0, 0);
+            rootT.Children.Add(rootScale);
+            rootT.Children.Add(rootMove);
+            skinRoot.Transform = rootT;
+            skinViewport.Children.Add(new ModelVisual3D { Content = skinRoot });
             CompositionTarget.Rendering += delegate { Animate3D(); };
         }
 
-        void ResizeSkinBuffer(Border host)
+        // 皮肤四边形数据 -> Media3D 网格: 每组一个 GeometryModel3D, 组旋转绕原版枢轴。
+        // 基础层先画、外层后画 (同网格内按三角形顺序), 外层透明像素靠材质 alpha 混合剔除。
+        void BuildModel3D(BitmapSource src)
         {
-            if (host.ActualWidth < 50 || host.ActualHeight < 50) return;
-            double dpi = 1.0;
-            try
+            int factor = Math.Max(1, 1024 / Math.Max(1, src.PixelWidth));
+            BitmapSource tex = factor > 1 ? NearestUpscale(src, factor) : src;
+            ImageBrush brush = new ImageBrush(tex);
+            // 纹理坐标 0..1 对应整张皮肤图: Viewbox/Viewport 用默认相对映射, 不要设 Absolute
+            RenderOptions.SetBitmapScalingMode(brush, BitmapScalingMode.NearestNeighbor);
+            Material skinMat = new DiffuseMaterial(brush);
+            Material capeMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(0x8E, 0x2F, 0x35)));
+            double[][] pivot = {
+                new[]{0.0,0,0}, new[]{0.0,24,0}, new[]{-5.0,22,0}, new[]{5.0,22,0},
+                new[]{-2.0,12,0}, new[]{2.0,12,0}, new[]{0.0,23,-2.6} };
+            skinRoot.Children.Clear();
+            for (int g = 0; g < 7; g++)
             {
-                PresentationSource ps = PresentationSource.FromVisual(win);
-                if (ps != null) dpi = ps.CompositionTarget.TransformToDevice.M11;
+                MeshGeometry3D mesh = new MeshGeometry3D();
+                List<SkinQuad> quads = skinQuads.FindAll(q => q.Group == g);
+                quads.Sort(delegate(SkinQuad a, SkinQuad b) { return a.Cull.CompareTo(b.Cull); });
+                foreach (SkinQuad q in quads)
+                {
+                    int baseIdx = mesh.Positions.Count;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        mesh.Positions.Add(new Point3D(q.P[i * 3], q.P[i * 3 + 1], q.P[i * 3 + 2]));
+                        mesh.Normals.Add(new Vector3D(q.Nx, q.Ny, q.Nz));
+                        mesh.TextureCoordinates.Add(new Point(q.U[i] / 64.0, q.V[i] / 64.0));
+                    }
+                    mesh.TriangleIndices.Add(baseIdx); mesh.TriangleIndices.Add(baseIdx + 1); mesh.TriangleIndices.Add(baseIdx + 2);
+                    mesh.TriangleIndices.Add(baseIdx); mesh.TriangleIndices.Add(baseIdx + 2); mesh.TriangleIndices.Add(baseIdx + 3);
+                }
+                if (mesh.Positions.Count == 0) { groupRot[g] = null; continue; }
+                // WPF 会把网格用到的 UV 范围拉伸到整张贴图 (已知行为): 加退化三角形
+                // 把 UV 包围盒撑满 0..1, 皮肤图集坐标才不被重映射打乱。位置同点零面积不渲染。
+                int dummy = mesh.Positions.Count;
+                double[,] corners = { {0,0}, {1,0}, {1,1}, {0,1} };
+                for (int i = 0; i < 4; i++)
+                {
+                    mesh.Positions.Add(new Point3D(0, -100, 0));
+                    mesh.Normals.Add(new Vector3D(0, 0, 1));
+                    mesh.TextureCoordinates.Add(new Point(corners[i,0], corners[i,1]));
+                }
+                mesh.TriangleIndices.Add(dummy); mesh.TriangleIndices.Add(dummy + 1); mesh.TriangleIndices.Add(dummy + 2);
+                mesh.TriangleIndices.Add(dummy); mesh.TriangleIndices.Add(dummy + 2); mesh.TriangleIndices.Add(dummy + 3);
+                mesh.Freeze();
+                GeometryModel3D model = new GeometryModel3D();
+                model.Geometry = mesh;
+                model.Material = g == 6 ? capeMat : skinMat;
+                model.BackMaterial = model.Material; // 脚底/内侧面也渲染, 不透视见里面
+                AxisAngleRotation3D rot = new AxisAngleRotation3D(
+                    g == 1 ? new Vector3D(0, 1, 0) : new Vector3D(1, 0, 0), 0);
+                groupRot[g] = rot;
+                model.Transform = new RotateTransform3D(rot, pivot[g][0], pivot[g][1], pivot[g][2]);
+                skinRoot.Children.Add(model);
             }
-            catch { }
-            int nw = Math.Max(200, (int)Math.Round(host.ActualWidth * dpi));
-            int nh = Math.Max(200, (int)Math.Round(host.ActualHeight * dpi));
-            if (nw == RW && nh == RH && skinBmp != null) return;
-            RW = nw; RH = nh;
-            skinBmp = new WriteableBitmap(RW, RH, 96, 96, PixelFormats.Bgra32, null);
-            framePx = new int[RW * RH];
-            SSW = RW * SS; SSH = RH * SS;
-            ssPx = new int[SSW * SSH];
-            ssDepth = new float[SSW * SSH];
-            prevMaxX = -1; prevMaxY = -1; // 新缓冲全零, 旧脏区作废
-            skinImage.Source = skinBmp;
-            lastAnimMs = 0;
         }
 
         // 一个方块部件: 基础层与外层都是整盒贴图 (原版式)。
@@ -986,7 +1039,7 @@ namespace BlockBuddy
 
         void LoadSkin(string file)
         {
-            if (skinImage == null) return;
+            if (skinViewport == null) return;
             string path = Path.Combine(skinDir, file);
             if (!File.Exists(path)) { F<TextBlock>("SkinMsg").Text = "皮肤文件不存在: " + file; return; }
             BitmapImage bmp = new BitmapImage();
@@ -1030,6 +1083,7 @@ namespace BlockBuddy
                 AddPart(4.5, 12.5, 4.5, 0, 48, 2, 6, 0, 5, true, -1);
             }
             if (capeOn) AddPart(10, 16, 0.6, 0, 0, 0, 15, -2.6, 6, false, 0x8E2F35);
+            BuildModel3D(src);
             F<TextBlock>("SkinMsg").Text = file.Replace(".png", "") + " · " + (slim ? "纤细手臂" : "经典手臂") + (wasLegacy ? " · 旧格式" : "");
             lastAnimMs = 0;
             Animate3D();
@@ -1063,14 +1117,14 @@ namespace BlockBuddy
         double lastAnimMs = 0; CheckBox chkAutoRotate;
         void Animate3D()
         {
-            if (skinImage == null || skinQuads.Count == 0) return;
+            if (skinViewport == null || skinQuads.Count == 0) return;
             double nowMs = DateTime.Now.TimeOfDay.TotalMilliseconds;
             bool active = animMode == "walk" || dragging || !double.IsNaN(yawTarget) ||
                 (chkAutoRotate != null && chkAutoRotate.IsChecked == true);
             double elapsed = nowMs - lastAnimMs;
             if (elapsed < 0) elapsed = 1000; // 跨午夜 TimeOfDay 回绕
             if (elapsed < (active ? 16 : 33)) return; // 活动60fps, 待机30fps (面片已降到几十个)
-            if (win.WindowState == WindowState.Minimized || !skinImage.IsVisible) return;
+            if (win.WindowState == WindowState.Minimized || !skinViewport.IsVisible) return;
             lastAnimMs = nowMs;
             double dt = Math.Min(0.05, Math.Max(0.001, elapsed / 1000.0)); // 动画按真实时间走, 不随帧率变速
             double s = DateTime.Now.TimeOfDay.TotalSeconds;
@@ -1093,239 +1147,36 @@ namespace BlockBuddy
             double breathe = walk ? 0 : Math.Sin(s * 1.6) * 0.004;
             double headYaw = walk ? 0 : Math.Sin(s * 0.7) * 0.22;
             double capeAngle = (walk ? 14 + Math.Sin(s * 7) * 5 : 5 + Math.Sin(s * 1.6) * 2) * Math.PI / 180;
-            RenderCharacter(swing, bob, breathe, headYaw, capeAngle);
+            ApplyPose(swing, bob, breathe, headYaw, capeAngle);
         }
 
-        void RenderCharacter(double swing, double bob, double breathe, double headYaw, double capeAngle)
+        // 姿态/相机更新 (保留模式, 只改变换不重建网格): 相机绕人物轨道旋转 (FCL 同式),
+        // 部件绕枢轴摆动, 点击挤压弹簧, 脚底 y=0 贴地不浮。
+        void ApplyPose(double swing, double bob, double breathe, double headYaw, double capeAngle)
         {
             Stopwatch sw = Stopwatch.StartNew();
-            // 只清上一帧脏区 (超采样坐标); 区外恒为零, 不整图清 (帧率优化)
-            if (prevMaxX >= 0)
-                for (int yy = prevMinY; yy <= prevMaxY; yy++)
-                {
-                    Array.Clear(ssPx, yy * SSW + prevMinX, prevMaxX - prevMinX + 1);
-                    for (int xx = prevMinX; xx <= prevMaxX; xx++) ssDepth[yy * SSW + xx] = -1e9f;
-                }
-            double sxScale = 1 - squash * 0.55 + breathe, syScale = 1 + squash;
-            double cosYaw = Math.Cos(yaw), sinYaw = Math.Sin(yaw);
-            double cosPitch = Math.Cos(pitch), sinPitch = Math.Sin(pitch);
-            double[] groupAngle = { 0, headYaw, swing, -swing, -swing, swing, capeAngle };
-            // 枢轴按原版模型: 头 y=24 颈部, 手臂 (±5,22) 肩部 (经典/纤细同枢轴,
-            // 只是盒宽 4/3 不同, 内侧都贴躯干 ±4), 腿 (±2,12) 髋部, 披风 (0,23)
-            double[][] pivot = {
-                new[]{0.0,0,0}, new[]{0.0,24,0}, new[]{-5.0,22,0}, new[]{5.0,22,0},
-                new[]{-2.0,12,0}, new[]{2.0,12,0}, new[]{0.0,23,-2.6} };
-            double k = SSW / 384.0; // 超采样空间投影, 降采样后与原构图一致
-            double focal = 520 * k, cx = SSW / 2.0, cy = SSH - 200 * k; // 脚底落在草地上, 比例不拉长
-            double[] vx = new double[4], vy = new double[4], vw = new double[4];
-            int curMinX = SSW, curMinY = SSH, curMaxX = -1, curMaxY = -1;
-            // 软阴影: 脚底椭圆, 随 bob 变淡变小, 随 squash 变宽; 先画, 人物盖在上面
-            {
-                double gty = -16 * cosPitch, gtz = -16 * sinPitch; // 地面点 (0,0,0) 偏移 -16 后
-                double gDenom = camDist - gtz;
-                double shCx = cx, shCy = cy - gty * focal / gDenom;
-                double shRx = 7.5 * focal / gDenom * sxScale * Math.Max(0.72, 1 - bob * 0.35);
-                double shRy = shRx * 0.30;
-                double shA = 100 * Math.Max(0.45, 1 - bob * 0.8);
-                int sx0 = Math.Max(0, (int)Math.Floor(shCx - shRx)), sx1 = Math.Min(SSW - 1, (int)Math.Ceiling(shCx + shRx));
-                int sy0 = Math.Max(0, (int)Math.Floor(shCy - shRy)), sy1 = Math.Min(SSH - 1, (int)Math.Ceiling(shCy + shRy));
-                for (int yy = sy0; yy <= sy1; yy++)
-                    for (int xx = sx0; xx <= sx1; xx++)
-                    {
-                        double dx = (xx + 0.5 - shCx) / shRx, dy = (yy + 0.5 - shCy) / shRy;
-                        double d2 = dx * dx + dy * dy;
-                        if (d2 >= 1) continue;
-                        double fall = 1 - d2;
-                        int a = (int)(shA * fall);
-                        if (a <= 0) continue;
-                        int idx = yy * SSW + xx, dst = ssPx[idx], da = (dst >> 24) & 255;
-                        int oa = a + da * (255 - a) / 255;
-                        if (oa <= 0) continue;
-                        int orr = (18 * a + ((dst >> 16) & 255) * da * (255 - a) / 255) / oa;
-                        int og = (26 * a + ((dst >> 8) & 255) * da * (255 - a) / 255) / oa;
-                        int ob = (18 * a + (dst & 255) * da * (255 - a) / 255) / oa;
-                        ssPx[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
-                    }
-                if (sx1 >= sx0 && sy1 >= sy0)
-                {
-                    curMinX = Math.Min(curMinX, sx0); curMaxX = Math.Max(curMaxX, sx1);
-                    curMinY = Math.Min(curMinY, sy0); curMaxY = Math.Max(curMaxY, sy1);
-                }
-            }
-            foreach (SkinQuad q in skinQuads)
-            {
-                double ang = groupAngle[q.Group];
-                double cosA = Math.Cos(ang), sinA = Math.Sin(ang);
-                double[] pv = pivot[q.Group];
-                // 法线变换: 组旋转 -> yaw -> pitch (与顶点同一套, 光照随转身变化)
-                double nx = q.Nx, ny = q.Ny, nz = q.Nz;
-                if (q.Group == 1) { double t = nx * cosA + nz * sinA; nz = -nx * sinA + nz * cosA; nx = t; }
-                else if (q.Group >= 2) { double t = ny * cosA - nz * sinA; nz = ny * sinA + nz * cosA; ny = t; }
-                { double t = nx * cosYaw + nz * sinYaw; nz = -nx * sinYaw + nz * cosYaw; nx = t; }
-                { double t = ny * cosPitch - nz * sinPitch; nz = ny * sinPitch + nz * cosPitch; ny = t; }
-                if (q.Cull && nz <= 0) continue;
-                // 法线光照: 光源固定在观察空间左上前方, 环境光下限 0.66
-                double diff = Math.Max(0, nx * -0.35 + ny * 0.65 + nz * 0.67);
-                double shade = Math.Min(1.06, 0.66 + 0.46 * diff);
-                bool behind = false;
-                for (int i = 0; i < 4; i++)
-                {
-                    double px = q.P[i * 3], py = q.P[i * 3 + 1], pz = q.P[i * 3 + 2];
-                    if (q.Group == 1)
-                    {
-                        double dx = px - pv[0], dz = pz - pv[2];
-                        px = pv[0] + dx * cosA + dz * sinA;
-                        pz = pv[2] - dx * sinA + dz * cosA;
-                    }
-                    else if (q.Group >= 2)
-                    {
-                        double dy = py - pv[1], dz = pz - pv[2];
-                        py = pv[1] + dy * cosA - dz * sinA;
-                        pz = pv[2] + dy * sinA + dz * cosA;
-                    }
-                    px *= sxScale; py = py * syScale + bob; pz *= sxScale;
-                    py -= 16;
-                    double tx = px * cosYaw + pz * sinYaw;
-                    double tz = -px * sinYaw + pz * cosYaw;
-                    double ty = py * cosPitch - tz * sinPitch;
-                    tz = py * sinPitch + tz * cosPitch;
-                    double denom = camDist - tz;
-                    if (denom < 6) { behind = true; break; }
-                    vx[i] = cx + tx * focal / denom;
-                    vy[i] = cy - ty * focal / denom;
-                    vw[i] = 1.0 / denom; // 透视校正与深度都用它
-                }
-                if (behind) continue;
-                for (int i = 0; i < 4; i++)
-                {
-                    if (vx[i] < curMinX) curMinX = (int)Math.Floor(vx[i]);
-                    if (vx[i] > curMaxX) curMaxX = (int)Math.Ceiling(vx[i]);
-                    if (vy[i] < curMinY) curMinY = (int)Math.Floor(vy[i]);
-                    if (vy[i] > curMaxY) curMaxY = (int)Math.Ceiling(vy[i]);
-                }
-                RasterTri(q, 0, 1, 2, vx, vy, vw, shade);
-                RasterTri(q, 0, 2, 3, vx, vy, vw, shade);
-            }
-            curMinX = Math.Max(0, curMinX); curMinY = Math.Max(0, curMinY);
-            curMaxX = Math.Min(SSW - 1, curMaxX); curMaxY = Math.Min(SSH - 1, curMaxY);
-            // 2x 盒式降采样到输出缓冲 (alpha 加权, 边缘不发黑边), 只处理脏区并集
-            int uMinX = Math.Min(curMinX, prevMaxX >= 0 ? prevMinX : curMinX);
-            int uMinY = Math.Min(curMinY, prevMaxY >= 0 ? prevMinY : curMinY);
-            int uMaxX = Math.Max(curMaxX, prevMaxX), uMaxY = Math.Max(curMaxY, prevMaxY);
-            if (uMaxX >= uMinX && uMaxY >= uMinY)
-            {
-                int ox0 = uMinX / SS, oy0 = uMinY / SS, ox1 = uMaxX / SS, oy1 = uMaxY / SS;
-                for (int oy = oy0; oy <= oy1; oy++)
-                    for (int ox = ox0; ox <= ox1; ox++)
-                    {
-                        int sa = 0, sr = 0, sg = 0, sb = 0;
-                        for (int dy = 0; dy < SS; dy++)
-                            for (int dx = 0; dx < SS; dx++)
-                            {
-                                int p = ssPx[(oy * SS + dy) * SSW + ox * SS + dx];
-                                int a = (p >> 24) & 255;
-                                sa += a; sr += ((p >> 16) & 255) * a; sg += ((p >> 8) & 255) * a; sb += (p & 255) * a;
-                            }
-                        framePx[oy * RW + ox] = sa <= 0 ? 0
-                            : ((sa / (SS * SS)) << 24) | ((sr / sa) << 16) | ((sg / sa) << 8) | (sb / sa);
-                    }
-                skinBmp.WritePixels(new Int32Rect(ox0, oy0, ox1 - ox0 + 1, oy1 - oy0 + 1),
-                    framePx, RW * 4, oy0 * RW + ox0);
-            }
-            prevMinX = curMinX; prevMinY = curMinY; prevMaxX = curMaxX; prevMaxY = curMaxY;
+            double rad = 180.0 / Math.PI;
+            double[] ang = { 0, headYaw, swing, -swing, -swing, swing, capeAngle };
+            for (int g = 0; g < 7; g++)
+                if (groupRot[g] != null) groupRot[g].Angle = ang[g] * rad;
+            rootScale.ScaleX = 1 - squash * 0.55 + breathe;
+            rootScale.ScaleY = 1 + squash;
+            rootScale.ScaleZ = rootScale.ScaleX;
+            rootMove.OffsetY = bob;
+            double cp = Math.Cos(pitch), sp = Math.Sin(pitch);
+            Point3D center = new Point3D(0, 18, 0); // 脚底落在草地阴影上
+            Point3D eye = new Point3D(
+                center.X + camDist * Math.Sin(yaw) * cp,
+                center.Y + camDist * sp,
+                center.Z + camDist * Math.Cos(yaw) * cp);
+            skinCamera.Position = eye;
+            skinCamera.LookDirection = center - eye;
+            skinCamera.UpDirection = new Vector3D(0, 1, 0);
             sw.Stop();
             frameMsAvg = frameMsAvg == 0 ? sw.Elapsed.TotalMilliseconds
                 : frameMsAvg * 0.9 + sw.Elapsed.TotalMilliseconds * 0.1;
         }
 
-        void RasterTri(SkinQuad q, int i0, int i1, int i2, double[] vx, double[] vy, double[] vw, double shade)
-        {
-            double x0 = vx[i0], y0 = vy[i0], x1 = vx[i1], y1 = vy[i1], x2 = vx[i2], y2 = vy[i2];
-            double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-            if (Math.Abs(area) < 1e-9) return;
-            int minX = Math.Max(0, (int)Math.Floor(Math.Min(x0, Math.Min(x1, x2))));
-            int maxX = Math.Min(SSW - 1, (int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))));
-            int minY = Math.Max(0, (int)Math.Floor(Math.Min(y0, Math.Min(y1, y2))));
-            int maxY = Math.Min(SSH - 1, (int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))));
-            // 透视校正: 屏幕空间线性插值 u/w、v/w、1/w, 逐像素相除还原 UV,
-            // 侧面贴图不再仿射拉伸扭曲; 1/w 同时作深度 (越大越近)
-            double w0v = vw[i0], w1v = vw[i1], w2v = vw[i2];
-            double uow0 = q.U[i0] * w0v, uow1 = q.U[i1] * w1v, uow2 = q.U[i2] * w2v;
-            double vow0 = q.V[i0] * w0v, vow1 = q.V[i1] * w1v, vow2 = q.V[i2] * w2v;
-            double dw0x = (y1 - y2) / area, dw0y = (x2 - x1) / area;
-            double dw1x = (y2 - y0) / area, dw1y = (x0 - x2) / area;
-            double duowx = dw0x * (uow0 - uow2) + dw1x * (uow1 - uow2);
-            double dvowx = dw0x * (vow0 - vow2) + dw1x * (vow1 - vow2);
-            double dinvx = dw0x * (w0v - w2v) + dw1x * (w1v - w2v);
-            for (int yy = minY; yy <= maxY; yy++)
-            {
-                double px = minX + 0.5, py = yy + 0.5;
-                double w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) / area;
-                double w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) / area;
-                double uow = uow2 + w0 * (uow0 - uow2) + w1 * (uow1 - uow2);
-                double vow = vow2 + w0 * (vow0 - vow2) + w1 * (vow1 - vow2);
-                double inv = w2v + w0 * (w0v - w2v) + w1 * (w1v - w2v);
-                int rowIdx = yy * SSW;
-                for (int xx = minX; xx <= maxX; xx++, w0 += dw0x, w1 += dw1x, uow += duowx, vow += dvowx, inv += dinvx)
-                {
-                    if (w0 < -0.001 || w1 < -0.001 || w0 + w1 > 1.001) continue;
-                    int idx = rowIdx + xx;
-                    if (inv <= ssDepth[idx]) continue;
-                    int r, g, b, a;
-                    if (q.Solid >= 0)
-                    {
-                        r = (q.Solid >> 16) & 255; g = (q.Solid >> 8) & 255; b = q.Solid & 255; a = 255;
-                    }
-                    else
-                    {
-                        double uu = uow / inv, vv = vow / inv;
-                        int tx = (int)Math.Floor(uu * skinScale), ty = (int)Math.Floor(vv * skinScale);
-                        if (tx < 0) tx = 0; if (tx >= skinImgW) tx = skinImgW - 1;
-                        if (ty < 0) ty = 0; if (ty >= skinImgH) ty = skinImgH - 1;
-                        int si = (ty * skinImgW + tx) * 4;
-                        b = skinPx[si]; g = skinPx[si + 1]; r = skinPx[si + 2]; a = skinPx[si + 3];
-                        if (a < 10) continue; // 外层整盒的透明像素在此剔除, 不写深度
-                    }
-                    r = Math.Min(255, (int)(r * shade));
-                    g = Math.Min(255, (int)(g * shade));
-                    b = Math.Min(255, (int)(b * shade));
-                    if (a >= 250)
-                    {
-                        ssPx[idx] = (255 << 24) | (r << 16) | (g << 8) | b;
-                    }
-                    else
-                    {
-                        int dst = ssPx[idx];
-                        int da = (dst >> 24) & 255;
-                        int oa = a + da * (255 - a) / 255;
-                        if (oa <= 0) continue;
-                        int orr = (r * a + ((dst >> 16) & 255) * da * (255 - a) / 255) / oa;
-                        int og = (g * a + ((dst >> 8) & 255) * da * (255 - a) / 255) / oa;
-                        int ob = (b * a + (dst & 255) * da * (255 - a) / 255) / oa;
-                        ssPx[idx] = (oa << 24) | (orr << 16) | (og << 8) | ob;
-                    }
-                    if (a > 128) ssDepth[idx] = (float)inv;
-                }
-            }
-        }
-        bool DetectSlim(BitmapSource bmp)
-        {
-            // 纤细手臂 UV 只用 3 宽, 右臂展开图最右两列 (54-55,20-31) 为透明; HD 按倍数缩放查
-            try
-            {
-                int w = bmp.PixelWidth, h = bmp.PixelHeight;
-                if (w < 64 || w % 64 != 0 || h * 2 == w) return false;
-                int s = w / 64;
-                byte[] px = new byte[w * h * 4];
-                new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0).CopyPixels(px, w * 4, 0);
-                for (int y = 20 * s; y < 32 * s && y < h; y++)
-                    for (int x = 54 * s; x < 56 * s; x++)
-                        if (px[(y * w + x) * 4 + 3] > 10) return false;
-                return true;
-            }
-            catch { return false; }
-        }
-        // 旧格式 (64x32, HD 为整数倍如 128x64) -> 现代布局: 左肢镜像右肢, 外层复制基础层
         BitmapSource ConvertLegacy(BitmapSource src)
         {
             int W = src.PixelWidth, H = W;
@@ -1382,7 +1233,25 @@ namespace BlockBuddy
             wb.Freeze();
             return wb;
         }
-        // 皮肤正面预览: 把头/身体/手臂/腿的正面拼成小人图 (含外层)
+
+        bool DetectSlim(BitmapSource bmp)
+        {
+            // 纤细手臂 UV 只用 3 宽, 右臂展开图最右两列 (54-55,20-31) 为透明; HD 按倍数缩放查
+            try
+            {
+                int w = bmp.PixelWidth, h = bmp.PixelHeight;
+                if (w < 64 || w % 64 != 0 || h * 2 == w) return false;
+                int s = w / 64;
+                byte[] px = new byte[w * h * 4];
+                new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0).CopyPixels(px, w * 4, 0);
+                for (int y = 20 * s; y < 32 * s && y < h; y++)
+                    for (int x = 54 * s; x < 56 * s; x++)
+                        if (px[(y * w + x) * 4 + 3] > 10) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         BitmapSource SkinFrontPreview(string path)
         {
             try
@@ -1802,10 +1671,67 @@ namespace BlockBuddy
         {
             win.Dispatcher.BeginInvoke(new Action(delegate { F<TextBlock>("RunMsg").Text = text; }));
         }
-        bool IsLocalAiUrl(string url)
+        // AI 接口地址校验: 与 core/ai-url.js 同口径。密钥绝不发未确认地址:
+        // https 硬线, 本机/内网(含 IPv6/映射/尾点)确认也不行, 白名单外域名需二次确认,
+        // 非标端口/query/账号密码拒绝。返回 ""=通过(规范化地址写回 normalized),
+        // "NEED_CONFIRM"=需弹窗确认, 其他=拒绝原因。
+        static readonly string[] AiProviderHosts = new string[] {
+            "api.openai.com", "api.deepseek.com", "dashscope.aliyuncs.com", "open.bigmodel.cn",
+            "api.moonshot.cn", "ark.cn-beijing.volces.com", "api.siliconflow.cn",
+            "generativelanguage.googleapis.com", "openrouter.ai", "api.groq.com",
+            "api.together.xyz", "api.mistral.ai", "api.x.ai" };
+        static bool IsPrivateIpv4(byte[] b)
         {
-            string u = (url ?? "").Trim().ToLowerInvariant();
-            return u.Contains("://localhost") || u.Contains("://127.") || u.Contains("://[::1]") || u.Contains("://0.0.0.0");
+            int a = b[0], c = b[1];
+            return a == 10 || a == 127 || a == 0 || (a == 172 && c >= 16 && c <= 31)
+                || (a == 192 && c == 168) || (a == 169 && c == 254)
+                || (a == 100 && c >= 64 && c <= 127) || (a == 192 && c == 0 && b[2] == 0)
+                || (a == 198 && (c == 18 || c == 19)) || a >= 240;
+        }
+        static bool IsPrivateAiHost(string host)
+        {
+            string h = (host ?? "").Trim().ToLowerInvariant().TrimEnd('.');
+            if (h == "") return true;
+            if (h == "localhost" || h.EndsWith(".localhost") || h.EndsWith(".local")
+                || h.EndsWith(".internal") || h.EndsWith(".intranet") || h.EndsWith(".home.arpa")) return true;
+            IPAddress ip;
+            if (IPAddress.TryParse(h, out ip))
+            {
+                if (IPAddress.IsLoopback(ip)) return true;
+                if (ip.AddressFamily == AddressFamily.InterNetwork) return IsPrivateIpv4(ip.GetAddressBytes());
+                if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast) return true;
+                byte[] b = ip.GetAddressBytes();
+                bool mapped = true;
+                for (int i = 0; i < 10; i++) if (b[i] != 0) mapped = false;
+                if (mapped && b[10] == 0xff && b[11] == 0xff)
+                    return IsPrivateIpv4(new byte[] { b[12], b[13], b[14], b[15] });
+                if ((b[0] & 0xfe) == 0xfc) return true; // fc00::/7 唯一本地
+                bool allZero = true;
+                foreach (byte x in b) if (x != 0) allZero = false;
+                return allZero; // ::
+            }
+            return !h.Contains("."); // 单标签主机名按内网
+        }
+        string ValidateAiBaseUrl(string raw, bool confirm, out string normalized)
+        {
+            normalized = "";
+            Uri u;
+            if (!Uri.TryCreate((raw ?? "").Trim(), UriKind.Absolute, out u))
+                return "AI 接口地址不对, 要填完整的 https:// 地址";
+            if (u.Scheme != "https")
+                return "AI 接口地址必须用 https://（http 会明文泄露密钥）, 本机地址也不支持, 请选云端服务商";
+            if (u.UserInfo != "") return "AI 接口地址不能带账号密码";
+            if (u.Query != "" || u.Fragment != "") return "AI 接口地址不能带 ?参数 或 #片段, 只填到 /v1 这类路径";
+            if (!u.IsDefaultPort && u.Port != 443)
+                return "AI 接口地址只支持标准 https 端口(443), 非标端口已拒绝（防密钥被发到冒充服务）";
+            string host = u.IdnHost.ToLowerInvariant().TrimEnd('.'); // Unicode 同形域名转 punycode, 不冒充白名单
+            if (IsPrivateAiHost(host))
+                return "不支持本地/内网 AI: 接口地址不能是本机或内网地址, 请选云端服务商";
+            bool known = Array.IndexOf(AiProviderHosts, host) >= 0;
+            if (!known && !confirm) return "NEED_CONFIRM:" + host;
+            string path = u.AbsolutePath.TrimEnd('/');
+            normalized = "https://" + host + path;
+            return "";
         }
         void TestAi()
         {
@@ -1815,13 +1741,16 @@ namespace BlockBuddy
                 string result;
                 try
                 {
-                    if (IsLocalAiUrl(S("aiBaseUrl"))) throw new Exception("不支持本地运行 AI：接口地址不能是本机地址，请选云端服务商");
+                    string normUrl;
+                    string urlErr = ValidateAiBaseUrl(S("aiBaseUrl"), true, out normUrl);
+                    if (urlErr != "") throw new Exception(urlErr);
                     string apiKey = CleanKey(S("aiApiKey"));
                     if (apiKey == "") throw new Exception("还没填云端 AI 密钥，现在是基础模式");
                     if (S("aiBaseUrl").Contains("deepseek") && !apiKey.StartsWith("sk-"))
                         throw new Exception("密钥格式不对：DeepSeek 密钥是 sk- 开头，你填的不是。去 DeepSeek 开放平台复制 API Key 重新填，不要填账号密码。");
-                    string baseUrl = S("aiBaseUrl").TrimEnd('/');
+                    string baseUrl = normUrl;
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/chat/completions");
+                    req.AllowAutoRedirect = false; // 禁重定向: 已确认域名也不能把带密钥请求转到别处
                     req.Method = "POST"; req.ContentType = "application/json"; req.Timeout = 20000;
                     req.Headers["Authorization"] = "Bearer " + apiKey;
                     JavaScriptSerializer js = new JavaScriptSerializer();
@@ -1867,7 +1796,18 @@ namespace BlockBuddy
             string savedKey = CleanKey(S("aiApiKey"));
             if (key == "" || key.Length < 20 || (savedKey.Length >= 40 && key.Length < savedKey.Length / 2)) key = savedKey;
             if (baseUrl == "") { F<TextBlock>("AiMsg").Text = "先选云端服务商"; return; }
-            if (IsLocalAiUrl(baseUrl)) { F<TextBlock>("AiMsg").Text = "不支持本地运行 AI：接口地址不能是本机地址，请选云端服务商"; return; }
+            string normModelsUrl;
+            string modelsErr = ValidateAiBaseUrl(baseUrl, false, out normModelsUrl);
+            if (modelsErr.StartsWith("NEED_CONFIRM:"))
+            {
+                string host = modelsErr.Substring("NEED_CONFIRM:".Length);
+                if (MessageBox.Show("接口域名 " + host + " 不在常用服务商白名单里。\n确认这是你的服务商, 并把密钥发到这个地址吗?",
+                        "BlockBuddy AI 接口确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                { F<TextBlock>("AiMsg").Text = "已取消, 密钥没有发出"; return; }
+                modelsErr = ValidateAiBaseUrl(baseUrl, true, out normModelsUrl);
+            }
+            if (modelsErr != "") { F<TextBlock>("AiMsg").Text = modelsErr; return; }
+            baseUrl = normModelsUrl;
             if (key == "") { F<TextBlock>("AiMsg").Text = "先填密钥，再点读取模型"; return; }
             F<TextBlock>("AiMsg").Text = "正在读取模型列表…";
             string curModel = F<ComboBox>("CmbAiModel").Text.Trim();
@@ -1878,6 +1818,7 @@ namespace BlockBuddy
                 try
                 {
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/models");
+                    req.AllowAutoRedirect = false; // 禁重定向, 同 TestAi
                     req.Method = "GET"; req.Timeout = 20000;
                     req.Headers["Authorization"] = "Bearer " + key;
                     using (WebResponse resp = req.GetResponse())
@@ -1953,6 +1894,7 @@ namespace BlockBuddy
         string memCat = "players";
         List<MemEntry> memEntries = new List<MemEntry>();
         Dictionary<string, object> memDoc, knowDoc;
+        Dictionary<string, object> memBase, knowBase; // 加载时快照, 写时字段合并基准
         // 卡顿修复缓存: 默认知识只读一次(key集合查HashSet), memory/knowledge按mtime+大小判变化不重读
         Dictionary<string, object> bundledDoc;
         HashSet<string> bundledKeys;
@@ -2015,8 +1957,8 @@ namespace BlockBuddy
         {
             if (MemCacheHit()) return;
             memGen++; memLoading = false; // 作废在途后台加载
-            memDoc = ReadJsonDoc(MemFile()); memStamp = FileStamp(MemFile());
-            knowDoc = ReadJsonDoc(KnowFile()); knowStamp = FileStamp(KnowFile());
+            memDoc = ReadJsonDoc(MemFile()); memStamp = FileStamp(MemFile()); memBase = CloneDoc(memDoc);
+            knowDoc = ReadJsonDoc(KnowFile()); knowStamp = FileStamp(KnowFile()); knowBase = CloneDoc(knowDoc);
             if (bundledDoc == null || bundledStamp != FileStamp(BundledFile()))
                 SetBundled(ReadJsonDoc(BundledFile()), FileStamp(BundledFile()));
         }
@@ -2032,6 +1974,15 @@ namespace BlockBuddy
             }
             catch { return new Dictionary<string, object>(); }
         }
+        Dictionary<string, object> CloneDoc(Dictionary<string, object> doc)
+        {
+            if (doc == null) return null;
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            return js.Deserialize<Dictionary<string, object>>(js.Serialize(doc));
+        }
+        // 统一写入(与 core/memory-store.js 同口径): 写前重读磁盘最新版, 只把相对加载
+        // 快照改动/删除的顶层字段应用上去(机器人/面板期间写的新字段不被冲掉);
+        // 原子写(临时文件+替换), 上一版留 .bak, 首次另留 .bak-memorypage。
         void WriteJsonDoc(string file, Dictionary<string, object> doc)
         {
             try
@@ -2040,11 +1991,33 @@ namespace BlockBuddy
                 if (File.Exists(file) && !File.Exists(bak)) File.Copy(file, bak);
             }
             catch { }
+            Dictionary<string, object> baseDoc = file == MemFile() ? memBase
+                : file == KnowFile() ? knowBase : null;
+            Dictionary<string, object> outDoc = doc;
+            if (baseDoc != null)
+            {
+                JavaScriptSerializer js0 = new JavaScriptSerializer();
+                Dictionary<string, object> current = ReadJsonDoc(file);
+                foreach (KeyValuePair<string, object> kv in doc)
+                {
+                    object bv;
+                    if (!baseDoc.TryGetValue(kv.Key, out bv)
+                        || js0.Serialize(bv) != js0.Serialize(kv.Value))
+                        current[kv.Key] = kv.Value;
+                }
+                List<string> deleted = new List<string>();
+                foreach (string k in baseDoc.Keys) if (!doc.ContainsKey(k)) deleted.Add(k);
+                foreach (string k in deleted) current.Remove(k);
+                outDoc = current;
+            }
             JavaScriptSerializer js = new JavaScriptSerializer();
-            File.WriteAllText(file, js.Serialize(doc), new UTF8Encoding(false));
-            // 自己写的文件内存里就是最新版, 更新指纹免得刷新时重读
-            if (file == MemFile()) memStamp = FileStamp(file);
-            else if (file == KnowFile()) knowStamp = FileStamp(file);
+            string tmpFile = file + ".tmp";
+            File.WriteAllText(tmpFile, js.Serialize(outDoc), new UTF8Encoding(false));
+            if (File.Exists(file)) File.Replace(tmpFile, file, file + ".bak");
+            else File.Move(tmpFile, file);
+            // 自己写的文件内存里就是最新版, 更新指纹与合并基准免得刷新时重读
+            if (file == MemFile()) { memStamp = FileStamp(file); memBase = CloneDoc(outDoc); }
+            else if (file == KnowFile()) { knowStamp = FileStamp(file); knowBase = CloneDoc(outDoc); }
         }
         ArrayList DocArr(Dictionary<string, object> doc, string key)
         {
@@ -2385,7 +2358,7 @@ namespace BlockBuddy
                 {
                     memLoading = false;
                     if (gen != memGen) return; // 已被同步加载/新一轮取代
-                    memDoc = md; knowDoc = kd; memStamp = ms; knowStamp = ks;
+                    memDoc = md; knowDoc = kd; memStamp = ms; knowStamp = ks; memBase = CloneDoc(md); knowBase = CloneDoc(kd);
                     SetBundled(bd, bs);
                     RenderMemory(); // 按当前分类渲染(加载途中切分类也对)
                 }));

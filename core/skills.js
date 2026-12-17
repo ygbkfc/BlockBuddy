@@ -78,28 +78,114 @@ const ESSENTIAL = new Set(['torch', 'soul_torch', 'lantern', 'soul_lantern', 'st
   'crafting_table', 'furnace', 'chest', 'bucket', 'water_bucket', 'lava_bucket'])
 
 // ---------- 自动穿甲纯逻辑: 玩家给/捡到/合成盔甲立刻穿最好的一件, 不躺背包 ----------
+// 情境选甲(2026-12-17 用户要求): mineflayer-armor-manager 2.0.1 源码只有材质排名,
+// 不认附魔/情境, 且 26.4+ViaProxy 未验, 故不引入该依赖, 在自研层加情境评分:
+// 烈焰人/岩浆->火焰保护, 细雪->皮革靴(唯一能站细雪上), 水下->水下呼吸/深海探索者,
+// 摔落->摔落保护靴, 战斗->保护/荆棘。没有对应装备就穿最高防御, 不为情境裸奔;
+// 情境消失后经滞后保持(holdArmorContext)再换回最优甲, 防边界抖动反复换甲。
 const ARMOR_DEST = { helmet: 'head', chestplate: 'torso', leggings: 'legs', boots: 'feet' }
-function armorScore (item) {
+// 附魔读取归一化: 兼容 prismarine-item 各版本形状——旧 NBT enchants=[{name,lvl}],
+// 1.20.5+ 组件 componentMap 'enchantments'.data(经 item.enchants 返回, 可能是
+// {levels:{fire_protection:4}} / {levels:[{id,lvl}]} / {fire_protection:4} / 数组),
+// 以及测试用 plain {enchantments:{...}}。getter 在未知版本会抛错, 必须 try/catch 兜底。
+function enchantLevels (item) {
+  const out = {}
+  if (!item) return out
+  const add = (name, lvl) => {
+    if (typeof name !== 'string') return
+    const key = name.replace(/^minecraft:/, '')
+    const v = Number(lvl)
+    if (key && Number.isFinite(v) && v > 0) out[key] = Math.max(out[key] || 0, v)
+  }
+  const eat = raw => {
+    if (!raw) return
+    if (Array.isArray(raw)) { for (const e of raw) { if (e) add(e.name || e.id, e.lvl != null ? e.lvl : e.level) } return }
+    if (typeof raw === 'object') {
+      if (raw.levels != null) { eat(raw.levels); return }
+      for (const [k, v] of Object.entries(raw)) add(k, (v && typeof v === 'object') ? (v.lvl != null ? v.lvl : v.level) : v)
+    }
+  }
+  try { eat(item.enchants) } catch {}
+  if (!Object.keys(out).length) {
+    try { const c = item.componentMap && item.componentMap.get && item.componentMap.get('enchantments'); if (c) eat(c.data) } catch {}
+  }
+  if (!Object.keys(out).length) eat(item.enchantments)
+  return out
+}
+// 情境判定纯函数: env 由 equipBestArmor 从 bot 采集(实体/方块/维度/生物群系/速度)
+function armorContextFrom (env = {}) {
+  const ctx = { fire: false, fireMild: false, powderSnow: false, snowy: false, water: false, fallRisk: false, combat: false, reasons: [] }
+  const ents = env.entities || []
+  const near = (names, dist) => ents.some(e => e && names.includes(e.name) && (e.distance == null || e.distance <= dist))
+  if (env.inLava || env.onFire) { ctx.fire = true; ctx.reasons.push(env.inLava ? '在岩浆里' : '着火') }
+  if (near(['blaze'], 24)) { ctx.fire = true; ctx.reasons.push('附近有烈焰人') }
+  if (near(['magma_cube'], 16) || near(['ghast'], 32)) { ctx.fire = true; ctx.reasons.push('附近有岩浆怪/恶魂') }
+  if (!ctx.fire && (env.dimension === 'the_nether' || env.dimension === 'minecraft:the_nether' || env.lavaNear || env.fireNear)) {
+    ctx.fireMild = true; ctx.reasons.push(env.lavaNear || env.fireNear ? '附近有岩浆/火' : '在地狱')
+  }
+  if (env.powderSnowNear || env.feetBlock === 'powder_snow' || env.belowBlock === 'powder_snow') { ctx.powderSnow = true; ctx.reasons.push('脚下/附近有细雪') }
+  if (!ctx.powderSnow && env.biome && /snowy|frozen|grove|ice_spikes|jagged_peaks/.test(env.biome)) { ctx.snowy = true; ctx.reasons.push('雪地生物群系:' + env.biome) }
+  if (env.headInWater || env.inWater) { ctx.water = true; ctx.reasons.push('在水里') }
+  if (env.fallRisk || (env.onGround === false && env.vy != null && env.vy < -0.35)) { ctx.fallRisk = true; ctx.reasons.push('正在坠落') }
+  if (env.combat || ents.some(e => e && HOSTILES.has(e.name) && (e.distance == null || e.distance <= 16))) { ctx.combat = true; ctx.reasons.push('附近有敌对怪') }
+  return ctx
+}
+const ARMOR_CTX_KEYS = ['fire', 'fireMild', 'powderSnow', 'snowy', 'water', 'fallRisk', 'combat']
+// 滞后保持: 情境出现立刻生效, 消失后保持 holdMs 才放行换回, 防在边界反复换甲抖动
+function holdArmorContext (state, ctx, now, holdMs = 8000) {
+  const until = { ...((state && state.until) || {}) }
+  const eff = { reasons: [...(ctx.reasons || [])] }
+  for (const k of ARMOR_CTX_KEYS) {
+    if (ctx[k]) until[k] = now + holdMs
+    eff[k] = !!(ctx[k] || (until[k] && until[k] > now))
+  }
+  return { ctx: eff, state: { until } }
+}
+// 情境加分(与基础分同量纲: 相邻材质档差10)。取舍阈值刻意定为:
+// 火焰保护IV可让铁甲压过钻石/下界合金裸甲, 但皮甲火保IV压不过铁裸甲(防御差太大不裸奔式换);
+// 细雪皮革靴无条件优先(只有它能站细雪上), 雪地预穿只压过铁靴不压钻石靴。
+const enchBonus = (table, lvl) => table[Math.min(Math.max(Math.round(lvl || 0), 0), table.length - 1)] || 0
+function armorContextBonus (item, ctx) {
+  if (!item || !item.name || !ctx) return 0
+  const lv = enchantLevels(item)
+  let bonus = 0
+  if (ctx.fire) bonus += enchBonus([0, 3, 8, 15, 24], lv.fire_protection)
+  else if (ctx.fireMild) bonus += enchBonus([0, 2, 4, 7, 11], lv.fire_protection)
+  if (ctx.combat) bonus += enchBonus([0, 2, 5, 9, 14], lv.protection) + Math.min(lv.thorns || 0, 3) * 2
+  if (ctx.water) {
+    bonus += enchBonus([0, 6, 13, 21], lv.respiration) + enchBonus([0, 5, 11, 18], lv.depth_strider)
+    if (lv.aqua_affinity) bonus += 8
+    if (item.name === 'turtle_helmet') bonus += 25 // 海龟壳自带水下呼吸
+  }
+  if (ctx.fallRisk) bonus += enchBonus([0, 4, 9, 15, 22], lv.feather_falling)
+  if (item.name === 'leather_boots') {
+    if (ctx.powderSnow) bonus += 100
+    else if (ctx.snowy) bonus += 35
+  }
+  return bonus
+}
+function armorScore (item, ctx = null) {
   if (!item || !item.name) return -1
   const n = item.name
   if (n === 'elytra') return 15 // 没胸甲才穿鞘翅, 有甲优先防御
-  if (n === 'turtle_helmet') return 22
-  const m = n.match(/^(leather|golden|chainmail|iron|diamond|netherite)_(helmet|chestplate|leggings|boots)$/)
-  if (!m) return -1
-  const tier = { leather: 10, golden: 20, chainmail: 30, iron: 40, diamond: 50, netherite: 60 }[m[1]]
-  const piece = { helmet: 2, chestplate: 5, leggings: 4, boots: 1 }[m[2]]
-  const ench = (item.enchants && item.enchants.length) || 0
+  const lv = enchantLevels(item)
+  const ench = Object.keys(lv).length
   const dur = item.maxDurability ? Math.max(0, (item.maxDurability - (item.durabilityUsed || 0)) / item.maxDurability) : 1
-  return tier + piece + ench * 3 + dur // 同档选耐久高/附魔多的
+  if (n === 'turtle_helmet') return 22 + ench * 3 + dur + armorContextBonus(item, ctx)
+  const m = n.match(/^(leather|golden|copper|chainmail|iron|diamond|netherite)_(helmet|chestplate|leggings|boots)$/)
+  if (!m) return -1
+  const tier = { leather: 10, golden: 20, copper: 25, chainmail: 30, iron: 40, diamond: 50, netherite: 60 }[m[1]]
+  const piece = { helmet: 2, chestplate: 5, leggings: 4, boots: 1 }[m[2]]
+  return tier + piece + ench * 3 + dur + armorContextBonus(item, ctx) // 同档选耐久高/附魔多的, 情境附魔按权重加分
 }
-function armorPlan (items, equipped = {}) {
+function armorPlan (items, equipped = {}, ctx = null) {
   const plan = []
   for (const [kind, dest] of Object.entries(ARMOR_DEST)) {
     const cands = (items || []).filter(i => i && (i.name.endsWith('_' + kind) || (kind === 'chestplate' && i.name === 'elytra')))
-      .sort((a, b) => armorScore(b) - armorScore(a))
+      .sort((a, b) => armorScore(b, ctx) - armorScore(a, ctx))
     if (!cands.length) continue
     const cur = equipped[dest]
-    if (!cur || armorScore(cands[0]) > armorScore(cur) + 0.01) plan.push({ item: cands[0], dest, replace: cur ? cur.name : null })
+    if (!cur || armorScore(cands[0], ctx) > armorScore(cur, ctx) + 0.01) plan.push({ item: cands[0], dest, replace: cur ? cur.name : null })
   }
   const shield = (items || []).find(i => i && i.name === 'shield')
   if (shield && (!equipped['off-hand'] || equipped['off-hand'].name !== 'shield')) {
@@ -377,6 +463,39 @@ function cookBatchDecision (st = {}) {
     return { cook: true, reason: `批量烤肉生肉${raw}熟食${cooked}/${target}` }
   return { cook: false, reason: `生肉${raw}<8先继续打猎攒批量, 不打一只烤一只` }
 }
+// hunt搜索: 候选点绕当前位置生成, 已搜区域(20分钟内)排除, 选离当前位置最近的未搜点,
+// 不按固定圈顺序在锚点两侧来回跳(2026-12-17实证: 饥饿5->2走遍搜索圈0猎物饿死被怪打死)
+function huntSearchCandidates (center = {}) {
+  const out = []
+  for (const r of [24, 48, 72, 96]) {
+    for (let i = 0; i < 8; i++) {
+      const ang = i * Math.PI / 4 + r / 100
+      out.push({ x: center.x + Math.cos(ang) * r, z: center.z + Math.sin(ang) * r })
+    }
+  }
+  return out
+}
+function huntSearchPick (candidates = [], pos = {}, visited = [], now = Date.now()) {
+  const fresh = (visited || []).filter(v => v && now - (v.at || 0) < 1200000)
+  const open = candidates.filter(c => !fresh.some(v => Math.hypot(c.x - v.x, c.z - v.z) < 24))
+  if (!open.length) return null
+  return open.sort((a, b) => Math.hypot(a.x - pos.x, a.z - pos.z) - Math.hypot(b.x - pos.x, b.z - pos.z))[0]
+}
+// 搜索步行分段: 单段最多32格就停下重扫猎物, 不一口气走90格把饥饿耗光还错过途中动物
+function huntStepTarget (pos = {}, target = {}, maxStep = 32) {
+  const dx = target.x - pos.x; const dz = target.z - pos.z
+  const d = Math.hypot(dx, dz)
+  if (!d || d <= maxStep) return { x: target.x, z: target.z, dist: d }
+  return { x: pos.x + dx / d * maxStep, z: pos.z + dz / d * maxStep, dist: d }
+}
+// hunt营地拴绳: 离营地>128格只打朝营地方向的猎物, 不连环追动物越跑越远
+// (2026-12-17实证: 追牛到离营地203格, 夜里被僵尸打死, 熟食13储备全掉)
+function huntPreyAllowed (pos = {}, prey = {}, camp = null, maxDist = 128) {
+  if (!camp || camp.x == null) return true
+  const d = Math.hypot(pos.x - camp.x, pos.z - camp.z)
+  if (d <= maxDist) return true
+  return Math.hypot(prey.x - camp.x, prey.z - camp.z) < d
+}
 function upsertFurnace (mem, rec) {
   if (!Array.isArray(mem.furnaces)) mem.furnaces = []
   mem.furnaces = mem.furnaces.filter(f => !(f.x === rec.x && f.y === rec.y && f.z === rec.z))
@@ -399,30 +518,136 @@ function combatDecision (st = {}) {
   if (hp >= 16 && st.hasSword) return { act: 'fight', count: 1, kinds, reason: `单个${only.name}血${Math.round(hp)}够有剑, 跳劈绕圈打` }
   return { act: 'flee', count: 1, kinds, reason: `单个${only.name}但血${Math.round(hp)}${st.hasSword ? '' : '没剑'}不够, 先撤退回血` }
 }
+
+// 受伤记攻击者 source: entityHurt 本身不带攻击者, 靠挥手(entitySwingArm)时机+距离+击退方向+
+// 伤害量与手持物是否对得上+环境状态(岩浆/溺水/摔落/饥饿/窒息)打分推断; 证据不够标 unknown 不瞎猜冤枉玩家
+function heldKindOf (name) {
+  if (!name) return 'hand'
+  if (/(_sword|trident|mace)$/.test(name)) return 'weapon'
+  if (/(bow|crossbow)$/.test(name)) return 'ranged'
+  if (/(_axe|_pickaxe|_shovel|_hoe)$/.test(name)) return 'tool'
+  return 'item' // 拿方块/食物拍人伤害=空手
+}
+function envHitKind (env = {}, damage) {
+  if (env.inLava) return { kind: 'lava', score: 62, label: '岩浆' }
+  if (env.headSolid) return { kind: 'suffocation', score: 58, label: '窒息' }
+  if (env.headInWater && env.oxygen != null && env.oxygen <= 0) return { kind: 'drown', score: 58, label: '溺水' }
+  if (env.onGround && env.minVy != null && env.minVy < -0.75) return { kind: 'fall', score: 58, label: '摔落' }
+  if (env.onFire) return { kind: 'fire', score: 48, label: '着火' }
+  if (env.food != null && env.food <= 0 && (damage == null || damage <= 1)) return { kind: 'starve', score: 52, label: '饥饿' }
+  return null
+}
+function classifyHitSource (input = {}) {
+  const now = input.now == null ? Date.now() : input.now
+  const damage = input.damage == null ? null : Math.max(0, input.damage)
+  const env = envHitKind(input.env || {}, damage)
+  const scored = (input.candidates || []).map(c => {
+    let score = 0; const why = []
+    const ranged = /skeleton|stray|pillager|blaze|ghast|witch/.test(c.name || '') || heldKindOf(c.heldItem) === 'ranged'
+    const reach = ranged ? 32 : (c.name === 'creeper' ? 7 : 4.8)
+    if (c.dist == null || c.dist > reach) return { c, score: -999, why: ['够不着'] }
+    if (c.swingAgeMs != null && c.swingAgeMs <= 700) { score += 50; why.push('刚挥手') }
+    else if (c.swingAgeMs != null && c.swingAgeMs <= 1500) { score += 20; why.push('近期挥手') }
+    if (c.dist <= 2) score += 25; else if (c.dist <= 3.5) score += 18; else if (c.dist <= 4.8) score += 10
+    if (c.knockAlign != null) {
+      if (c.knockAlign > 0.5) { score += 20; why.push('击退方向对') }
+      else if (c.knockAlign > 0) score += 8
+      else if (c.knockAlign < -0.3) { score -= 30; why.push('击退方向反') }
+    }
+    // 伤害与手持对不上: 空手/拿杂物最多打1-2, 掉4+不可能是他轻拍; 武器打人才掉大血
+    if (c.kind === 'player' && damage != null && damage > 2.5 && ['hand', 'item'].includes(heldKindOf(c.heldItem))) { score -= 75; why.push('空手打不出这伤害') }
+    return { c, score, why }
+  }).filter(s => s.score > -900).sort((a, b) => b.score - a.score)
+  const best = scored[0] || null
+  const second = scored[1] || null
+  const base = { damage, hpBefore: input.hpBefore == null ? null : input.hpBefore,
+    hpAfter: input.hpAfter == null ? null : input.hpAfter, at: now }
+  // 环境强证据且没人刚挥手打中: 摔落/岩浆/溺水时旁边站着玩家也不能冤枉他
+  const freshSwing = best && best.c.swingAgeMs != null && best.c.swingAgeMs <= 700 && best.score >= 65
+  if (env && !freshSwing && (!best || env.score >= best.score)) {
+    return { ...base, type: 'environment', envKind: env.kind, name: env.label, username: null,
+      heldItem: null, heldKind: null, dist: null, confidence: 'high', severity: null,
+      reaction: 'avoid_' + env.kind, reason: `环境伤害:${env.label}` }
+  }
+  if (best && best.score >= 45 && (!second || best.score - second.score >= 15 || best.score >= 75)) {
+    const c = best.c
+    const heldKind = heldKindOf(c.heldItem)
+    let severity = null; let reaction
+    if (c.kind === 'player') {
+      const key = c.username || c.name
+      const recent = (input.recentHits || []).filter(h => h && h.key === key && now - h.at <= 10000)
+      const hits = recent.length + 1
+      const windowDamage = recent.reduce((s, h) => s + (h.damage || 0), 0) + (damage || 0)
+      const heavy = heldKind === 'weapon' || heldKind === 'ranged' ||
+        (heldKind === 'tool' && (damage == null || damage >= 3)) ||
+        (damage != null && damage >= 4) || hits >= 3 || windowDamage >= 6
+      severity = heavy ? 'heavy' : 'light'
+      reaction = heavy ? 'retreat_ask' : 'tease_reply'
+      return { ...base, type: 'player', name: c.name || 'player', username: key,
+        heldItem: c.heldItem || null, heldKind, dist: c.dist, hits, windowDamage,
+        confidence: best.score >= 65 ? 'high' : 'medium', severity, reaction,
+        reason: `玩家${key}${heldKind === 'hand' || heldKind === 'item' ? '空手' : '拿' + c.heldItem}${heavy ? '重打' : '轻拍'}(${best.why.join('/') || '距离近'})` }
+    }
+    return { ...base, type: 'mob', name: c.name, username: null, heldItem: c.heldItem || null,
+      heldKind, dist: c.dist, confidence: best.score >= 65 ? 'high' : 'medium', severity: null,
+      reaction: 'combat_or_flee', reason: `怪${c.name}打的(${best.why.join('/') || '距离近'})` }
+  }
+  return { ...base, type: 'unknown', name: null, username: null, heldItem: null, heldKind: null,
+    dist: best ? best.c.dist : null, confidence: 'low', severity: null, reaction: 'watch',
+    reason: best ? `证据不够(最近${best.c.username || best.c.name}${best.c.dist == null ? '' : Math.round(best.c.dist) + '格'}分${best.score}), 不瞎猜` : '附近没够得着的攻击者, 不瞎猜' }
+}
+function attackerText (a) {
+  if (!a) return '无'
+  const who = a.type === 'player' ? `玩家${a.username}${a.severity === 'heavy' ? '重打' : '轻拍'}`
+    : a.type === 'mob' ? `怪${a.name}` : a.type === 'environment' ? `环境${a.name}` : '不明'
+  return `${who}${a.heldItem ? '/' + a.heldItem : a.type === 'player' ? '/空手' : ''} 伤害${a.damage == null ? '?' : Math.round(a.damage * 10) / 10}${a.dist == null ? '' : ' 距' + Math.round(a.dist * 10) / 10 + '格'}`
+}
 // 死亡复盘: 按死前快照分类死因, 生成具体教训(不是模板句), 重复合并计数
 function classifyDeath (snap = {}) {
+  // 先看最近攻击者 source(受伤时记的): 分清怪杀/玩家重打/残血被轻拍/环境, 不拿"附近有怪"冒充死因
+  const atk = snap.attacker
+  const atkAge = snap.attackerAgeMs != null ? snap.attackerAgeMs
+    : (atk && atk.at != null && snap.at != null ? snap.at - atk.at : (atk ? 0 : null))
+  if (atk && atkAge != null && atkAge <= 8000) {
+    if (atk.type === 'player') {
+      const light = atk.severity === 'light' || (atk.severity == null && ['hand', 'item'].includes(atk.heldKind || heldKindOf(atk.heldItem)) && (atk.damage == null || atk.damage <= 2))
+      // 轻拍致死=当时残血: 不记成怪杀、不对该玩家记仇, 教训是残血先回血
+      if (light) return { cause: 'player_tap_lowhp', label: `残血时被玩家${atk.username || ''}轻拍致死`, noGrudge: true }
+      return { cause: 'player', label: `被玩家${atk.username || ''}${atk.heldItem ? '拿' + atk.heldItem : ''}打死` }
+    }
+    if (atk.type === 'mob') return { cause: 'mob', label: '被' + (atk.name || '怪') + '打死' }
+    if (atk.type === 'environment') {
+      const m = { lava: ['lava', '岩浆'], fall: ['fall', '摔死'], drown: ['drown', '溺水'],
+        suffocation: ['suffocation', '窒息'], starve: ['starve', '饿死'], fire: ['fire', '烧死'] }[atk.envKind]
+      if (m) return { cause: m[0], label: m[1] }
+    }
+  }
   if (snap.headSolid) return { cause: 'suffocation', label: '窒息' }
   if (snap.inLava || snap.lavaNear) return { cause: 'lava', label: '岩浆' }
+  if (snap.inWater && snap.oxygen != null && snap.oxygen <= 0) return { cause: 'drown', label: '溺水' }
+  if ((snap.vy != null && snap.vy < -0.8) || (snap.minVy != null && snap.minVy < -0.75)) return { cause: 'fall', label: '摔死' }
   if ((snap.food != null && snap.food <= 1) || (snap.food != null && snap.food <= 3 && !snap.hasFood)) return { cause: 'starve', label: '饿死' }
-  if (snap.vy != null && snap.vy < -0.8) return { cause: 'fall', label: '摔死' }
   if (snap.hostile) return { cause: 'mob', label: '被' + snap.hostile + '打死' }
   if (snap.inWater) return { cause: 'drown', label: '溺水' }
   return { cause: 'unknown', label: '死因不明' }
 }
 function deathLesson (snap = {}) {
-  const { cause, label } = classifyDeath(snap)
+  const { cause, label, noGrudge } = classifyDeath(snap)
   const where = snap.pos ? `${Math.round(snap.pos.x)},${Math.round(snap.pos.y)},${Math.round(snap.pos.z)}` : '未知位置'
-  const ctx = `血${snap.hp == null ? '?' : Math.round(snap.hp)} 饥饿${snap.food == null ? '?' : snap.food} 装备[${snap.gear || '无'}] 食物${snap.cooked || 0} 在${where}${snap.skill ? ' 当时技能' + snap.skill : ''}`
+  const ctx = `血${snap.hp == null ? '?' : Math.round(snap.hp)} 饥饿${snap.food == null ? '?' : snap.food} 装备[${snap.gear || '无'}] 食物${snap.cooked || 0}${snap.attacker ? ' 攻击者[' + attackerText(snap.attacker) + ']' : ''} 在${where}${snap.skill ? ' 当时技能' + snap.skill : ''}`
   const avoid = {
     suffocation: '下次挖方块/垫柱前先看头顶, 头顶有实心方块立刻挖开或侧移, 不把自己埋住',
     lava: '下次见岩浆绕开8格, 挖矿先听岩浆声探路, 带水桶, 不在岩浆边打架赶路',
     starve: '下次饥饿<=12没食物立刻采食打猎中断一切, 身上熟食常备16, 不等饿到走不动',
     fall: '下次跳前先判定落点高度和摔伤, 预计摔伤>=血量-2不跳绕路, 高处潜行, 带水落地',
-    mob: `下次见${snap.hostile || '怪'}先判定装备血量: 没石剑或血<16或多怪立刻逃到安全距离吃东西回血, 不硬打`,
+    mob: `下次见${(snap.attacker && snap.attacker.name) || snap.hostile || '怪'}先判定装备血量: 没石剑或血<16或多怪立刻逃到安全距离吃东西回血, 不硬打`,
+    player: '下次玩家拿武器/连续重打立刻撤退拉开距离并聊天问原因, 不主动攻击玩家, 血低先吃东西回血',
+    player_tap_lowhp: '下次残血先回血: 血<=6立刻吃熟食顶到18+再干活, 残血时离玩家远一点, 不记仇轻拍的玩家',
+    fire: '下次着火立刻找水/原地等火灭先回血, 不带火赶路打架',
     drown: '下次下水先看氧气和上岸点, 血低不下水, 游泳靠岸边',
     unknown: '下次血低先撤安全处吃东西回血, 夜里回营地, 不明危险不硬冲'
   }[cause]
-  return { cause, label, key: cause + ':' + (snap.hostile || ''), text: `${label}(${ctx})。${avoid}。`, count: 1, at: new Date().toISOString(), snap }
+  return { cause, label, noGrudge: !!noGrudge, key: cause === 'player_tap_lowhp' ? cause : cause + ':' + ((snap.attacker && (snap.attacker.username || snap.attacker.name)) || snap.hostile || ''), text: `${label}(${ctx})。${avoid}。`, count: 1, at: new Date().toISOString(), snap }
 }
 function mergeLesson (lessons, entry) {
   const list = Array.isArray(lessons) ? lessons : []
@@ -515,6 +740,26 @@ function cleanChatText (text) {
     .replace(/^"+|"+$/g, '').replace(/\s+/g, ' ').trim()
   return s.slice(0, 180)
 }
+// 说话触发源治理: 同类需求10分钟只说一次, 没人时的尝试也记冷却且静默(不刷日志)。
+// 玩家提问的回复不走这里, 不会被改哑。
+function chatCategory (text) {
+  const t = String(text || '')
+  if (/被挡住|不能挖|帮我开一下/.test(t)) return 'blocked'
+  if (/羊毛/.test(t)) return 'wool'
+  if (/饿|找吃|食物|吃的/.test(t)) return 'food'
+  if (/天黑|睡觉|睡一觉|跳夜|放床/.test(t)) return 'sleep'
+  if (/生存学习|保命第一|自己生存|先发育/.test(t)) return 'survival'
+  return 'exact:' + t.replace(/[\s，。！？!?、,.…~～]/g, '')
+}
+function chatGate (sentAt, text, opts = {}) {
+  const now = opts.now != null ? opts.now : Date.now()
+  const cooldownMs = opts.cooldownMs != null ? opts.cooldownMs : 600000
+  const keys = ['cat:' + chatCategory(text)]
+  if (opts.key) keys.push('key:' + opts.key)
+  if (keys.some(k => now - (sentAt.get(k) || 0) < cooldownMs)) return false
+  keys.forEach(k => sentAt.set(k, now)) // 先记账: 没人/被拦的尝试同样进冷却, 不反复生成
+  return !!opts.hasPlayers
+}
 // 营地闭环: 已有营地不是摆设, 黄昏/夜里在可达范围先回营地存箱睡觉, 不在野外打猎漂移/野床覆盖重生点
 function campClosureDecision (st = {}) {
   if (!st.hasCamp || (st.packedForTravel && (st.cooked == null || st.cooked >= 16))) return null // 死亡掉光后packed残留不拦回营地
@@ -558,6 +803,7 @@ function developPlan (st = {}) {
   const cobble = inv.cobblestone || 0
   const stage = tier('pickaxe') >= 3 ? 'iron' : tier('pickaxe') >= 2 ? 'stone' : 'wood'
   const stoneKitReady = tier('pickaxe') >= 2 && tier('axe') >= 2 && tier('sword') >= 2 && tier('shovel') >= 2
+  const coreKitReady = tier('pickaxe') >= 2 && tier('sword') >= 2 // 石镐+石剑就能安全打猎, 石斧石锹熔炉缺件不挡食物(08:45饥饿11->9卡collect_stone教训)
   // 0 紧急食物最高优先: 饥饿<=6立刻吃任何食物(含生肉应急), 没食物立刻打猎采食, 中断一切其他事
   if (food <= 6 && foodItems) return { action: 'eat', stage, reason: `饥饿${food}紧急, 立刻吃任何食物(含生肉应急)保命` }
   if (food <= 6 && !foodItems) return { action: 'hunt', stage, reason: `饥饿${food}紧急没食物, 立刻打猎采食(附近有羊先打羊), 中断一切` }
@@ -579,7 +825,7 @@ function developPlan (st = {}) {
   if (hp <= 8 && edibleNow && !st.hostileNear) return { action: 'eat', stage, reason: `血量${Math.round(hp)}残血, 安全时抓紧吃东西回血(饱和度顶满), 不干等` }
   if (hp <= 12 && food >= 18 && !st.hostileNear) return { action: 'hide', stage, reason: `血量${Math.round(hp)}残血饥饿${food}能回血, 边干活边回血到16+, 饥饿满不吃不傻站` }
   if (hp <= 8 && !foodItems && (st.isNight || st.hostileNear)) return { action: 'hide', stage, reason: `血量${Math.round(hp)}残血没食物且夜里/怪近, 先躲安全处等天亮/怪散再采食, 不残血打猎送死(监测教训)` }
-  if (hp <= 12 && !edibleNow && !st.hostileNear && (stoneKitReady || food <= 9)) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}残血没食物, 优先采食打猎补食物回血, 不打怪` } // 没石套且饥饿>8先做工具, 空手远猎只耗血耗饥饿
+  if (hp <= 12 && !edibleNow && !st.hostileNear && (coreKitReady || food <= 9)) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}残血没食物, 优先采食打猎补食物回血, 不打怪` } // 没核心件且饥饿>8先做工具, 空手远猎只耗血耗饥饿
   if (hp <= 8 && edibleNow) return { action: 'eat', stage, reason: `血量${Math.round(hp)}低, 先吃东西回血, 不打怪不下探` }
   // 地下低血夜里也不 hide 原地等怪: 先 escape_up 往地面逃, 边挖边拉开距离
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16) {
@@ -589,7 +835,7 @@ function developPlan (st = {}) {
   if (hp <= 8 && food >= 18) return { action: 'hide', stage, reason: `血量${Math.round(hp)}低但饥饿${food}能自然回血, 边干活边回血不打猎送死, 饥饿满不吃` }
   if (hp <= 8) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}低且饥饿${food}不能回血, 白天安全采摘/打猎补食物, 不原地躲到饿死` }
   if (food <= 10 && edibleNow) return { action: 'eat', stage, reason: `饥饿${food}, 先吃东西` }
-  if (food <= 12 && !foodItems && (stoneKitReady || food <= 9)) return { action: 'hunt', stage, reason: `饥饿${food}没食物, 先采食打猎防饿死(石套后补, 饿死教训)` } // 饥饿9-12没石套先砍树挖石做工具再猎, 不空手跑72格搜索圈
+  if (food <= 12 && !foodItems && (coreKitReady || food <= 9)) return { action: 'hunt', stage, reason: `饥饿${food}没食物, 核心件齐先采食打猎防饿死(石斧石锹熔炉后补, 饿死教训)` } // 饥饿9-12没核心件先砍树挖石做工具再猎, 不空手跑72格搜索圈
   // 地下储备不够先回地面, 优先级高于打猎/睡觉(洞里打猎只会饿死)
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16) {
     return { action: 'escape_up', stage, reason: `在地下 y=${Math.round(st.y)} 且装备/储备不够, 先楼梯挖回地面找吃的和羊毛, 不在洞里乱挖` }
@@ -1067,6 +1313,71 @@ function sprintDecision (st = {}) {
   if (dist < 6) return { sprint: false, reason: '短距离走过去' }
   return { sprint: true, reason: '长距离疾跑' }
 }
+// ---------- 防跳崖纯逻辑: 落点生死判断 + 寻路配置(全技能共用一个工厂, 不许自建宽松 movements) ----------
+// 落点危险方块: 岩浆/火致命, 仙人掌/岩浆块/营火/凋零玫瑰持续掉血, 主动跳一律不落
+const LANDING_HAZARDS = new Set(['lava', 'fire', 'soul_fire', 'cactus', 'magma_block',
+  'campfire', 'soul_campfire', 'wither_rose', 'sweet_berry_bush'])
+const FALL_SOFT = new Set(['water', 'cobweb', 'slime_block', 'powder_snow']) // 落上免摔伤
+function fallDamageFor (heightDiff, landing) {
+  const h = Math.max(0, Number(heightDiff) || 0)
+  if (FALL_SOFT.has(landing)) return 0
+  if (landing === 'hay_block') return Math.floor(Math.max(0, h - 3) * 0.2) // 干草块减80%摔伤
+  return Math.max(0, Math.ceil(h - 3)) // 原版摔伤=(下落高度-3), 保守向上取整
+}
+// 主动跳跃/下坠前生死判断: heightDiff=脚下到落点顶面的下落格数, landing=落点方块名(null=无落点/虚空/未加载)
+// opts.maxHeightDiff 主动下坠硬上限(默认血<12只许3格/正常4格, 超了绕路不跳, 哪怕摔不死也不盲跳悬崖)
+// opts.reserve 摔完至少留几血(默认2); 残血(hp<=8)主动掉血一律不跳
+function fallVerdict (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const landing = st.landing || null
+  const h = st.heightDiff
+  if (h == null || !isFinite(h) || !landing) return { ok: false, damage: 99, reason: '无落点/虚空/未加载, 不跳' }
+  if (LANDING_HAZARDS.has(landing)) return { ok: false, damage: 99, reason: `落点是${landing}危险方块, 不跳` }
+  const waterDepth = st.waterDepth || 0
+  if (landing === 'water' && waterDepth < 2 && h > 10)
+    return { ok: false, damage: 99, reason: `浅水${waterDepth}格接不住${h}格高坠(落点偏差就摔死), 不跳` }
+  const cap = st.maxHeightDiff != null ? st.maxHeightDiff : (hp < 12 ? 3 : 4)
+  if (h > cap) return { ok: false, damage: fallDamageFor(h, landing), reason: `下落${h}格超主动上限${cap}格(血${Math.round(hp)}), 绕路不跳崖` }
+  const damage = fallDamageFor(h, landing)
+  const reserve = st.reserve == null ? 2 : st.reserve
+  if (damage > 0 && hp <= 8) return { ok: false, damage, reason: `残血${Math.round(hp)}不主动掉血(预计摔伤${damage}), 绕路` }
+  if (damage >= hp - reserve) return { ok: false, damage, reason: `预计摔伤${damage}血${Math.round(hp)}留不够${reserve}血余量, 不跳` }
+  return { ok: true, damage, reason: damage ? `下落${h}格预计摔伤${damage}血够` : `下落${h}格无摔伤` }
+}
+// 寻路 movements 统一配置: infiniteLiquidDropdownDistance=false 是关键(库默认true=为落水无限下坠跳崖)
+// maxDropDown 血低(<12)/保命场景(safe)只许掉1格, 正常最多2格(掉2格无摔伤且能下台阶地形, 再多就是盲跳坑)
+function movementsConfig (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  return {
+    allowSprinting: true,
+    allowParkour: false, // 禁跑酷跳崖: 跳跃只走台阶/浅沟落点检查
+    allow1by1towers: true,
+    canOpenDoors: true,
+    canDig: !!st.allowDig, // 默认禁挖, 只有脱困/回地面才开
+    digCost: st.digCost == null ? 10 : st.digCost,
+    placeCost: st.digCost == null ? 10 : st.digCost,
+    maxDropDown: (st.safe || hp < 12) ? 1 : 2,
+    infiniteLiquidDropdownDistance: false, // 不许为落水无限下坠
+    dontCreateFlow: true,
+    liquidCost: 3 // 游泳路径加价: 优先绕岸/搭桥, 不轻易下水(溺水/被冲走)
+  }
+}
+// 扫描某列落点: nameAt(x,y,z)->方块名|null(未加载), solidAt(x,y,z)->是否实心; 从脚层 y 往下找第一个落点
+// 返回 {found, heightDiff, landing, waterDepth}; 扫不到/未加载 found=false 按无落点处理
+function scanLanding (nameAt, solidAt, x, y, z, maxScan = 24) {
+  for (let dy = 1; dy <= maxScan; dy++) {
+    const name = nameAt(x, y - dy, z)
+    if (name == null) return { found: false, heightDiff: null, landing: null, waterDepth: 0 }
+    if (name === 'water') {
+      let depth = 1
+      while (depth < 8 && nameAt(x, y - dy - depth, z) === 'water') depth++
+      return { found: true, heightDiff: dy - 1, landing: 'water', waterDepth: depth }
+    }
+    if (LANDING_HAZARDS.has(name) || FALL_SOFT.has(name) || solidAt(x, y - dy, z))
+      return { found: true, heightDiff: dy - 1, landing: name, waterDepth: 0 }
+  }
+  return { found: false, heightDiff: null, landing: null, waterDepth: 0 }
+}
 // 跟随偏移: 每段跟随抽一个站位(距离2.3~3.4格、侧偏角±0.9rad), 不贴脸不站正后方一条线
 function followOffset (seed = 0) {
   let s = (Math.floor(Math.abs(seed)) % 2147483647) || 1
@@ -1154,14 +1465,8 @@ function attach (bot, opts = {}) {
     try {
       const { Movements } = require('mineflayer-pathfinder')
       const mv = new Movements(bot)
-      mv.allowSprinting = true
-      mv.allowParkour = false // 禁跑酷跳崖: 跳跃只走 stepUp 台阶/浅沟落点检查, 寻路不盲跳悬崖
-      mv.allow1by1towers = true
-      mv.canOpenDoors = true
-      mv.canDig = !!allowDig // 寻路默认禁挖(无意义乱挖根源); 只有脱困第3级/回地面才开
-      mv.digCost = digCost
-      mv.placeCost = digCost
-      mv.maxDropDown = safe ? 1 : (bot.health < 12 ? 1 : 2) // 防掉洞: 最多掉2格, 血低/逃跑只掉1格 // 追猎逃跑限下落绕坑, 血低更严
+      // 全技能共用 movementsConfig: 禁跑酷、禁落水无限下坠、maxDropDown 血低1/正常2
+      Object.assign(mv, movementsConfig({ hp: bot.health, safe, allowDig, digCost }))
       try { mv.scaffoldingBlocks = ['dirt', 'cobblestone', 'stone', 'netherrack', 'gravel', 'sand', 'oak_planks', 'birch_planks', 'spruce_planks', 'dark_oak_planks'].map(n => bot.registry.itemsByName[n] && bot.registry.itemsByName[n].id).filter(Boolean) } catch {}
       try { for (const n of ['chest','ender_chest','barrel','crafting_table','furnace','blast_furnace','smoker','bed','white_bed','oak_door','spruce_door','iron_door','glass','oak_planks','spruce_planks','birch_planks','stone_bricks','bricks','bookshelf','anvil','enchanting_table','brewing_stand','hopper','dispenser','dropper','piston','farmland','oak_fence','oak_stairs','oak_slab','white_wool','lantern','torch']) { const b = bot.registry.blocksByName[n]; if (b && mv.blocksCantBreak) mv.blocksCantBreak.add(b.id) } } catch {}
       if (protectedZone()) mv.canDig = false
@@ -1177,6 +1482,23 @@ function attach (bot, opts = {}) {
     } catch {}
   }
   applyMovements()
+  // 血量中途掉到<12立刻收紧下落(直接改字段不重置路径, 同疾跑开关做法); 恢复靠下次 applyMovements
+  function tightenMovementsForHealth () {
+    if (!currentMovements) return
+    if (currentMovements.infiniteLiquidDropdownDistance) currentMovements.infiniteLiquidDropdownDistance = false
+    if (currentMovements.allowParkour) currentMovements.allowParkour = false
+    if (bot.health < 12 && currentMovements.maxDropDown > 1) {
+      currentMovements.maxDropDown = 1
+      log(`[防跳崖] 血量${Math.round(bot.health)}<12, 寻路下落收紧到1格`)
+    }
+  }
+  // 某列落点生死判断(主动跳跃/侧移/逃跑方向共用): cell=目标列脚层坐标
+  function landingVerdictAt (cell, opts = {}) {
+    const nameAt = (x, y, z) => { const b = bot.blockAt(new Vec3(x, y, z)); return b ? b.name : null }
+    const solidAt = (x, y, z) => { const b = bot.blockAt(new Vec3(x, y, z)); return !!(b && b.boundingBox === 'block') }
+    const scan = scanLanding(nameAt, solidAt, Math.floor(cell.x), Math.floor(cell.y), Math.floor(cell.z), opts.maxScan || 24)
+    return { ...scan, verdict: fallVerdict({ heightDiff: scan.heightDiff, hp: bot.health, landing: scan.landing, waterDepth: scan.waterDepth, maxHeightDiff: opts.maxHeightDiff }) }
+  }
   // 寻路器算不出路会发 path_update status=noPath, 收到立刻重规划, 不等卡住超时
   let lastPath = { status: null, at: 0 }
   try { bot.on('path_update', r => { lastPath = { status: r.status, at: Date.now() } }) } catch {}
@@ -1201,13 +1523,14 @@ function attach (bot, opts = {}) {
       const kindText = Object.entries(kinds).map(([k, v]) => `${k}x${v}`).join(',') || '无'
       const nearest = hs.length ? Math.min(...hs.map(e => e.position.distanceTo(pos()))).toFixed(1) : '-'
       const plan = currentPlan ? ` 计划=${currentPlan.action}${currentPlan.item ? '/' + currentPlan.item : ''} 原因=${currentPlan.reason}` : ''
-      log(`[行为] ${phase} 动作=${action} 位置=${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 血=${Math.round(bot.health)} 饥饿=${bot.food} 怪=${hs.length}(${kindText}) 最近怪=${nearest}格${plan}${detail ? ' 结果=' + detail : ''}`)
+      log(`[行为] ${phase} 动作=${action} 位置=${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 血=${Math.round(bot.health)} 饥饿=${bot.food} 怪=${hs.length}(${kindText}) 最近怪=${nearest}格 攻击者=${lastAttacker && Date.now() - lastAttacker.at < 60000 ? attackerText(lastAttacker) : '无'}${plan}${detail ? ' 结果=' + detail : ''}`)
     } catch {}
   }
   let recordingRoute = null // {name, waypoints:[], lastAt, lastPos, lastDimension}
   let generation = 0 // 新技能顶掉旧技能, 旧的自动退出
   let lastDeathAt = 0
   let lastSnap = null
+  let lastAttacker = null // 最近攻击者 source(受伤时推断记录), 供反射/死亡复盘/状态决策
   try {
     setInterval(() => {
       try {
@@ -1234,7 +1557,7 @@ function attach (bot, opts = {}) {
     bot.on('death', () => {
       // 死亡复盘: 记录死因/血饥饿/装备/位置, 生成具体教训合并计数, 决策注入
       try {
-        const entry = deathLesson(lastSnap || { hp: 0, food: bot.food, pos: bot.entity ? bot.entity.position : null })
+        const entry = deathLesson({ ...(lastSnap || { hp: 0, food: bot.food, pos: bot.entity ? bot.entity.position : null }), attacker: lastAttacker, attackerAgeMs: lastAttacker ? Date.now() - lastAttacker.at : null, at: Date.now() })
         const mem = loadMemory()
         mem.lessons = mergeLesson(mem.lessons, entry)
         mem.lastDeath = entry
@@ -1255,13 +1578,21 @@ function attach (bot, opts = {}) {
   } catch {}
 
 
-  // 捡到/玩家给装备立刻穿 + 每3秒自查(合成/箱子取出/交易都覆盖), 不等AI决策
+  // 捡到/玩家给装备立刻穿 + 每秒情境自查(烈焰人/细雪/水下/战斗出现就换对应甲,
+  // 合成/箱子取出/交易也覆盖), 不等AI决策; 坠落不等自查, physicsTick 立刻触发换摔落保护靴
   try {
     let armorTimer = null
     const queueArmor = why => { if (armorTimer) return; armorTimer = setTimeout(() => { armorTimer = null; equipBestArmor(why) }, 600); if (armorTimer.unref) armorTimer.unref() }
     bot.on('playerCollect', (collector, collected) => { if (collector && bot.entity && collector.id === bot.entity.id) queueArmor('捡到装备') })
     if (bot.inventory && bot.inventory.on) bot.inventory.on('updateSlot', () => queueArmor('背包变化'))
-    setInterval(() => equipBestArmor('定时自查'), 3000).unref?.()
+    let lastFallArmorAt = 0
+    bot.on('physicsTick', () => {
+      const e = bot.entity
+      if (e && e.onGround === false && e.velocity && e.velocity.y < -0.5 && Date.now() - lastFallArmorAt > 1000) {
+        lastFallArmorAt = Date.now(); equipBestArmor('坠落换靴')
+      }
+    })
+    setInterval(() => equipBestArmor('定时自查'), 1000).unref?.()
   } catch {}
   const pos = () => bot.entity ? bot.entity.position : new Vec3(0, 0, 0)
   const goals = () => require('mineflayer-pathfinder').goals
@@ -1273,7 +1604,8 @@ function attach (bot, opts = {}) {
   }
 
   // ---------- 箱子记忆: 优先核心 bot.js 的 getMemory/saveMemory 回调(它持有 memory 对象, 防互相覆盖);
-  // 无回调时读写 process.cwd()/memory.json, 保留其他字段 ----------
+  // 无回调时走 core/memory-store.js 统一写入通道(原子写+.bak+字段合并, 与面板/WPF 同口径),
+  // 不再裸 writeFileSync 整文档覆盖(会冲掉面板/WPF 期间写的新字段, 崩溃还可能写坏文件) ----------
   function memoryFile () {
     const path = require('path')
     return opts.memoryPath || opts.memoryFile || path.join(process.cwd(), 'memory.json')
@@ -1293,21 +1625,22 @@ function attach (bot, opts = {}) {
       return sanitizeLessons((m && typeof m === 'object') ? m : {})
     }
     try {
-      const fs = require('fs')
-      const file = memoryFile()
-      if (fs.existsSync(file)) {
-        const m = JSON.parse(fs.readFileSync(file, 'utf8'))
-        if (m && typeof m === 'object') return sanitizeLessons(m)
-      }
+      const m = memFileStore().load() // 损坏自动退 .bak, 加载快照作合并基准
+      if (m && typeof m === 'object') return sanitizeLessons(m)
     } catch {}
     return {}
   }
+  let _memFileStore = null
+  function memFileStore () {
+    if (!_memFileStore) {
+      _memFileStore = require('./memory-store').createMemoryFileStore(memoryFile(),
+        msg => log('[memory] ' + msg))
+    }
+    return _memFileStore
+  }
   function saveMemory (mem) {
     if (typeof opts.saveMemory === 'function') return opts.saveMemory(mem)
-    const fs = require('fs'); const path = require('path')
-    const file = memoryFile()
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, JSON.stringify(mem, null, 2))
+    return memFileStore().save(mem) // 字段合并: 只应用相对加载快照改动的字段
   }
   function updateChestMemory (chestPos, itemsMap, note, category) {
     const mem = loadMemory()
@@ -1363,7 +1696,8 @@ function attach (bot, opts = {}) {
       queuedSkill: queued ? { name: queued.name, args: queued.args } : null,
       lastMode: (typeof lastMode !== 'undefined' && lastMode)
         ? { mode: lastMode.mode, preempt: lastMode.preempt, reason: lastMode.reason } : null,
-      currentPlan
+      currentPlan,
+      lastAttacker: lastAttacker ? { ...lastAttacker, ageMs: Date.now() - lastAttacker.at } : null
     }
   }
   const xyz = v => ({ x: Math.round(v.x), y: Math.round(v.y), z: Math.round(v.z) })
@@ -1390,14 +1724,13 @@ function attach (bot, opts = {}) {
         return true
       }
       if (!solid(feetBlk) && !solid(belowBlk)) {
-        // 深坑/峡谷绝不盲跳(正式服掉 y36 连死两次根因): 只有浅沟(深<=2)且 2-3 格外有落点才跳
-        let depth = 0
-        for (let dy = 1; dy <= 12; dy++) { const b = bot.blockAt(front.offset(0, -dy, 0)); if (b && b.name === 'lava') { depth = 99; break } if (solid(b) || (b && b.name === 'water')) break; depth = dy }
+        // 深坑/峡谷绝不盲跳(正式服掉 y36 连死两次根因): 沟底与对岸落点都过生死判断才跳
         const ux = dx / len, uz = dz / len
-        const landing = [2, 3].some(d => { const c = p.offset(ux * d, -1, uz * d).floored(); const b = bot.blockAt(c); const above = bot.blockAt(c.offset(0, 1, 0)); return solid(b) && !solid(above) })
-        const fallDmg = Math.max(0, depth - 3) // 摔落伤害=(高度-3)x1, 血不够有摔死风险不跳
-        if (depth > 2 || !landing || fallDmg >= bot.health - 2) {
-          log(`[step] 前方深坑${depth}+格/预计摔伤${fallDmg}血${Math.round(bot.health)}或无落点, 不盲跳, 退开重规划绕路`)
+        const ditch = landingVerdictAt(front, { maxHeightDiff: 2 }) // 沟底: 深>2/岩浆/仙人掌都不跳
+        const far = [2, 3].map(d => landingVerdictAt(p.offset(ux * d, 0, uz * d).floored(), { maxHeightDiff: 2 }))
+          .find(r => r.verdict.ok && r.heightDiff <= 1) // 对岸落点不低于脚下1格
+        if (!ditch.verdict.ok || !far) {
+          log(`[step] 前方沟落点不安全(${ditch.verdict.reason}${far ? '' : '/对岸无安全落点'})血${Math.round(bot.health)}, 不盲跳, 退开重规划绕路`)
           try { bot.pathfinder.setGoal(null) } catch {}
           bot.clearControlStates(); bot.setControlState('sneak', true); bot.setControlState('back', true)
           await sleep(600); bot.clearControlStates()
@@ -1417,17 +1750,22 @@ function attach (bot, opts = {}) {
     } catch {}
     return false
   }
-  async function gotoNear (x, y, z, range, gen, timeoutMs = 120000) {
-    const { GoalNear } = goals()
+  async function gotoNear (x, y, z, range, gen, timeoutMs = 120000, opts = {}) {
+    const { GoalNear, GoalNearXZ } = goals()
+    const xz = !!opts.xz // 只定水平坐标: 搜索点/营地/死亡点地形高差大, 固定Y会算不出路反复脱困(2026-12-17饿死实证)
     const target = new Vec3(x, y, z)
+    const distTo = () => xz ? Math.hypot(pos().x - x, pos().z - z) : pos().distanceTo(target)
+    const setGoal = () => bot.pathfinder.setGoal(xz ? new GoalNearXZ(x, z, range) : new GoalNear(x, y, z, range))
     let escapes = 0
     try {
-      bot.pathfinder.setGoal(new GoalNear(x, y, z, range))
+      setGoal()
       const t0 = Date.now(); let goalAt = Date.now()
       let lastPos = pos().clone(); let lastMoveAt = Date.now()
-      let bestDist = pos().distanceTo(target); let lastProgressAt = Date.now()
+      let bestDist = distTo(); let lastProgressAt = Date.now()
       while (gen === generation) {
-        const d = pos().distanceTo(target)
+        if (opts.shouldStop && opts.shouldStop()) { bot.pathfinder.setGoal(null); return { ok: false, interrupted: true, detail: '途中发现目标, 中断寻路' } }
+        const d = distTo()
+        tightenMovementsForHealth() // 途中掉血立刻收紧下落, 不等下个技能
         // 拟人运动: 疾跑延迟+到点减速(改movements字段不重置路径); flee/fight保命不延迟
         setSprintAllowed(sprintDecision({ dist: d - range, movingMs: Date.now() - goalAt,
           food: bot.food, urgent: !!(current && ['flee', 'fight'].includes(current.name)) }).sprint)
@@ -1455,9 +1793,9 @@ function attach (bot, opts = {}) {
           else if (escapes === 2) await escapeOnce()
           else applyMovements(1, false, true) // 第3级脱困: 才允许寻路挖穿开路
           if (gen !== generation) break
-          bot.pathfinder.setGoal(new GoalNear(x, y, z, range)) // 换路重算
+          setGoal() // 换路重算
           goalAt = Date.now(); lastPos = pos().clone(); lastMoveAt = Date.now(); lastProgressAt = Date.now()
-          bestDist = pos().distanceTo(target)
+          bestDist = distTo()
         }
         await sleep(200)
       }
@@ -1467,6 +1805,9 @@ function attach (bot, opts = {}) {
       if (escapes >= 3) applyMovements() // 恢复默认优先绕路
     }
   }
+  async function gotoNearXZ (x, z, range, gen, timeoutMs = 60000, opts = {}) {
+    return gotoNear(x, pos().y, z, range, gen, timeoutMs, { ...opts, xz: true })
+  }
   async function hopAside () {
     // 脱困侧移先查落点: 方向2格内下落>2格是悬崖, 绝不往那边跳
     const yaw = bot.entity.yaw
@@ -1474,9 +1815,11 @@ function attach (bot, opts = {}) {
     const safeDirs = Object.entries(dirs).filter(([, [dx, dz]]) => {
       for (const d of [1, 2]) {
         const c = pos().offset(dx * d, 0, dz * d).floored()
-        let depth = 0
-        for (let dy = 1; dy <= 10; dy++) { const b = bot.blockAt(c.offset(0, -dy, 0)); if (b && b.name === 'lava') return false; if (b && (b.boundingBox === 'block' || b.name === 'water')) break; depth = dy }
-        if (depth > 2) return false
+        const feet = bot.blockAt(c); const head = bot.blockAt(c.offset(0, 1, 0))
+        if (feet && feet.boundingBox === 'block' && head && head.boundingBox === 'block') return false // 两格墙跳不过去
+        if (feet && LANDING_HAZARDS.has(feet.name)) return false // 仙人掌/岩浆块不是台阶
+        if (feet && feet.boundingBox === 'block') continue // 一格台阶落点在台阶上, 安全
+        if (!landingVerdictAt(c, { maxHeightDiff: 2 }).verdict.ok) return false // 悬崖/岩浆/仙人掌/无落点不跳
       }
       return true
     }).map(([n]) => n)
@@ -1498,7 +1841,8 @@ function attach (bot, opts = {}) {
         const prot = isProtected(blk.position, blk.name)
         if (prot.protected || !isNaturalDigBlock(blk.name)) {
           log(`[escape] 面前${blk.name}是人造/保护区(${prot.reason || '非天然'}), 不挖墙, 聊天求助玩家`)
-          chatIfPlayers('我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?')
+          chatIfPlayers('我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?',
+            { key: `blocked:${Math.floor(pos().x / 16)},${Math.floor(pos().z / 16)}` })
           continue
         }
         if (bot.canDigBlock(blk)) { await equipBestTool(blk); await digTimeout(blk, 'escape') }
@@ -1528,12 +1872,10 @@ function attach (bot, opts = {}) {
     return wp
   }
   const chatSentAt = new Map()
-  function chatIfPlayers (text) { // 没人不说话, 同句10分钟不重复
+  function chatIfPlayers (text, opts = {}) { // 没人不生成不刷日志, 同类10分钟只说一次(含没人尝试记账)
     const others = Object.keys(bot.players || {}).filter(n => n !== bot.username)
-    if (!others.length) { log('[chat] 没人在线, 不对空气说话: ' + text); return false }
-    const last = chatSentAt.get(text) || 0
-    if (Date.now() - last < 600000) { log('[chat] 同句冷却拦截重复: ' + text); return false }
-    chatSentAt.set(text, Date.now()); try { bot.chat(text) } catch {}; return true
+    if (!chatGate(chatSentAt, text, { key: opts.key, hasPlayers: others.length > 0 })) return false
+    try { bot.chat(text) } catch {}; return true
   }
   function protectedZone (p = pos(), radius = 32) {
     return nearHome(loadMemory(), p, radius)
@@ -1929,6 +2271,9 @@ function attach (bot, opts = {}) {
                 const below = bot.blockAt(pos().floored().offset(0, -1, 0))
                 if (!below || ['air', 'cave_air', 'grass_block'].includes(below.name)) break
                 if (below.position.y < baseY - 1) break
+                // 挖掉脚下垫块前查落点: 下方落差>3/岩浆就不拆, 停柱顶等脱困, 不自由落体
+                const under = landingVerdictAt(pos().floored().offset(0, -1, 0), { maxHeightDiff: 2 }) // 挖后下落=heightDiff+1<=3无摔伤
+                if (!under.verdict.ok) { log(`[collect] 拆垫下方落点不安全(${under.verdict.reason}), 停拆不自由落体`); break }
                 try { await equipBestTool(below); await digTimeout(below, 'repair'); await sleep(400) } catch { break }
               }
               log('[collect] 垫高方块已拆掉捡回, 不留柱子')
@@ -1990,7 +2335,7 @@ function attach (bot, opts = {}) {
       const plan = mineEntrancePlan(loadMemory(), pos())
       const ent = plan.entrance
       if (plan.action === 'establish') {
-        chatIfPlayers(`我去 ${ent.x},${ent.z} 开固定矿井入口挖矿, 家门口不挖`)
+        chatIfPlayers(`我去 ${ent.x},${ent.z} 开固定矿井入口挖矿, 家门口不挖`, { key: 'mine-entrance' })
         log('[mine] ' + plan.reason)
       }
       if (Math.hypot(ent.x - pos().x, ent.z - pos().z) > 3) {
@@ -2078,6 +2423,17 @@ function attach (bot, opts = {}) {
         table = found || null
         recipes = bot.recipesFor(item.id, null, 1, table)
       }
+      if (!recipes.length && !/_planks$/.test(a.item)) {
+        // 前置补料: 有原木没木板先合木板再查(验收: 木棍合成吃掉木板后木镐报材料不够,
+        // 背包明明有4原木却不自己合板); 只补一轮防递归死循环
+        const logItem = bot.inventory.items().find(i => /(_log|_wood|_stem|_hyphae)$/.test(i.name))
+        const plankCount = bot.inventory.items().filter(i => /_planks$/.test(i.name)).reduce((n, i) => n + i.count, 0)
+        if (logItem && plankCount < 3) {
+          const pr = await impl.craft({ item: logItem.name.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 12 }, gen)
+          log('[craft] 前置补木板: ' + pr.detail)
+          recipes = bot.recipesFor(item.id, null, 1, table)
+        }
+      }
       if (!recipes.length) {
         if (placedTableSpot) await reclaimBlock(placedTableSpot, 'crafting_table')
         return { ok: false, detail: `材料不够或没工作台, 合成不了 ${a.item}` }
@@ -2087,7 +2443,20 @@ function attach (bot, opts = {}) {
       while (times > 1 && !bot.recipesFor(item.id, null, times, table).length) times--
       try {
         const beforeCount = invCount(a.item)
-        await bot.craft(recipes[0], times, table)
+        // 逐次单合: bot.craft(recipes, times) 多次一调用偶发 updateSlot 超时且部分
+        // 到账(隔离验收木棍三轮两现); 单合循环+超时关窗重试, 按到账数收工不重复合
+        for (let attempt = 0; attempt < times + 2; attempt++) {
+          if (invCount(a.item) - beforeCount >= times * perCraft) break
+          try {
+            await bot.craft(recipes[0], 1, table)
+          } catch (e1) {
+            if (!/updateSlot/.test(e1.message)) throw e1
+            log('[craft] updateSlot 超时, 关窗后继续单合: ' + e1.message)
+            try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch {}
+            await sleep(1000)
+          }
+          await sleep(300)
+        }
         await sleep(600)
         if (placedTableSpot) { log('[craft] 工作台保留共用, 批量合成完再挖回'); scheduleTableReclaim(placedTableSpot) }
         const gained = invCount(a.item) - beforeCount
@@ -2165,15 +2534,9 @@ function attach (bot, opts = {}) {
       // 夜里逃脱: 8方向扫坑/岩浆/所有怪距离, 跑完按安全距离验收, 不够再第二段横移拉开
       const startPos = pos().clone ? pos().clone() : pos()
       const hp0 = bot.health
-      const pitDepth = (x, y, z) => {
-        for (let dy = 1; dy <= 10; dy++) {
-          const b = bot.blockAt(new Vec3(Math.floor(x), Math.floor(y) - dy, Math.floor(z)))
-          if (!b) return dy
-          if (b.name === 'lava') return 99
-          if (b.name === 'water') return 0
-          if (b.boundingBox === 'block') return dy - 1
-        }
-        return 10
+      const pitDepth = (x, y, z) => { // 返回 {heightDiff, verdict}: 采样列落点生死判断
+        const r = landingVerdictAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)), { maxScan: 16 })
+        return r
       }
       const hostiles = () => Object.values(bot.entities || {})
         .filter(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(pos()) < 32)
@@ -2189,11 +2552,11 @@ function attach (bot, opts = {}) {
           const dx = Math.cos(ang), dz = Math.sin(ang)
           let score = 0
           for (let d = 2; d <= 20; d += 2) {
-            const depth = pitDepth(from.x + dx * d, from.y, from.z + dz * d)
-            if (depth >= 99) score -= 200
-            else if (depth >= 4) score -= 60
-            else if (depth >= 3) score -= 15
-            else if (depth >= 2) score -= 3
+            const r = pitDepth(from.x + dx * d, from.y, from.z + dz * d)
+            if (!r.verdict.ok) score -= 1000 // 悬崖/岩浆/摔死高度: 这方向等于跳崖自杀, 硬排除(全方向都致命才选最不坏)
+            else if (r.heightDiff >= 3) score -= 60
+            else if (r.heightDiff >= 2) score -= 15
+            else if (r.landing === 'water') score -= 20 // 下水减速易被追上, 能绕岸不下水
           }
           const ex = from.x + dx * 20, ez = from.z + dz * 20
           for (const e of hostiles()) score += Math.min(32, Math.hypot(ex - e.position.x, ez - e.position.z)) * 2
@@ -2261,9 +2624,9 @@ function attach (bot, opts = {}) {
       if (!night) return { ok: false, detail: '还没到夜晚, 白天睡不了' }
       const others = Object.keys(bot.players || {}).filter(n => n !== bot.username)
       if (others.length && !a.confirmed) {
-        if (Date.now() - (impl._lastSleepAsk || 0) < 90000) return { ok: false, detail: '已问过玩家是否睡觉, 等确认中先躲着' }
+        if (Date.now() - (impl._lastSleepAsk || 0) < 600000) return { ok: false, detail: '10分钟内已问过玩家是否睡觉, 等确认中先躲着不重复问' }
         impl._lastSleepAsk = Date.now()
-        chatIfPlayers(['天黑了, 我想睡一觉跳夜, 你们睡吗?', '我放床了, 一起睡跳过晚上吧', '夜里怪多, 睡一觉天亮再干活?'][Math.floor(Math.random() * 3)])
+        chatIfPlayers(['天黑了, 我想睡一觉跳夜, 你们睡吗?', '我放床了, 一起睡跳过晚上吧', '夜里怪多, 睡一觉天亮再干活?'][Math.floor(Math.random() * 3)], { key: 'sleep-ask' })
         const confirmed = await new Promise(resolve => {
           const timer = setTimeout(() => { bot.removeListener('chat', onChat); resolve(false) }, 20000)
           function onChat (user, msg) {
@@ -2297,6 +2660,32 @@ function attach (bot, opts = {}) {
         const bedItem = bot.inventory.items().find(i => /_bed$/.test(i.name))
         if (!bedItem) return { ok: false, detail: '背包没床附近也没床, 先收集3羊毛+3木板做床' }
         let placed = false
+        let placedFoot = null
+        // 床是双格方块: 旧逻辑按单格放, 床头常撞到自己/墙导致放不下(隔离验收实测)。
+        // 先按双格放: 脚格在身前2格、头格再往前1格, 两格都空且下面有实地, 朝向对齐方向。
+        try {
+          await bot.equip(bedItem, 'hand')
+          const feet = pos().floored()
+          for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            if (placed || gen !== generation) break
+            const foot = feet.offset(dx * 2, 0, dz * 2)
+            const head = feet.offset(dx * 3, 0, dz * 3)
+            const clear = p => ['air', 'cave_air', 'short_grass', 'tall_grass', 'fern', 'snow'].includes(blockNameAt(p))
+            const solidBelow = p => { const b = blockNameAt(p.offset(0, -1, 0)); return b && b !== 'air' && !LIQUIDS.has(b) }
+            if (!clear(foot) || !clear(head) || !solidBelow(foot) || !solidBelow(head)) continue
+            const ref = bot.blockAt(foot.offset(0, -1, 0))
+            if (!ref) continue
+            try {
+              bot.setControlState('sneak', true)
+              await bot.lookAt(head.offset(0.5, 0.5, 0.5), true) // 朝向决定床头方向
+              await bot.placeBlock(ref, new Vec3(0, 1, 0))
+              await sleep(400)
+              placed = /_bed$/.test(blockNameAt(foot) || '') || /_bed$/.test(blockNameAt(head) || '')
+              if (placed) { placedFoot = /_bed$/.test(blockNameAt(foot) || '') ? foot : head; log(`[sleep] 双格放床成功 ${foot.x},${foot.y},${foot.z} 方向${dx},${dz}`) }
+            } catch (e) { log('[sleep] 双格放床失败换方向: ' + e.message) }
+            bot.setControlState('sneak', false)
+          }
+        } catch {}
         const tried = new Set()
         for (let i = 0; i < 6 && !placed && gen === generation; i++) {
           const spot = await findSafePlaceSpot(gen, tried)
@@ -2305,8 +2694,9 @@ function attach (bot, opts = {}) {
           placed = (await placeBlockAt(spot, bedItem.name)).ok
           if (!placed) await sleep(500)
         }
-        bed = bot.findBlock({ matching: b => b && b.name && b.name.endsWith('_bed') && b.position, maxDistance: 8 })
-        if (!bed) return { ok: false, detail: '床放不下, 换平坦安全处再试' }
+        bed = (placedFoot && bot.blockAt(placedFoot)) ||
+          bot.findBlock({ matching: b => b && b.name && b.name.endsWith('_bed') && b.position, maxDistance: 8 })
+        if (!bed || !/_bed$/.test(bed.name || '')) return { ok: false, detail: '床放不下, 换平坦安全处再试' }
         placedWildBed = bed.position.clone ? bed.position.clone() : bed.position // 野外临时床睡完拆掉带走, 不覆盖家的重生点
         { const memW = loadMemory(); memW.wildBed = { x: bed.position.x, y: bed.position.y, z: bed.position.z, at: Date.now() }; saveMemory(memW) } // 中断/重启后也能回来回收
       }
@@ -2497,12 +2887,11 @@ function attach (bot, opts = {}) {
       const rawNames = ['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon', 'potato']
       let killed = 0; let foraged = 0; const notes = []; const forageTried = new Set() // 树叶/作物采过无收获不反复空转
       if (Date.now() - (globalThis.__bbLeafAt || 0) < 600000) forageTried.add('oak_leaves') // 跨hunt轮次树叶10分钟冷却
-      const hasStoneKit = ['stone_pickaxe','stone_axe','stone_sword','stone_shovel'].every(n => invCount(n) > 0) ||
-        bot.inventory.items().some(i => /^(iron|diamond|netherite)_sword$/.test(i.name))
-      if (!hasStoneKit && !a.force && bot.food > 6 && bot.health > 8) { // 空背包没工具先develop砍树做工具, 不夜里空手hunt采叶
-        // 不瞬失败空转: 谁派 hunt 都先补完整石套, develop 补齐后自己会 hunt 采食
-        log('[hunt] 石套不完整, 改 develop 补石套储备再打猎')
-        if (a.fromDevelop) return { ok: false, detail: '石套不完整且已在develop内, 不嵌套死循环, 回develop补石套' }
+      const hasCoreKit = (invCount('stone_pickaxe') > 0 || bot.inventory.items().some(i => /^(iron|diamond|netherite)_pickaxe$/.test(i.name))) &&
+        (invCount('stone_sword') > 0 || bot.inventory.items().some(i => /^(iron|diamond|netherite)_sword$/.test(i.name)))
+      if (!hasCoreKit && !a.force && bot.food > 6 && bot.health > 8) { // 空背包没核心件先develop砍树做工具, 不夜里空手hunt采叶; 石斧石锹缺件不挡打猎(08:45教训)
+        log('[hunt] 核心件(石镐+石剑)不齐, 改 develop 补核心件再打猎')
+        if (a.fromDevelop) return { ok: false, detail: '核心件不齐且已在develop内, 不嵌套死循环, 回develop补核心件' }
         return impl.develop({ target: 'stone', minutes: 3 }, gen)
       }
       // 没武器不空手打猎: 有木板先做木剑+木镐(必要工具), 再打猎/挖石做熔炉
@@ -2581,15 +2970,29 @@ function attach (bot, opts = {}) {
           notes.push('钓鱼有收获'); await cookRaw(); return true
         } catch (e) { notes.push('钓鱼失败:' + e.message); return false }
       }
-      // 系统搜索圈: 锚点周围 24/48/72 格八方向, 夜里也干活带火把, 怪靠近战斗/撤退
-      const searchOffsets = []
-      for (const r of [24, 48, 72]) {
-        for (let i = 0; i < 8; i++) {
-          const ang = i * Math.PI / 4 + r / 100
-          searchOffsets.push([Math.cos(ang) * r, Math.sin(ang) * r])
-        }
+      // 系统搜索: 候选点绕当前位置生成+已搜区域跨轮次记忆20分钟, 选最近未搜点分段步行,
+      // 途中出现猎物立刻中断寻路去打; 不固定Y、不一口气走90格(2026-12-17饥饿5->2饿死实证)
+      if (!Array.isArray(globalThis.__bbHuntVisited)) globalThis.__bbHuntVisited = []
+      globalThis.__bbHuntVisited = globalThis.__bbHuntVisited.filter(v => Date.now() - v.at < 1200000)
+      const visited = globalThis.__bbHuntVisited
+      const markVisited = (x, z) => { if (!visited.some(v => Math.hypot(v.x - x, v.z - z) < 12)) visited.push({ x, z, at: Date.now() }) }
+      const campPos = (loadMemory().places || []).find(p => p && p.category === 'survival_base') || null
+      const preyNear = () => Object.values(bot.entities || {}).some(e => e && e.position &&
+        (needWool ? e.name === 'sheep' : ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name)) &&
+        !preyBlacklist.has(e.id) && Math.abs(e.position.y - pos().y) <= 12 && e.position.distanceTo(pos()) < 44 &&
+        huntPreyAllowed(pos(), e.position, campPos))
+      let searchIdx = 0; let campFails = 0
+      async function walkSearch (tx, tz, why, maxStep = 32) {
+        markVisited(pos().x, pos().z)
+        const step = huntStepTarget(pos(), { x: tx, z: tz }, maxStep)
+        log(`[hunt] ${why} -> ${Math.round(tx)},${Math.round(tz)} 本段步行到${Math.round(step.x)},${Math.round(step.z)} 途中见猎物立刻停`)
+        applyMovements(10, false) // 步行不疾跑, 省饱食度
+        const go = await gotoNearXZ(step.x, step.z, 3, gen, 45000, { shouldStop: preyNear })
+        applyMovements()
+        if (go.interrupted) log('[hunt] 搜索途中发现猎物, 停下打猎')
+        else if (!go.ok) { markVisited(tx, tz); log(`[hunt] 搜索段走不到(${go.detail}), 标记该方向已搜换方向, 不反复撞`) }
+        return go
       }
-      let searchIdx = 0
       const preyBlacklist = new Set() // 够不着/峡谷对面的猎物拉黑换目标, 不反复追掉坑
       while (gen === generation && Date.now() < deadline && (needWool ? !woolNow().ok : cookedNow() < targetCooked)) {
         await collectDueFurnace()
@@ -2607,7 +3010,7 @@ function attach (bot, opts = {}) {
         const prey = Object.values(bot.entities || {})
           .filter(e => e && e.position && (needWool ? e.name === 'sheep' : ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name)) &&
             !preyBlacklist.has(e.id) && Math.abs(e.position.y - pos().y) <= 12 &&
-            e.position.distanceTo(pos()) < 56)
+            e.position.distanceTo(pos()) < 56 && huntPreyAllowed(pos(), e.position, campPos))
           .sort((x, y) => ((wool < 3 && y.name === 'sheep') - (wool < 3 && x.name === 'sheep')) ||
             x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
         if (prey) {
@@ -2650,30 +3053,33 @@ function attach (bot, opts = {}) {
         if (farmR.ok) { notes.push('农场:' + farmR.detail); await cookRaw(); continue }
         if (!needWool && await fishOnce()) continue
         if (bot.food <= 6) {
-          // 饿到紧急附近没吃的: 原地停下只会饿死+develop/hunt空转死循环(2026-12-17实证饥饿2原地循环)。
-          // 步行(不疾跑省饱食)换区域系统搜索: 先回营地方向(营地周边常有动物/作物), 再走搜索圈。
-          if (searchIdx >= searchOffsets.length) { notes.push('饥饿紧急搜索圈走完仍无食物'); break }
+          // 饿到紧急附近没吃的: 分段步行换区域, 先朝营地方向(周边常有动物/作物),
+          // 营地方向连续走不到2段就放弃换未搜区域; 已搜区域20分钟不回头。
           const mem0 = loadMemory()
           const base0 = (mem0.places || []).find(p => p && p.category === 'survival_base')
-          let tx; let tz; let why
-          if (searchIdx === 0 && base0 && Math.hypot(base0.x - pos().x, base0.z - pos().z) > 24) {
-            tx = base0.x; tz = base0.z; why = '回营地方向找食物'; searchIdx++
+          searchIdx++
+          if (base0 && campFails < 2 && Math.hypot(base0.x - pos().x, base0.z - pos().z) > 24) {
+            notes.push('饥饿紧急步行回营地方向找食物')
+            const go = await walkSearch(base0.x, base0.z, `饥饿${bot.food}紧急附近无食物, 步行回营地方向找食物`)
+            if (!go.ok && !go.interrupted) campFails++
           } else {
-            const [ox, oz] = searchOffsets[searchIdx++]
-            tx = anchor.x + ox; tz = anchor.z + oz; why = `换区域搜索第${searchIdx}点`
+            let pick = huntSearchPick(huntSearchCandidates(pos()), pos(), visited)
+            if (!pick) { visited.length = 0; pick = huntSearchPick(huntSearchCandidates(pos()), pos(), visited); notes.push('已搜区域走完, 清记忆扩大搜索不原地等死') }
+            notes.push(`饥饿紧急步行换区域搜索第${searchIdx}段`)
+            await walkSearch(pick.x, pick.z, `饥饿${bot.food}紧急附近无食物, 步行换区域搜索第${searchIdx}段`)
           }
-          log(`[hunt] 饥饿${bot.food}紧急附近无食物, 步行${why} -> ${Math.round(tx)},${Math.round(tz)} 不原地等死`)
-          notes.push('饥饿紧急步行' + why)
-          applyMovements(10, false) // 步行不疾跑, 省饱食度
-          await gotoNear(tx, anchor.y, tz, 3, gen, 90000)
-          applyMovements()
           continue
         }
         if (await collectDueFurnace()) continue
-        if (searchIdx >= searchOffsets.length) break
-        const [ox, oz] = searchOffsets[searchIdx++]
-        log(`[hunt] 锚点附近系统搜索第${searchIdx}点 熟食${cookedNow()}/${targetCooked}`)
-        await gotoNear(anchor.x + ox, anchor.y, anchor.z + oz, 2, gen, 60000)
+        searchIdx++
+        if (campPos && campFails < 2 && Math.hypot(campPos.x - pos().x, campPos.z - pos().z) > 128) {
+          const go = await walkSearch(campPos.x, campPos.z, `离营地${Math.round(Math.hypot(campPos.x - pos().x, campPos.z - pos().z))}格太远, 边打猎边往营地回, 熟食${cookedNow()}/${targetCooked}`, 40)
+          if (!go.ok && !go.interrupted) campFails++
+          continue
+        }
+        let pick2 = huntSearchPick(huntSearchCandidates(pos()), pos(), visited)
+        if (!pick2) { visited.length = 0; pick2 = huntSearchPick(huntSearchCandidates(pos()), pos(), visited) }
+        await walkSearch(pick2.x, pick2.z, `系统搜索第${searchIdx}段 熟食${cookedNow()}/${targetCooked}`, 40)
       }
       await collectDueFurnace()
       await cookRaw(true)
@@ -2960,6 +3366,11 @@ function attach (bot, opts = {}) {
             try { await bot.equip(filler, 'hand'); await bot.placeBlock(below, { x: 0, y: 1, z: 0 }) } catch {}
           }
         }
+        // 台阶没垫上且前方是深坑: 不盲跳, 换方向(脱困不能跳崖)
+        const stepNow = bot.blockAt(front)
+        if ((!stepNow || stepNow.boundingBox !== 'block') && !landingVerdictAt(front, { maxHeightDiff: 2 }).verdict.ok) {
+          log('[escape] 前方无台阶且落点不安全, 不盲跳换方向'); dir = [dir[1], -dir[0]]; await hopAside(); continue
+        }
         // 面朝台阶方向再手动跳上去(平视, 只在跳台阶时看向目标)
         try { await bot.lookAt(front.offset(0.5, 1.6, 0.5), true) } catch {}
         bot.setControlState('forward', true); bot.setControlState('jump', true)
@@ -3179,15 +3590,20 @@ function attach (bot, opts = {}) {
           const mem0 = loadMemory(); mem0.deathDrop = null; saveMemory(mem0); dd = null
           log('[death-drop] 掉落在地下且没镐, 放弃不卡死掉坑, 继续发育(监测教训)')
         }
+        if (dd && Math.hypot(dd.x - pos().x, dd.z - pos().z) > 128) {
+          const mem0 = loadMemory(); mem0.deathDrop = null; saveMemory(mem0)
+          log(`[death-drop] 掉落距${Math.round(Math.hypot(dd.x - pos().x, dd.z - pos().z))}格太远, 5分钟捡不回还送死, 放弃重新发育(用户: 找不到就放弃)`)
+          dd = null
+        }
         if (dd && Date.now() - dd.at < 270000 && bot.health > 6 && !(dd.lastTryAt && Date.now() - dd.lastTryAt < 30000)) {
           const dist = Math.hypot(dd.x - pos().x, dd.z - pos().z)
-          if (dist > 3 && dist < 300) {
+          if (dist > 3 && dist <= 128) {
             const danger = nearestHostile(12)
             if (danger && bot.health < 16) { log('[death-drop] 掉落点附近有怪血不够, 先保命不冲'); await impl.flee({}, gen) }
             else {
               log(`[death-drop] 回去捡掉落 ${dd.x},${dd.y},${dd.z} 距${Math.round(dist)}格 剩${Math.round((300000-(Date.now()-dd.at))/1000)}秒`)
               behaviorLog('决策', 'recover_drop', `回死亡点捡掉落距${Math.round(dist)}格`)
-              const go = await gotoNear(dd.x, dd.y, dd.z, 1, gen, 90000)
+              const go = await gotoNearXZ(dd.x, dd.z, 2, gen, 90000) // 重生点与死亡点高差大, 固定Y算不出路捡不回
               const distNow = Math.hypot(dd.x - pos().x, dd.z - pos().z)
               const verdict = deathDropClearDecision({ dist: distNow, gotoOk: go.ok })
               if (verdict.clear) {
@@ -3524,7 +3940,10 @@ function attach (bot, opts = {}) {
         const supportPos = feet.offset(0, -1, 0)
         const targetPos = supportPos.plus(dir)
         const existing = bot.blockAt(targetPos)
-        if (!existing || existing.name === 'air' || existing.name === 'water') {
+        if (existing && LANDING_HAZARDS.has(existing.name) && existing.boundingBox === 'block') {
+          bot.clearControlStates(); return { ok: placed > 0, detail: `搭路前方是${existing.name}危险块, 不走上去, 已搭${placed}格` }
+        }
+        if (!existing || ['air', 'cave_air', 'water', 'lava', 'fire', 'soul_fire'].includes(existing.name)) {
           const blockItem = bot.inventory.items().find(i =>
             /^(dirt|cobblestone|stone|grass_block|netherrack)$/.test(i.name) || /_planks$/.test(i.name))
           if (!blockItem) { bot.clearControlStates(); return { ok: placed > 0, detail: `搭路没方块了, 已搭${placed}格` } }
@@ -4288,8 +4707,13 @@ function attach (bot, opts = {}) {
     bot.attack(target)
     lastAttackAt = Date.now()
     log(`[combat] ${falling ? '下落暴击' : '普通攻击(未等到下落)'} weapon=${weapon || '空手'} vy=${bot.entity.velocity ? bot.entity.velocity.y.toFixed(2) : '?'}`)
-    const dir = Math.random() < 0.5 ? 'left' : 'right'
-    bot.setControlState(dir, true)
+    let dir = Math.random() < 0.5 ? 'left' : 'right'
+    const sideOk = d => { const yaw = bot.entity.yaw || 0; const sgn = d === 'left' ? 1 : -1
+      const cell = pos().offset(Math.cos(yaw) * sgn * 1.5, 0, -Math.sin(yaw) * sgn * 1.5).floored()
+      const f = bot.blockAt(cell)
+      return (f && f.boundingBox === 'block' && !LANDING_HAZARDS.has(f.name)) || landingVerdictAt(cell, { maxHeightDiff: 2 }).verdict.ok }
+    if (!sideOk(dir)) dir = sideOk(dir === 'left' ? 'right' : 'left') ? (dir === 'left' ? 'right' : 'left') : null
+    if (dir) bot.setControlState(dir, true) // 两边都是悬崖就不侧移, 不为走位掉坑
     await sleep(300)
     bot.clearControlStates()
   }
@@ -4464,19 +4888,13 @@ function attach (bot, opts = {}) {
             const df = away.x * fwd.x + away.z * fwd.z
             const dr = away.x * right.x + away.z * right.z
             const ctrl = Math.abs(df) >= Math.abs(dr) ? (df >= 0 ? 'forward' : 'back') : (dr >= 0 ? 'right' : 'left')
-            let depth = 0
             const c = p.offset(away.x * 1.5, 0, away.z * 1.5).floored()
-            for (let dy = 1; dy <= 10; dy++) {
-              const b = bot.blockAt(c.offset(0, -dy, 0))
-              if (b && b.name === 'lava') { depth = 99; break }
-              if (b && (b.boundingBox === 'block' || b.name === 'water')) break
-              depth = dy
-            }
-            if (depth <= 2) {
+            const lv = landingVerdictAt(c, { maxHeightDiff: 2 })
+            if (lv.verdict.ok) {
               bot.setControlState(ctrl, true)
               await sleep(380)
               bot.setControlState(ctrl, false)
-            } else log('[mode] elbow_room 身后是深坑, 不退')
+            } else log(`[mode] elbow_room 身后落点不安全(${lv.verdict.reason}), 不退`)
           }
         } else if (decision.mode === 'unstuck') {
           modeCooldownUntil.unstuck = now + 9000
@@ -4503,31 +4921,152 @@ function attach (bot, opts = {}) {
     } catch { modeBusy = false }
   }, 300)
   if (modesTimer.unref) modesTimer.unref()
-  // 被打第一时间反应: 看清是谁打的; 怪->反射战斗/逃, 玩家轻拍->调皮回应不还手重打, 喊名字
-  let lastHitReactAt = 0; let hpBeforeHit = 20
-  try { bot.on('health', () => { if (bot.health > hpBeforeHit) hpBeforeHit = bot.health }) } catch {}
+  // 被打第一时间反应: 先记攻击者 source(谁/武器还是空手/伤害/距离), 再分反应:
+  // 怪->反射战斗或逃; 玩家空手轻拍->喊名字调皮回应不还手; 玩家武器/连续重打->撤退+聊天问原因不打玩家;
+  // 环境(摔落/岩浆/溺水/窒息/饥饿)->对应避险反射; 证据不够 unknown 不冤枉人
+  const hitHistory = [] // {key, at, damage} 10秒窗口判连续重打
+  const lastSwingAt = new Map() // entityId -> 挥手时刻, 推断攻击者的最强信号
+  let lastKnownHp = (bot.health == null ? 20 : bot.health)
+  let pendingHit = null
+  let motionTrack = { minVy: 0, landedAt: 0 }
+  let lastHitChatAt = 0; let lastEnvLogAt = 0; let lastAttackerSaveAt = 0
+  try { bot.on('entitySwingArm', e => { if (e && bot.entity && e.id !== bot.entity.id) lastSwingAt.set(e.id, Date.now()) }) } catch {}
   try {
+    setInterval(() => {
+      try {
+        if (!bot.entity) return
+        const vy = bot.entity.velocity ? bot.entity.velocity.y : 0
+        if (!bot.entity.onGround) motionTrack.minVy = Math.min(motionTrack.minVy, vy)
+        else if (motionTrack.minVy < 0 && Date.now() - motionTrack.landedAt > 1500) motionTrack.minVy = 0
+        if (bot.entity.onGround && motionTrack.minVy < -0.3 && !motionTrack.landedAt) motionTrack.landedAt = Date.now()
+        if (!bot.entity.onGround) motionTrack.landedAt = 0
+      } catch {}
+    }, 100).unref?.()
+  } catch {}
+  function hitSnapshot () {
+    const p = pos(); const now = Date.now()
+    const feet = bot.blockAt(p.floored()); const head = bot.blockAt(p.floored().offset(0, 1, 0))
+    const candidates = Object.values(bot.entities || {})
+      .filter(e => e && e.position && bot.entity && e.id !== bot.entity.id)
+      .map(e => {
+        const dist = e.position.distanceTo(p)
+        const isPlayer = e.type === 'player' || (e.username && e.username !== bot.username)
+        const heldItem = e.heldItem ? e.heldItem.name : null
+        return { kind: isPlayer ? 'player' : 'mob', name: e.name, username: e.username || null,
+          dist, heldItem, swingAgeMs: lastSwingAt.has(e.id) ? now - lastSwingAt.get(e.id) : null,
+          dx: p.x - e.position.x, dz: p.z - e.position.z, entity: e }
+      })
+      .filter(c => (c.kind === 'player' || HOSTILES.has(c.name) || /wolf|iron_golem|bee|llama|polar_bear|panda/.test(c.name || '')) &&
+        (c.dist <= 7 || ((/skeleton|stray|pillager|blaze|ghast|witch/.test(c.name || '') || heldKindOf(c.heldItem) === 'ranged') && c.dist <= 32)))
+    return { at: now, hpBefore: lastKnownHp, candidates,
+      velBefore: bot.entity && bot.entity.velocity ? { x: bot.entity.velocity.x, z: bot.entity.velocity.z } : { x: 0, z: 0 },
+      env: { inLava: !!(feet && feet.name === 'lava'), onFire: !!(bot.entity && bot.entity.metadata && bot.entity.metadata[0] & 1),
+        headSolid: !!(head && head.boundingBox === 'block' && !['air', 'cave_air', 'water', 'lava'].includes(head.name)),
+        headInWater: !!(head && head.name === 'water'), oxygen: bot.oxygenLevel == null ? null : bot.oxygenLevel,
+        food: bot.food, minVy: motionTrack.minVy, onGround: !!(bot.entity && bot.entity.onGround) } }
+  }
+  function finalizeHit (snap, damage) {
+    const now = Date.now()
+    const vel = bot.entity && bot.entity.velocity ? bot.entity.velocity : { x: 0, z: 0 }
+    const dvx = vel.x - snap.velBefore.x; const dvz = vel.z - snap.velBefore.z
+    const dvLen = Math.hypot(dvx, dvz)
+    for (const c of snap.candidates) {
+      const len = Math.hypot(c.dx, c.dz)
+      c.knockAlign = (dvLen > 0.04 && len > 0.1) ? (dvx * c.dx + dvz * c.dz) / (dvLen * len) : null
+    }
+    const src = classifyHitSource({ damage, hpBefore: snap.hpBefore, hpAfter: bot.health,
+      candidates: snap.candidates, env: snap.env, recentHits: hitHistory, now })
+    lastAttacker = src
+    if (src.type === 'player' || src.type === 'mob') {
+      hitHistory.push({ key: src.username || src.name, at: now, damage: damage || 0 })
+      while (hitHistory.length && now - hitHistory[0].at > 30000) hitHistory.shift()
+    }
+    const repeatEnv = src.type === 'environment' && now - lastEnvLogAt < 2000
+    if (src.type === 'environment') lastEnvLogAt = now
+    if (!repeatEnv) log(`[行为] 受伤 source=${src.type} 攻击者=${attackerText(src)} 血${Math.round(snap.hpBefore)}->${Math.round(bot.health)} 判定=${src.reason} 反应=${src.reaction}`)
+    if ((src.type === 'player' || src.type === 'mob') && now - lastAttackerSaveAt > 3000) {
+      lastAttackerSaveAt = now
+      try { const mem = loadMemory(); mem.lastAttacker = { ...src }; saveMemory(mem) } catch {}
+    }
+    // 反应(聊天带冷却防刷屏, 记录本身每次都记)
+    try {
+      const ent = snap.candidates.find(c => (src.type === 'player' && c.username === src.username) ||
+        (src.type === 'mob' && c.name === src.name && Math.abs(c.dist - (src.dist || 0)) < 2))
+      if (src.type === 'player' && src.severity === 'light') {
+        const name = src.username
+        if (ent) try { bot.lookAt(ent.entity.position.offset(0, 1.6, 0), true) } catch {}
+        bot.setControlState('jump', true); setTimeout(() => { try { bot.setControlState('jump', false) } catch {} }, 350)
+        if (now - lastHitChatAt > 8000) {
+          lastHitChatAt = now
+          const noTease = (() => { try { return (loadMemory().noTeasePlayers || []).includes(name) } catch { return false } })()
+          const lines = noTease
+            ? [`哎 ${name} 别拍啦, 我干活呢`, `${name} 好啦好啦, 我不闹你, 你也别拍我啦`]
+            : [`哎哟 ${name} 你偷袭我`, `嘿 ${name}, 等我发育好了再找你玩`, `${name} 别闹, 我正忙着呢`, `哎 ${name} 拍我干嘛, 我可看见你了`]
+          try { bot.chat(lines[Math.floor(Math.random() * lines.length)]) } catch {}
+        }
+      } else if (src.type === 'player' && src.severity === 'heavy') {
+        const name = src.username
+        if (now - lastHitChatAt > 10000) {
+          lastHitChatAt = now
+          try { bot.chat(`${name} 你为什么打我呀, 我先躲开啦, 别打了`) } catch {}
+        }
+        // 撤退: 朝远离玩家的方向疾跑1.2秒(前方深坑/岩浆就不冲), 不主动攻击玩家
+        if (ent) {
+          const away = { x: ent.dx, z: ent.dz }; const len = Math.hypot(away.x, away.z) || 1
+          const tx = pos().x + away.x / len * 3; const tz = pos().z + away.z / len * 3
+          let depth = 0
+          for (let dy = 1; dy <= 6; dy++) {
+            const b = bot.blockAt(new Vec3(Math.floor(tx), Math.floor(pos().y) - dy, Math.floor(tz)))
+            if (b && b.name === 'lava') { depth = 99; break }
+            if (b && (b.boundingBox === 'block' || b.name === 'water')) break
+            depth = dy
+          }
+          if (depth <= 2) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            bot.lookAt(new Vec3(tx, pos().y + 1.6, tz), true).catch(() => {})
+            bot.setControlState('forward', true); bot.setControlState('sprint', true)
+            setTimeout(() => { try { bot.clearControlStates() } catch {} }, 1200)
+            log(`[被打反应] 玩家${name}重打, 撤退拉开不还手`)
+          } else log(`[被打反应] 玩家${name}重打, 身后是坑/岩浆不盲退, 先喊话`)
+        }
+      } else if (src.type === 'mob') {
+        if (ent) try { bot.lookAt(ent.entity.position.offset(0, 1.2, 0), true) } catch {}
+        // 反击还是逃由300ms保命反射按combatDecision接管, 这里只确认目标不乱打玩家
+      }
+    } catch {}
+  }
+  try {
+    bot.on('health', () => {
+      try {
+        if (pendingHit && bot.health < pendingHit.hpBefore) {
+          const snap = pendingHit; pendingHit = null
+          finalizeHit(snap, snap.hpBefore - bot.health)
+        }
+        lastKnownHp = bot.health
+      } catch {}
+    })
     bot.on('entityHurt', (entity) => {
       try {
         if (!entity || !bot.entity || entity.id !== bot.entity.id) return
-        if (Date.now() - lastHitReactAt < 8000) return
-        lastHitReactAt = Date.now()
-        const near = Object.values(bot.entities || {}).filter(e => e && e.position && e.id !== bot.entity.id && e.position.distanceTo(pos()) < 6)
-          .sort((a, b) => a.position.distanceTo(pos()) - b.position.distanceTo(pos()))
-        const player = near.find(e => e.type === 'player' || (e.username && e.username !== bot.username))
-        const hostile = near.find(e => /zombie|skeleton|creeper|spider|enderman|witch|pillager|drowned|husk|stray/.test(e.name || ''))
-        if (player && (!hostile || player.position.distanceTo(pos()) <= hostile.position.distanceTo(pos()))) {
-          const name = player.username || '朋友'
-          log(`[被打反应] 玩家 ${name} 轻拍, 调皮回应不还手`)
-          try { bot.lookAt(player.position.offset(0, 1.6, 0), true) } catch {}
-          bot.setControlState('jump', true); setTimeout(() => bot.clearControlStates(), 350)
-          const lines = [`哎哟 ${name} 你偷袭我`, `${name} 拍我干嘛, 我记仇了哦`, `嘿 ${name}, 等我发育好了再找你玩`, `${name} 别闹, 我正忙着呢`]
-          try { bot.chat(lines[Math.floor(Math.random() * lines.length)]) } catch {}
-        } else if (hostile) {
-          log(`[被打反应] 怪 ${hostile.name} 打的, 反射处理`)
-          try { bot.lookAt(hostile.position.offset(0, 1.2, 0), true) } catch {}
-          // 战斗/逃跑由300ms保命反射接管, 这里只确认目标不乱打玩家
-        }
+        if (pendingHit) return // 同一次伤害的重复动画不重复记
+        const snap = hitSnapshot()
+        pendingHit = snap
+        // health包可能先到也可能后到: 350ms内没等到掉血就按当前血结算(护甲全挡时伤害0也记source)
+        setTimeout(() => {
+          if (pendingHit === snap) { pendingHit = null; finalizeHit(snap, Math.max(0, snap.hpBefore - bot.health)) }
+        }, 350)
+      } catch {}
+    })
+    // 玩家说别闹/别拍: 立刻停调皮并记住该玩家不喜欢被闹(以后对他只礼貌回应)
+    bot.on('chat', (user, msg) => {
+      try {
+        if (!user || user === bot.username) return
+        if (!/(别闹|不要闹|别拍我|不要拍|停下.*闹|闹.*停|不喜欢.*(闹|拍))/.test(String(msg || ''))) return
+        const mem = loadMemory()
+        mem.noTeasePlayers = [...new Set([...(mem.noTeasePlayers || []), user])]
+        saveMemory(mem)
+        log(`[被打反应] 玩家${user}说别闹, 记住不调皮他了`)
+        try { bot.chat(`好, ${user}, 我不闹你了`) } catch {}
       } catch {}
     })
   } catch {}
@@ -4570,7 +5109,22 @@ function attach (bot, opts = {}) {
       const away = pos().minus(c.position); away.y = 0
       if (away.norm() > 0.01) { const t = pos().plus(away.normalize().scaled(12)); bot.lookAt(t.offset(0, 1.6, 0), true).catch(() => {}) }
       bot.clearControlStates()
-      bot.setControlState('sprint', true); bot.setControlState('forward', true); bot.setControlState('jump', true)
+      // 逃跑方向先查落点: 前方2-3格是悬崖/岩浆就不盲跳, 改侧移拉开(躲爆炸不能跳崖自杀)
+      const yaw = bot.entity.yaw || 0
+      const fwdCell = d => pos().offset(-Math.sin(yaw) * d, 0, -Math.cos(yaw) * d).floored()
+      const fwdSafe = [2, 3].every(d => { const cell = fwdCell(d); const f = bot.blockAt(cell)
+        return (f && f.boundingBox === 'block' && !LANDING_HAZARDS.has(f.name)) || landingVerdictAt(cell, { maxHeightDiff: 2 }).verdict.ok })
+      if (fwdSafe) {
+        bot.setControlState('sprint', true); bot.setControlState('forward', true); bot.setControlState('jump', true)
+      } else {
+        const sideSafe = dir => { const sgn = dir === 'left' ? 1 : -1
+          const cell = pos().offset(Math.cos(yaw) * sgn * 2, 0, -Math.sin(yaw) * sgn * 2).floored()
+          const f = bot.blockAt(cell)
+          return (f && f.boundingBox === 'block' && !LANDING_HAZARDS.has(f.name)) || landingVerdictAt(cell, { maxHeightDiff: 2 }).verdict.ok }
+        const dir = sideSafe('left') ? 'left' : sideSafe('right') ? 'right' : null
+        log(`[苦力怕] 前方落点不安全不盲跳, ${dir ? '侧移' + dir + '拉开' : '四周危险原地潜行'}`)
+        if (dir) { bot.setControlState('sprint', true); bot.setControlState(dir, true) } else bot.setControlState('sneak', true)
+      }
       setTimeout(() => { try { bot.clearControlStates() } catch {} }, 1400)
     } catch {}
   }, 300)
@@ -4579,31 +5133,29 @@ function attach (bot, opts = {}) {
   let lastEdgeStopAt = 0
   const edgeTimer = setInterval(() => {
     try {
+      tightenMovementsForHealth()
       if (!bot.entity || !bot.entity.onGround || Date.now() - lastEdgeStopAt < 1500) return
       if (current && ['bridge', 'pillar', 'sneak', 'mine', 'craft'].includes(current.name)) return // develop/hunt/collect/flee 也防掉洞: 正式服追羊掉 y36 连死, 深坑急停优先于动作连贯
       const v = bot.entity.velocity; if (!v || Math.hypot(v.x, v.z) < 0.04) return
-      const yaw = bot.entity.yaw
-      const fx = Math.round(-Math.sin(yaw)), fz = Math.round(-Math.cos(yaw))
-      if (!fx && !fz) return
-      const feet = pos().floored()
-      let depth = 0
-      for (let ahead = 1; ahead <= 3 && depth < 3; ahead++) {
-        const front = feet.offset(fx * ahead, 0, fz * ahead)
-        const frontBlk = bot.blockAt(front)
-        if (frontBlk && frontBlk.boundingBox === 'block') break // 前面有台阶/墙, 正常跳
-        let d = 0
-        for (let dy = 1; dy <= 10; dy++) { const b = bot.blockAt(front.offset(0, -dy, 0)); if (b && b.name === 'lava') { d = 99; break } if (b && (b.boundingBox === 'block' || b.name === 'water')) break; d = dy }
-        depth = Math.max(depth, d)
+      // 按实际速度方向采样将进入的格子(不用朝向斜扫3格: 绕桥转弯时斜前方是峡谷会误停, 隔离实测)
+      const sp = Math.hypot(v.x, v.z)
+      const front = pos().offset(v.x / sp * 1.5, 0, v.z / sp * 1.5).floored()
+      const frontBlk = bot.blockAt(front)
+      let danger = null
+      if (frontBlk && LANDING_HAZARDS.has(frontBlk.name)) danger = `前方${frontBlk.name}`
+      else if (!frontBlk || frontBlk.boundingBox !== 'block') { // 前面有台阶/墙正常跳, 不查
+        const r = landingVerdictAt(front, { maxScan: 16 })
+        if (!r.verdict.ok || r.heightDiff >= 3) danger = r.verdict.ok ? `前方下落${r.heightDiff}格` : r.verdict.reason
       }
-      if (depth >= 3) {
+      if (danger) {
         lastEdgeStopAt = Date.now()
-        log(`[防掉洞] 前方深坑${depth}+格, 急停潜行不盲走`)
-        try { bot.pathfinder.setGoal(null) } catch {}
+        log(`[防掉洞] ${danger}, 急停潜行不盲走`)
+        // 不清寻路目标: movements 本就不规划跳崖路径, 刹车后让寻路器自己绕; 手动冲刺靠清按键停
         bot.clearControlStates(); bot.setControlState('sneak', true); bot.setControlState('back', true)
         setTimeout(() => { try { bot.clearControlStates() } catch {} }, 700)
       }
     } catch {}
-  }, 300)
+  }, 150)
   if (edgeTimer.unref) edgeTimer.unref()
   const suffTimer = setInterval(async () => {
     try {
@@ -4617,7 +5169,12 @@ function attach (bot, opts = {}) {
         bot.clearControlStates()
         await equipBestTool(head)
         try { await digTimeout(head, 8000, 'escape') } catch {}
-        bot.setControlState('jump', true); bot.setControlState('forward', true)
+        const yaw2 = bot.entity.yaw || 0
+        const fwdCell2 = feet.offset(Math.round(-Math.sin(yaw2)) * 2, 0, Math.round(-Math.cos(yaw2)) * 2)
+        const f2 = bot.blockAt(fwdCell2)
+        bot.setControlState('jump', true)
+        if ((f2 && f2.boundingBox === 'block' && !LANDING_HAZARDS.has(f2.name)) || landingVerdictAt(fwdCell2, { maxHeightDiff: 2 }).verdict.ok)
+          bot.setControlState('forward', true) // 前方悬崖只原地跳出窒息, 不往前送
         setTimeout(() => bot.clearControlStates(), 800)
       }
     } catch {}
@@ -4732,7 +5289,7 @@ function attach (bot, opts = {}) {
 
 module.exports = { attach, CATALOG,
   _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
-    recordChestInMemory, findChestsForItem, developPlan, digLineClear, digGate, classifyDeath, deathLesson, mergeLesson, combatDecision, mineMethod, orePickable, ORE_PRIORITY, stoneKitPlan, dryExposedTarget, craftTablePlan, dispatchDecision, skillPriority, chestCategory, CHEST_CATEGORIES, cookedFoodCount, foodReserveStatus, travelGate, homeStatus, buildGate, protectedSpots, nearHome, mineSitePlan, isProtectedPos, isManMadeBlock, isNaturalDigBlock, mineSupplyGate, mineEntrancePlan, ensureMineRegistry, mineFinishReason, furnaceRecord, furnaceDue, upsertFurnace, fuelCountFor, furnaceInterruptDecision, cookBatchDecision, chestLootPlan, armorScore, armorPlan, PLACE_CATEGORIES, placeCategoryOf, recordPlace, findPlaces, recordRoute, findRoute, routeGate, woolForBed, cleanChatText,
+    recordChestInMemory, findChestsForItem, developPlan, digLineClear, digGate, classifyDeath, deathLesson, mergeLesson, classifyHitSource, heldKindOf, attackerText, combatDecision, mineMethod, orePickable, ORE_PRIORITY, stoneKitPlan, dryExposedTarget, craftTablePlan, dispatchDecision, skillPriority, chestCategory, CHEST_CATEGORIES, cookedFoodCount, foodReserveStatus, travelGate, homeStatus, buildGate, protectedSpots, nearHome, mineSitePlan, isProtectedPos, isManMadeBlock, isNaturalDigBlock, mineSupplyGate, mineEntrancePlan, ensureMineRegistry, mineFinishReason, furnaceRecord, furnaceDue, upsertFurnace, fuelCountFor, furnaceInterruptDecision, cookBatchDecision, huntSearchCandidates, huntSearchPick, huntStepTarget, huntPreyAllowed, chestLootPlan, armorScore, armorPlan, PLACE_CATEGORIES, placeCategoryOf, recordPlace, findPlaces, recordRoute, findRoute, routeGate, woolForBed, cleanChatText, chatCategory, chatGate,
     migrateHome, homeLoopDecision, houseMaterialGate, houseSiteCheck, houseCompleteness, shelterGate, skillTimeoutMs, interruptWrapDecision, HOUSE_NEEDS,
     goHomeReasonKey, goHomeCooldown, recordGoHomeFailure, clearGoHomeFailure, valuableHomeReason, collectSearchRadius, GO_HOME_COOLDOWN_MS, VALUABLE_HOME_MIN,
-    campClosureDecision, deathDropClearDecision, reflexInterruptDecision, modeDecision, smoothLookStep, lookAngles, wrapAngle, sprintDecision, followOffset, followStandPoint, CRITICAL_SKILLS } }
+    campClosureDecision, deathDropClearDecision, reflexInterruptDecision, modeDecision, smoothLookStep, lookAngles, wrapAngle, sprintDecision, followOffset, followStandPoint, CRITICAL_SKILLS, fallVerdict, fallDamageFor, movementsConfig, scanLanding, LANDING_HAZARDS } }
