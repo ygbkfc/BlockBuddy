@@ -219,13 +219,13 @@ namespace BlockBuddy
         Dictionary<string, object> Defaults()
         {
             Dictionary<string, object> b = new Dictionary<string, object>();
-            b["survivalFirst"] = true; b["chatFrequency"] = 5; b["prankFrequency"] = 2;
-            b["developmentStage"] = 1; b["buildHouse"] = false; b["homeX"] = ""; b["homeZ"] = "";
-            b["markX"] = 1337; b["markZ"] = -1577; b["followDistance"] = 2; b["autoSurvival"] = true;
+            b["chatFrequency"] = 5;
+            b["buildHouse"] = false; b["homeX"] = ""; b["homeZ"] = "";
+            b["markX"] = ""; b["markZ"] = ""; // 标记点由用户自己填, 默认留空 b["followDistance"] = 2; b["autoSurvival"] = true;
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["serverHost"] = ""; d["serverPort"] = 25565; d["serverVersion"] = "26.4";
             d["useViaProxy"] = true; d["viaProxyPort"] = 25568; d["botName"] = "BlockBuddy"; d["ownerName"] = "";
-            d["coreDir"] = @"D:\ygb13\Documents\work\muse-bot";
+            d["coreDir"] = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "muse-bot");
             d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
             d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["role"] = "default"; d["personalityCustom"] = "";
             d["behavior"] = b; d["skin"] = "卫衣少年.png"; d["theme"] = "system";
@@ -508,16 +508,13 @@ namespace BlockBuddy
             settings["role"] = roleItem != null ? roleItem.Tag.ToString() : "default";
             settings["skin"] = curSkin;
             Dictionary<string, object> b = Beh();
-            b["survivalFirst"] = F<CheckBox>("ChkSurvivalFirst").IsChecked == true;
             b["autoSurvival"] = F<CheckBox>("ChkAutoSurvival").IsChecked == true;
             b["buildHouse"] = F<CheckBox>("ChkBuildHouse").IsChecked == true;
             b["chatFrequency"] = ToInt(F<TextBox>("TxtChatFreq").Text, 5);
-            b["prankFrequency"] = ToInt(F<TextBox>("TxtPrankFreq").Text, 2);
             b["followDistance"] = ToInt(F<TextBox>("TxtFollow").Text, 2);
-            b["developmentStage"] = ToInt(F<TextBox>("TxtStage").Text, 1);
             b["homeX"] = F<TextBox>("TxtHomeX").Text.Trim(); b["homeZ"] = F<TextBox>("TxtHomeZ").Text.Trim();
-            b["markX"] = ToInt(F<TextBox>("TxtMarkX").Text, 1337);
-            b["markZ"] = ToInt(F<TextBox>("TxtMarkZ").Text, -1577);
+            b["markX"] = F<TextBox>("TxtMarkX").Text.Trim();
+            b["markZ"] = F<TextBox>("TxtMarkZ").Text.Trim();
             WriteSettingsFile();
             F<PasswordBox>("TxtAiKey").Password = S("aiApiKey") != "" ? KeyMask : "";
             F<TextBlock>("RunMsg").Text = "设置已保存";
@@ -552,13 +549,10 @@ namespace BlockBuddy
             F<TextBox>("TxtPersonalityCustom").Text = S("personalityCustom");
             foreach (ComboBoxItem it in F<ComboBox>("CmbRole").Items)
                 if (it.Tag.ToString() == (S("role") == "" ? "default" : S("role"))) F<ComboBox>("CmbRole").SelectedItem = it;
-            F<CheckBox>("ChkSurvivalFirst").IsChecked = BB("survivalFirst");
             F<CheckBox>("ChkAutoSurvival").IsChecked = BB("autoSurvival");
             F<CheckBox>("ChkBuildHouse").IsChecked = BB("buildHouse");
             F<TextBox>("TxtChatFreq").Text = BS("chatFrequency");
-            F<TextBox>("TxtPrankFreq").Text = BS("prankFrequency");
             F<TextBox>("TxtFollow").Text = BS("followDistance");
-            F<TextBox>("TxtStage").Text = BS("developmentStage");
             F<TextBox>("TxtHomeX").Text = BS("homeX"); F<TextBox>("TxtHomeZ").Text = BS("homeZ");
             F<TextBox>("TxtMarkX").Text = BS("markX"); F<TextBox>("TxtMarkZ").Text = BS("markZ");
             foreach (ComboBoxItem it in F<ComboBox>("CmbSkinModel").Items)
@@ -861,7 +855,7 @@ namespace BlockBuddy
                 if (!dragging) return;
                 Point p = e.GetPosition(host);
                 dragDist += Math.Abs(p.X - lastMouse.X) + Math.Abs(p.Y - lastMouse.Y);
-                yaw += (p.X - lastMouse.X) * 0.012;
+                yaw -= (p.X - lastMouse.X) * 0.012; // 左右跟手: 往左拖人物往左转 (相机轨道, 符号与直觉相反); pitch 上下不变
                 pitch = Math.Max(-1.2, Math.Min(1.2, pitch + (p.Y - lastMouse.Y) * 0.012));
                 lastMouse = p;
             };
@@ -1544,6 +1538,21 @@ namespace BlockBuddy
             return (botProc != null && !botProc.HasExited) || ExternalBotPid() > 0 ||
                 (HeartbeatFresh() && (DateTime.UtcNow - stoppedAtUtc).TotalSeconds > 120);
         }
+        // 资源限额: BelowNormal + 尾部4逻辑线程(i9 E核区), 其余留MC服务器/游戏
+        static void LimitResources(Process p)
+        {
+            try
+            {
+                p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                int n = Environment.ProcessorCount;
+                if (n >= 4 && n <= 30)
+                {
+                    int count = n >= 16 ? 4 : n >= 8 ? 2 : 1;
+                    p.ProcessorAffinity = (IntPtr)(((1 << count) - 1) << (n - count));
+                }
+            }
+            catch { }
+        }
         void StartBot()
         {
             if (BotRunning()) { Msg("机器人已经在运行"); return; }
@@ -1579,18 +1588,18 @@ namespace BlockBuddy
                         string jar = Path.Combine(core, @"viaproxy\ViaProxy-3.5.0.jar");
                         if (!File.Exists(jar)) { Msg("找不到 ViaProxy: " + jar); return; }
                         ProcessStartInfo vpsi = new ProcessStartInfo("java",
-                            "-Xms128M -Xmx512M -jar \"" + jar + "\" cli --bind-address 127.0.0.1:" + viaPort +
+                            "-Xms32M -Xmx256M -XX:ActiveProcessorCount=2 -jar \"" + jar + "\" cli --bind-address 127.0.0.1:" + viaPort +
                             " --backend-address " + S("serverHost") + ":" + S("serverPort") +
                             " --backend-version \"\\\"" + S("serverVersion") + "\\\"\"" +
                             " --auth-method NONE --frontend-online-mode false --log-ips false");
                         vpsi.WorkingDirectory = Path.Combine(core, "viaproxy");
                         vpsi.UseShellExecute = false; vpsi.CreateNoWindow = true;
-                        viaProc = Process.Start(vpsi);
+                        viaProc = Process.Start(vpsi); LimitResources(viaProc);
                         for (int i = 0; i < 30 && !PortListening(viaPort); i++) Thread.Sleep(1000);
                         if (!PortListening(viaPort)) { Msg("翻译工具 ViaProxy 没起来，检查服务器地址和 Java"); return; }
                     }
                     File.WriteAllText(cmdFile, "");
-                    ProcessStartInfo psi = new ProcessStartInfo("node", "\"" + Path.Combine(core, "bot.js") + "\"");
+                    ProcessStartInfo psi = new ProcessStartInfo("node", "--max-old-space-size=256 \"" + Path.Combine(core, "bot.js") + "\"");
                     psi.WorkingDirectory = core; psi.UseShellExecute = false; psi.CreateNoWindow = true;
                     psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
                     psi.EnvironmentVariables["MC_HOST"] = B("useViaProxy") ? "127.0.0.1" : S("serverHost");
@@ -1601,7 +1610,8 @@ namespace BlockBuddy
                     psi.EnvironmentVariables["MC_LOG_FILE"] = logFile;
                     if (S("ownerName") != "") psi.EnvironmentVariables["MC_OWNER"] = S("ownerName");
                     if (!BB("autoSurvival")) psi.EnvironmentVariables["MC_NO_AUTO"] = "1";
-                    botProc = Process.Start(psi);
+                    psi.EnvironmentVariables["UV_THREADPOOL_SIZE"] = "2";
+                    botProc = Process.Start(psi); LimitResources(botProc);
                     try { File.WriteAllText(Path.Combine(core, "bot.pid"), botProc.Id.ToString()); } catch { }
                     botProc.OutputDataReceived += delegate(object s2, DataReceivedEventArgs e)
                     { if (e.Data != null) try { File.AppendAllText(logFile, e.Data + "\n"); } catch { } };
@@ -2259,7 +2269,8 @@ namespace BlockBuddy
             t.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
             t.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
             t.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-            t.SetValue(FrameworkElement.MaxWidthProperty, 480.0);
+            // 420: 最小窗口时标题+徽标(约72)不超出列表内宽(约512), 徽标不被截掉
+            t.SetValue(FrameworkElement.MaxWidthProperty, 420.0);
             t.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             head.AppendChild(t);
             FrameworkElementFactory badge = new FrameworkElementFactory(typeof(Border));
@@ -2695,7 +2706,7 @@ namespace BlockBuddy
             statusSig = sig;
             string[] lines = Tail(logFile, 400);
             if (lines.Length == 0) lines = Tail(Path.Combine(S("coreDir"), "bot.log"), 200);
-            string pos = "-", hp = "-", food = "-", plan = "";
+            string pos = "-", hp = "-", food = "-", plan = "", auditMain = "-", auditCur = "-", auditBlock = "-", auditScore = "-"; int huntZero = 0;
             bool spawned = false;
             DateTime lastHeartbeatUtc = DateTime.MinValue;
             List<string> chat = new List<string>();
@@ -2717,6 +2728,10 @@ namespace BlockBuddy
                 }
                 if (l.Contains("spawned as")) spawned = true;
                 if (l.Contains("[bot] disconnected") || l.Contains("[bot] kicked")) spawned = false;
+                if (l.Contains("[主线]")) { int i = l.IndexOf("[主线]"); auditMain = l.Substring(i + 4).Trim(); }
+                if (l.Contains("[评分]")) { int i = l.IndexOf("[评分]"); auditScore = l.Substring(i + 4).Trim(); if (auditScore.Length > 150) auditScore = auditScore.Substring(0, 150); }
+                if (l.Contains("[develop]") && l.Contains("下一步")) { int i = l.IndexOf("下一步"); auditCur = l.Substring(i + 3).Trim(); if (auditCur.Length > 90) auditCur = auditCur.Substring(0, 90); }
+                if (l.Contains("[skill-result]") && l.Contains("\"skill\":\"hunt\"") && l.Contains("打猎0只")) huntZero++;
                 if (l.Contains("[chat]"))
                 {
                     Match c = Regex.Match(l, @"\[chat\]\s*<([^>]+)>\s*(.*)");
@@ -2765,10 +2780,18 @@ namespace BlockBuddy
                 : host == "" ? "未填服务器地址" : (S("botName") + " → " + host + ":" + S("serverPort"));
             F<TextBlock>("SideStatus").Text = "运行状态：" + stateText;
             F<TextBlock>("SidePos").Text = "位置：" + pos;
+            auditBlock = huntZero >= 2 ? "猎区零收获" + huntZero + "轮，扩圈探索/换食物来源"
+                : auditMain.Contains("食物16←当前") ? "食物储备卡点，先烤肉到16"
+                : auditMain.Contains("石套←当前") ? "石套未齐，先挖石合成核心件"
+                : auditMain.Contains("营地←当前") ? "营地/床未建成" : "主线推进中";
             F<TextBlock>("StatText").Text =
                 "运行状态：" + stateText + "\n大脑模式：" + aiMode +
                 "\n位置：" + pos + "    血量/饥饿：" + hp + " / " + food +
-                "\n当前计划：" + (plan == "" ? "-" : plan);
+                "\n当前计划：" + (plan == "" ? "-" : plan) +
+                "\n行为审计 评分：" + auditScore +
+                "\n主线：" + auditMain +
+                "\n当前目标：" + auditCur +
+                "\n卡点：" + auditBlock;
             List<string> logLines = new List<string>();
             if (chat.Count > 0) { logLines.AddRange(chat.GetRange(Math.Max(0, chat.Count - 30), Math.Min(30, chat.Count))); logLines.Add(""); }
             logLines.AddRange(Tail(logFile, 60)); // 日志上限: 聊天30+日志60, 且走Tail缓存

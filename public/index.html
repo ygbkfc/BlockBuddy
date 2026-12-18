@@ -27,6 +27,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <div class="stat"><div>在线<b id="stRun">-</b></div><div>大脑<b id="stAi" style="font-size:14px">-</b></div>
 <div>位置<b id="stPos">-</b></div><div>血量 / 饥饿<b id="stHp">-</b></div></div>
 <p class="note">当前计划：<span id="stPlan">-</span><br><span id="stNote"></span></p>
+<p class="note"><b>行为审计</b><br>评分：<b id="auScore">-</b><br>主线：<span id="auMain">-</span><br>当前目标：<span id="auCur">-</span><br>卡点：<b id="auBlock">-</b><br>最近失败：<span id="auFail">-</span></p>
 <div class="btns"><button class="btn" onclick="startBot()">▶ 启动 AI 陪玩</button><button class="btn stop" onclick="stopBot()">■ 停止</button>
 <button class="btn ghost" onclick="cmd('survival')">自己生存</button><button class="btn ghost" onclick="cmd('stop')">停下</button></div>
 <div class="msg" id="runMsg"></div>
@@ -59,7 +60,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <input type="file" id="importFile" accept=".json,application/json" style="display:none"></div>
 <div class="msg" id="selfMsg"></div>
 <div class="msg" id="aiMsg"></div>
-<label>试聊一句</label><div class="row"><input id="aiChatText" value="我们先去 1337,-1577 安家吧"><button class="btn ghost" onclick="chatAi()">问 AI</button></div>
+<label>试聊一句</label><div class="row"><input id="aiChatText" value="我们先去标记点安家吧"><button class="btn ghost" onclick="chatAi()">问 AI</button></div>
 <div class="msg" id="aiChatMsg"></div>
 <p class="note">走路砍树保命是机器人身体的基础生存逻辑，不是 AI 模型；云端 AI 只负责理解和说话，连不上自动退回基础模式，不会崩。</p>
 </section>
@@ -72,13 +73,10 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 </section>
 
 <section class="card"><h2>行为参数</h2>
-<label class="switch"><input type="checkbox" id="b_survivalFirst"> 保命优先（血低饿了先躲先吃）</label>
 <label class="switch"><input type="checkbox" id="b_autoSurvival"> 进服自动自主生存</label>
 <label class="switch"><input type="checkbox" id="b_buildHouse"> 允许建房（没定家地点前建议关）</label>
 <label>主动聊天频率 <span id="v_chat"></span></label><input type="range" id="b_chatFrequency" min="0" max="10">
-<label>调皮频率 <span id="v_prank"></span></label><input type="range" id="b_prankFrequency" min="0" max="10">
 <label>跟随距离（格）</label><input type="number" id="b_followDistance" min="1" max="8">
-<label>发育阶段（1 生存基础 → 5 药水）</label><input type="number" id="b_developmentStage" min="1" max="5">
 <div class="row"><div><label>家地点 X</label><input id="b_homeX" placeholder="未定"></div>
 <div><label>家地点 Z</label><input id="b_homeZ" placeholder="未定"></div></div>
 <div class="row"><div><label>标记地点 X</label><input id="b_markX" type="number"></div>
@@ -141,8 +139,8 @@ document.addEventListener('DOMContentLoaded',()=>{const f=$('importFile');if(f)f
 async function load(){const s=await api('/api/settings')
  for(const k of['serverHost','serverPort','serverVersion','botName','ownerName','coreDir','aiBaseUrl','aiApiKey','aiModel','personality','personalityCustom'])$(k).value=s[k]??''
  $('useViaProxy').checked=s.useViaProxy;$('aiEnabled').checked=s.aiEnabled;$('aiDailyLimit').value=s.aiDailyLimit??0
- const b=s.behavior;$('b_survivalFirst').checked=b.survivalFirst;$('b_autoSurvival').checked=b.autoSurvival;$('b_buildHouse').checked=b.buildHouse
- for(const k of['chatFrequency','prankFrequency','followDistance','developmentStage','homeX','homeZ','markX','markZ'])$('b_'+k).value=b[k]??''
+ const b=s.behavior;$('b_autoSurvival').checked=b.autoSurvival;$('b_buildHouse').checked=b.buildHouse
+ for(const k of['chatFrequency','followDistance','homeX','homeZ','markX','markZ'])$('b_'+k).value=b[k]??''
  syncRange();curSkin=s.skin;loadSkins();updateVersionHint(false)}
 
 const DIRECT_VERSIONS=['1.8.8','1.9.4','1.10.2','1.11.2','1.12.2','1.13.2','1.14.4','1.15.2','1.16.5','1.17.1','1.18.2','1.19','1.19.2','1.19.3','1.19.4','1.20.1','1.20.2','1.20.4','1.20.6','1.21.1','1.21.3','1.21.4','1.21.5','1.21.6','1.21.8','1.21.9','1.21.11','26.1']
@@ -166,8 +164,8 @@ async function refreshVersions(manual){
 refreshVersions(false)
 $('serverVersion').addEventListener('change',()=>updateVersionHint(true))
 $('useViaProxy').addEventListener('change',()=>updateVersionHint(false))
-function syncRange(){$('v_chat').textContent=$('b_chatFrequency').value;$('v_prank').textContent=$('b_prankFrequency').value}
-$('b_chatFrequency').oninput=syncRange;$('b_prankFrequency').oninput=syncRange
+function syncRange(){$('v_chat').textContent=$('b_chatFrequency').value}
+$('b_chatFrequency').oninput=syncRange
 function splitHostPort(raw){let s=(raw||'').trim().replace(/^[a-z]+:\/\//i,'').replace(/\/$/,'')
  const m=s.match(/^(?:\[([^\]]+)\]|([^:\s]+)):(\d{1,5})$/);if(!m)return false
  const p=+m[3];if(p<1||p>65535)return false
@@ -179,9 +177,9 @@ function collect(){splitHostPort($('serverHost').value);return{serverHost:$('ser
  botName:$('botName').value.trim()||'BlockBuddy',ownerName:$('ownerName').value.trim(),useViaProxy:$('useViaProxy').checked,aiDailyLimit:+$('aiDailyLimit').value||0,
  aiEnabled:$('aiEnabled').checked,aiBaseUrl:$('aiBaseUrl').value.trim(),aiApiKey:$('aiApiKey').value.trim(),aiModel:$('aiModel').value.trim(),
  personality:$('personality').value,personalityCustom:$('personalityCustom').value.trim(),skin:curSkin,
- behavior:{survivalFirst:$('b_survivalFirst').checked,autoSurvival:$('b_autoSurvival').checked,buildHouse:$('b_buildHouse').checked,
- chatFrequency:+$('b_chatFrequency').value,prankFrequency:+$('b_prankFrequency').value,followDistance:+$('b_followDistance').value||2,
- developmentStage:+$('b_developmentStage').value||1,homeX:$('b_homeX').value,homeZ:$('b_homeZ').value,markX:+$('b_markX').value||1337,markZ:+$('b_markZ').value||-1577}}}
+ behavior:{autoSurvival:$('b_autoSurvival').checked,buildHouse:$('b_buildHouse').checked,
+ chatFrequency:+$('b_chatFrequency').value,followDistance:+$('b_followDistance').value||2,
+ homeX:$('b_homeX').value,homeZ:$('b_homeZ').value,markX:$('b_markX').value,markZ:$('b_markZ').value}}}
 async function save(){const c=collect();if(c.aiBaseUrl&&!confirmAiUrl(c.aiBaseUrl)){$('saveMsg').innerHTML='<span class="err">已取消保存（接口域名未确认）</span>';return}c.confirmAiBaseUrl=true;const r=await api('/api/settings','POST',c);$('saveMsg').innerHTML=r.ok?'<span class="ok">已保存</span>':'<span class="err">保存失败</span>';if(r.ok)load()}
 async function startBot(){await save();const r=await api('/api/start','POST',{});$('runMsg').innerHTML=r.ok?'<span class="ok">'+r.message+'</span>':'<span class="err">'+r.error+'</span>'}
 async function stopBot(){const r=await api('/api/stop','POST',{});$('runMsg').textContent=r.message}
@@ -308,6 +306,7 @@ async function status(){try{const s=await api('/api/status')
  $('stRun').textContent=s.running?(s.spawned?'已进服':'启动中'):'没运行';$('stAi').textContent=s.aiMode
  $('stPos').textContent=s.pos?s.pos.join(', '):'-';$('stHp').textContent=(s.hp??'-')+' / '+(s.food??'-')
  $('stPlan').textContent=s.plan||'-';$('stNote').textContent=s.inventoryNote
+ if(s.audit){$('auScore').textContent=s.audit.scoreText||'-';$('auMain').textContent=s.audit.mainline;$('auCur').textContent=s.audit.currentAction;$('auBlock').textContent=s.audit.bottleneck;$('auFail').textContent=s.audit.recentFailures.length?s.audit.recentFailures.map(f=>f.skill+': '+f.detail).join('；'):'无'}
  if(s.aiUsage)$('aiUsage').textContent='今日用量：请求 '+s.aiUsage.requests+' 次（成功 '+s.aiUsage.ok+'），token 粗估 输入 '+s.aiUsage.estInputTokens+' / 输出 '+s.aiUsage.estOutputTokens+(s.aiUsage.limit?'，上限 '+s.aiUsage.limit+(s.aiUsage.overLimit?'（已超限，周期决策降频中）':''):'')
  $('chat').innerHTML=s.chat.length?s.chat.map(c=>'&lt;'+c.player+'&gt; '+c.text).join('<br>'):'还没聊天记录'
  $('chat').scrollTop=1e6}catch(e){}}
