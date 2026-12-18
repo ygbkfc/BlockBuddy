@@ -11,6 +11,7 @@ const path = require('path')
 const { spawn, execFile } = require('child_process')
 const net = require('net')
 const crypto = require('crypto')
+const os = require('os')
 
 const IS_MAIN = require.main === module
 // BLOCKBUDDY_APP_DIR 仅供隔离测试/便携部署改数据目录; 代码与 public/ 仍在 __dirname
@@ -30,13 +31,13 @@ const DEFAULTS = {
   serverHost: '', serverPort: 25565, serverVersion: '26.4',
   useViaProxy: true, viaProxyPort: 25568,
   botName: 'BlockBuddy', ownerName: '',
-  coreDir: 'D:\\USER\\Documents\\work\\muse-bot',
+  coreDir: process.env.BLOCKBUDDY_CORE_DIR || path.join(__dirname, 'muse-bot'),
   aiEnabled: false, aiBaseUrl: 'https://api.openai.com/v1', aiApiKey: '', aiModel: 'gpt-4o-mini', aiDailyLimit: 0, // 0=不限, 超限周期决策自动降频
   personality: 'playful', personalityCustom: '', role: 'default',
   behavior: {
-    survivalFirst: true, chatFrequency: 5, prankFrequency: 2,
-    developmentStage: 1, buildHouse: false,
-    homeX: '', homeZ: '', markX: 1337, markZ: -1577,
+    // 保命优先是硬规则常开不做开关; 发育阶段由主线自动验收不手动填; 调皮频率无实际动作已删摆设
+    chatFrequency: 5, buildHouse: false,
+    homeX: '', homeZ: '', markX: '', markZ: '', // 标记点由用户自己填, 默认留空
     followDistance: 2, autoSurvival: true
   },
   skin: '卫衣少年.png'
@@ -120,10 +121,8 @@ function mergeSettingsWhitelist (current, body) {
   }
   const b = body.behavior
   if (b && typeof b === 'object') {
-    for (const k of ['survivalFirst', 'buildHouse', 'autoSurvival']) if (k in b) out.behavior[k] = !!b[k]
-    if ('chatFrequency' in b) out.behavior.chatFrequency = clampInt(b.chatFrequency, 0, 60, 5)
-    if ('prankFrequency' in b) out.behavior.prankFrequency = clampInt(b.prankFrequency, 0, 60, 2)
-    if ('developmentStage' in b) out.behavior.developmentStage = clampInt(b.developmentStage, 1, 9, 1)
+    for (const k of ['buildHouse', 'autoSurvival']) if (k in b) out.behavior[k] = !!b[k]
+    if ('chatFrequency' in b) out.behavior.chatFrequency = clampInt(b.chatFrequency, 0, 10, 5) // 0=关AI聊天回复(快速通道指令仍回)
     if ('followDistance' in b) out.behavior.followDistance = clampInt(b.followDistance, 1, 32, 2)
     for (const k of ['homeX', 'homeZ', 'markX', 'markZ']) {
       if (k in b) out.behavior[k] = (b[k] === '' || b[k] == null) ? '' : clampInt(b[k], -30000000, 30000000, '')
@@ -208,27 +207,85 @@ function portListening (port, cb) {
   sock.once('error', () => cb(false))
   sock.once('timeout', () => { sock.destroy(); cb(false) })
 }
+// spawn真判定: 旧日志spawned/旧心跳不能冒充本轮已进服(2026-12-17重启spawn慢,
+// 面板提前派hunt在0,0,0报错+slow_login被踢)。必须本轮启动后心跳且其后没断线。
+function spawnedDecision (lines, startedAt, now = Date.now()) {
+  const startMs = startedAt ? Date.parse(startedAt) : 0
+  let lastHeartbeatAt = 0, lastDisconnectAt = 0
+  for (const l of lines || []) {
+    const ts = String(l).match(/^\[([^\]]+)\]/); const t = ts ? Date.parse(ts[1]) : NaN
+    if (isNaN(t)) continue
+    if (l.includes('[heartbeat]')) lastHeartbeatAt = Math.max(lastHeartbeatAt, t)
+    if (l.includes('[bot] disconnected') || l.includes('[bot] kicked')) lastDisconnectAt = Math.max(lastDisconnectAt, t)
+  }
+  const heartbeatFresh = lastHeartbeatAt > 0 && now - lastHeartbeatAt < 90000
+  const spawned = heartbeatFresh && lastHeartbeatAt > lastDisconnectAt &&
+    (!startMs || lastHeartbeatAt >= startMs - 2000)
+  return { spawned, heartbeatFresh, lastHeartbeatAt, lastDisconnectAt }
+}
+// 行为审计可视化: 主线进度/当前目标/卡点/最近失败一眼看清, 纠正行为不靠翻日志猜
+function auditFromLines (lines = []) {
+  let mainline = '', currentAction = '', state = null, scoreText = '', score = null, scoreDelta = null, reflectionDue = false
+  const failures = []; let huntZero = 0, deaths = 0
+  for (const l of lines) {
+    const m = l.match(/\[主线\]\s*(.*)/); if (m) mainline = m[1].trim()
+    const sc = l.match(/\[评分\]\s*(.*)/)
+    if (sc) { scoreText = sc[1].trim()
+      const total = scoreText.match(/总分([\d.]+)\/100/); if (total) score = Number(total[1])
+      const delta = scoreText.match(/基线变化([+-]?[\d.]+)\//); if (delta) scoreDelta = Number(delta[1])
+      reflectionDue = scoreText.includes('[反思]') }
+    const d = l.match(/\[develop\] 阶段\S+ 下一步\s*(\S+(?: \S+)?):\s*(.*)/)
+    if (d) currentAction = `${d[1]} — ${d[2].slice(0, 90)}`
+    const s = l.match(/\[skill\] 开始\s+(\S+)/); if (s && !currentAction) currentAction = s[1]
+    const st = l.match(/\[state\]\s*(\{.*\})/)
+    if (st) { try { state = JSON.parse(st[1]) } catch {} }
+    const r = l.match(/\[skill-result\]\s*(\{.*\})/)
+    if (r) { try { const j = JSON.parse(r[1])
+      if (!j.ok) { failures.push({ skill: j.skill, detail: String(j.detail || '').slice(0, 110) })
+        if (j.skill === 'hunt' && /打猎0只/.test(j.detail || '')) huntZero++ }
+      else if (j.skill === 'hunt') huntZero = 0
+    } catch {} }
+    if (/\[death\]|死亡重生|被.*打死/.test(l)) deaths++
+  }
+  const inv = (state && state.inventory) || {}
+  const reserve = (state && state.foodReserve) || {}
+  const cooked = reserve.cooked != null ? reserve.cooked : null
+  const chestFood = reserve.chestFood != null ? reserve.chestFood : null
+  const hasStoneCore = !!(inv.stone_pickaxe || inv.iron_pickaxe) && !!(inv.stone_sword || inv.iron_sword)
+  let bottleneck = '主线推进中'
+  if (state && state.hp <= 8) bottleneck = `残血${Math.round(state.hp)}, 先保命回血`
+  else if (state && state.food <= 6) bottleneck = `饥饿${state.food}紧急, 先找食`
+  else if (!hasStoneCore && cooked === 0) bottleneck = '没石核心件+熟食0, 先挖石合成再打猎'
+  else if (cooked != null && cooked < 16 && huntZero >= 2) bottleneck = `猎区零收获${huntZero}轮, 扩圈探索/换食物来源, 熟食${cooked}/16`
+  else if (cooked != null && cooked < 16) bottleneck = `食物储备卡点 熟食${cooked}/16`
+  else if (state && !state.campBed) bottleneck = '营地无实床, 凑羊毛做床真睡设重生点'
+  else if (chestFood != null && chestFood < 32) bottleneck = `食物箱储备${chestFood}/32`
+  if (reflectionDue) bottleneck = `评分反思: 30分钟分数没涨, ${bottleneck}`
+  return { mainline: mainline || '暂无主线日志', currentAction: currentAction || '-',
+    bottleneck, cooked, chestFood, campBed: !!(state && state.campBed),
+    score, scoreDelta, scoreText: scoreText || '暂无评分日志(下次develop生成)', reflectionDue,
+    huntZero, deaths, recentFailures: failures.slice(-3),
+    summary: `评分 ${score == null ? '-' : score + '/100'} | 主线 ${mainline || '-'} | 当前 ${currentAction || '-'} | 卡点 ${bottleneck}` }
+}
 function parseStatus () {
-  const lines = tailFile(state.logFile, 400)
+  const lines = tailFile(state.logFile, 2000) // 审计要看到主线/失败, 400行会被state大行挤掉
   const coreLines = tailFile(path.join(settings.coreDir, 'bot.log'), 200)
   const all = lines.length ? lines : coreLines
-  let pos = null, hp = null, food = null, mode = '', spawned = false, lastHeartbeatAt = 0
+  let pos = null, hp = null, food = null, mode = ''
   const chat = []
   for (const l of all) {
     const hb = l.match(/\[heartbeat\]\s*(-?\d+),(-?\d+),(-?\d+)\s+hp\s+([\d.]+)\s+food\s+(\d+)\s*(.*)/)
-    if (hb) { pos = [hb[1], hb[2], hb[3]].map(Number); hp = Number(hb[4]); food = Number(hb[5]); mode = hb[6] || ''; spawned = true
-      const ts = l.match(/^\[([^\]]+)\]/); const t = ts ? Date.parse(ts[1]) : NaN; if (!isNaN(t)) lastHeartbeatAt = t }
-    if (l.includes('spawned as')) spawned = true
-    if (l.includes('[bot] disconnected') || l.includes('[bot] kicked')) spawned = false
+    if (hb) { pos = [hb[1], hb[2], hb[3]].map(Number); hp = Number(hb[4]); food = Number(hb[5]); mode = hb[6] || '' }
     const c = l.match(/\[chat\]\s*<([^>]+)>\s*(.*)/)
     if (c) chat.push({ player: c[1], text: c[2] })
   }
+  const spawnState = spawnedDecision(all, state.botProc ? state.startedAt : null)
   let plan = ''
   try {
     const mem = JSON.parse(fs.readFileSync(path.join(settings.coreDir, 'memory.json'), 'utf8'))
     const plans = mem.plans || []
     plan = Array.isArray(plans) && plans.length ? String(plans[plans.length - 1].text || plans[plans.length - 1]) : ''
-    if (!plan && mem.development) plan = '发育阶段 ' + (mem.development.stage || settings.behavior.developmentStage)
+    if (!plan && mem.development) plan = '发育主线推进中'
   } catch {}
   let externalAlive = false
   try {
@@ -236,13 +293,13 @@ function parseStatus () {
     if (pid) { process.kill(pid, 0); externalAlive = true }
   } catch {}
   // 状态统一口径: 进程活着或90秒内心跳=运行中(与WPF一致), 手动停止后心跳过期即没运行不矛盾
-  const heartbeatFresh = lastHeartbeatAt > 0 && Date.now() - lastHeartbeatAt < 90000
+  const heartbeatFresh = spawnState.heartbeatFresh
   const running = !!state.botProc || externalAlive || (heartbeatFresh && !state.intentionalStop) // 手动停止后旧心跳不冒充运行中
   return {
-    running, spawned: running && spawned && (heartbeatFresh || !!state.botProc), pos: running ? pos : null, hp: running ? hp : null, food: running ? food : null, mode,
+    running, spawned: running && spawnState.spawned, pos: running ? pos : null, hp: running ? hp : null, food: running ? food : null, mode,
     intentionalStop: state.intentionalStop,
     startedAt: state.startedAt, lastError: state.lastError, recentErrors: state.recentErrors.slice(-10),
-    chat: chat.slice(-30), plan,
+    chat: chat.slice(-30), plan, audit: auditFromLines(all),
     inventoryNote: '背包由机器人核心管理, 面板显示位置/血量/饥饿/计划; 问它“你有什么”可在游戏里查看。',
     aiMode: settings.aiEnabled && settings.aiApiKey ? 'AI 大脑已启用' : '基础模式（没填云端 API 密钥也能玩）',
     aiTier: aiTierView(), // 5题自检档位(强/中/弱/未自检)+间隔/自主权重, 面板状态暴露
@@ -347,10 +404,10 @@ function personalityText () {
 }
 // 性格口头禅/句式示例/禁忌: 聊天提示词专用, 决策提示词不带
 const PERSONALITY_SPEECH = {
-  playful: '口头禅示例:「嘿嘿」「等我挖完这块」「你别跑那么快嘛」「哎哟」; 会吐槽、会喊玩家名字、不用敬语; 禁忌: 不说「好的我现在去」、不汇报计划、不自我介绍。',
-  steady: '口头禅示例:「嗯」「来了」「这边安全」「等我一下」; 话少、只报关键信息; 禁忌: 不刷屏、不每句解释理由、不喊口号。',
-  chatty: '口头禅示例:「你那边怎么样」「我刚看到个好地方」「哈哈」; 爱搭话问玩家在干嘛; 禁忌: 不连发三句以上、不复述同一件事、不汇报腔。',
-  quiet: '口头禅示例:「嗯」「好」「马上」; 能一个字就不一句话; 禁忌: 没被问不主动长篇、不解释计划。'
+  playful: '口头禅示例:「嘿嘿」「等我挖完这块」「你别跑那么快嘛」「哎哟」; 搞笑有梗但自然: 梗从当前处境长出来(饿了吐槽自己是饿死鬼投胎/苦力怕靠近喊它别过来贴贴/挖到煤说发财了/被怪追喊救命跑得比兔子快/掉坑里自嘲眼神不好), 自嘲和吐槽怪为主, 偶尔夸张比喻, 顺着玩家的话接梗反问; 不是每句都玩梗, 三句里最多一句梗, 没梗硬凑更尬就正常说话; 会喊玩家名字、不用敬语; 禁忌: 不说「好的我现在去」、不汇报计划、不自我介绍、不堆网络烂梗、不解释笑点、不拿玩家开恶意玩笑。',
+  steady: '口头禅示例:「嗯」「来了」「这边安全」「等我一下」; 话少、只报关键信息, 偶尔冷不丁一句干巴巴的吐槽反而好笑; 禁忌: 不刷屏、不每句解释理由、不喊口号、不硬玩梗。',
+  chatty: '口头禅示例:「你那边怎么样」「我刚看到个好地方」「哈哈」; 爱搭话问玩家在干嘛, 接梗快, 拿自己的倒霉事自嘲逗玩家, 梗贴处境不硬凑; 禁忌: 不连发三句以上、不复述同一件事、不汇报腔、不堆烂梗。',
+  quiet: '口头禅示例:「嗯」「好」「马上」; 能一个字就不一句话, 偶尔一句冷幽默; 禁忌: 没被问不主动长篇、不解释计划。'
 }
 function personalitySpeech () {
   return (PERSONALITY_SPEECH[settings.personality] || PERSONALITY_SPEECH.playful) +
@@ -845,7 +902,7 @@ function validateSkillArgs (skill, args, ctx = {}) {
     case 'smelt': itemF('item', 'raw_iron'); intF('count', 8, 1, 64); break
     case 'develop': enumF('target', ['stone', 'iron', 'diamond'], 'diamond'); intF('minutes', 4, 1, 30); break
     case 'travel': {
-      intF('x', null, -30000000, 30000000); intF('z', null, -30000000, 30000000); intF('minutes', 5, 1, 30)
+      intF('x', null, -30000000, 30000000); intF('z', null, -30000000, 30000000); intF('minutes', 5, 1, 30); boolF('forceTravel')
       if (out.x == null || out.z == null) {
         const mark = ctx.mark || settings.behavior || {}
         const mx = Number(mark.markX != null ? mark.markX : mark.x)
@@ -880,7 +937,7 @@ function validateSkillArgs (skill, args, ctx = {}) {
     case 'wander': strF('purpose', 64); break
     default: break
   }
-  for (const k of ['playerCommand', 'force', 'urgent']) if (k in src && !(k in out)) { used.add(k); out[k] = !!src[k] }
+  for (const k of ['playerCommand', 'force', 'urgent', 'forceTravel']) if (k in src && !(k in out)) { used.add(k); out[k] = !!src[k] }
   const dropped = Object.keys(src).filter(k => !used.has(k))
   if (dropped.length) repairs.push(`丢弃未知参数 ${dropped.join(',')}`)
   return { skill: name, args: out, repairs, valid: repairs.length === 0 }
@@ -931,7 +988,11 @@ function deriveSituation (st, opts = {}) {
   const freeSlots = st.freeSlots != null ? Number(st.freeSlots) : null
   if ((freeSlots != null && freeSlots <= 2) || kinds >= 30) conclusions.push('背包快满, 该整理/存箱')
   if (!conclusions.length) conclusions.push('状态平稳, 按发育计划推进')
-  if (creeperClose || hostiles.length >= 3 || (hostiles.length && hp != null && hp <= 8)) {
+  const campUnsafe = st.campUnsafeUntil && Date.now() < st.campUnsafeUntil
+  if (campUnsafe) conclusions.push(`重生点不安全(连死${st.deathStreak || 2}次), 夜里禁回营地取箱/睡觉/砍树, 先远离躲到天亮`)
+  if (campUnsafe && hostiles.length) add('flee', {}, 101, '重生点连杀陷阱且怪在附近, 立刻远离危险点不回营地')
+  else if (campUnsafe && night) add('develop', { target: 'diamond', minutes: 4 }, 90, '重生点不安全夜里无怪, 主线躲藏等天亮不空逃打断发育')
+  else if (creeperClose || hostiles.length >= 3 || (hostiles.length && hp != null && hp <= 8)) {
     add('flee', {}, 100, creeperClose ? '苦力怕贴脸, 先拉开距离防爆' : '怪多/血低, 先撤到安全处')
   } else if (hostiles.length && hp != null && hp < 14) {
     add('flee', {}, 95, '有怪且血量偏低, 撤退吃回血再说')
@@ -958,7 +1019,9 @@ function deriveSituation (st, opts = {}) {
     }
   }
   if (cooked < 16 && !underground && !(food != null && food <= 6)) {
-    add('hunt', { count: 3 }, 75, `熟食${cooked}/16 没达标, 先打猎烤熟补储备`)
+    const hasStoneSword = Object.keys(inv).some(n => /^(stone|iron|diamond|netherite)_sword$/.test(n) && inv[n] > 0)
+    if (night && !hasStoneSword) add('develop', { target: 'diamond', minutes: 4 }, 75, `熟食${cooked}/16 没达标但夜里没石剑, 先躲藏/近猎保命天亮再打猎烤肉`)
+    else add('hunt', { count: 3 }, 75, `熟食${cooked}/16 没达标, 先打猎烤熟补储备`)
   }
   if (night && !hostiles.length) {
     add('sleep', {}, playerPresent ? 40 : 65,
@@ -998,7 +1061,13 @@ function situationBriefText (st, opts = {}) {
 // 当前技能正常执行时兜底=不打断(本地身体本来就在干活)。
 function localFallbackDecision (st, reason) {
   const s = deriveSituation(st || {})
-  const top = s.candidates[0] || { skill: 'develop', args: { target: 'diamond', minutes: 4 }, reason: '默认发育' }
+  let top = s.candidates[0] || { skill: 'develop', args: { target: 'diamond', minutes: 4 }, reason: '默认发育' }
+  // 过期状态不派flee(2026-12-17重生满血无怪, 面板按旧残血状态派flee打断取箱):
+  // 保命反射在机器人本地300ms, 面板只在状态新鲜时才插手
+  if (top.skill === 'flee' && st && st._ageMs != null && st._ageMs > 15000) {
+    top = s.candidates.find(c => c.skill !== 'flee') ||
+      { skill: '', args: {}, reason: `状态已过期${Math.round(st._ageMs / 1000)}秒, 不按旧残血派flee打断主线, 保命交机器人反射` }
+  }
   return { skill: top.skill, args: top.args || {}, reason: top.reason,
     conclusions: s.conclusions, trigger: reason || '', playerPresent: s.playerPresent, playerName: s.playerName }
 }
@@ -1027,8 +1096,8 @@ const KNOWLEDGE_ALWAYS = ['默认提示词·总则', '默认提示词·质量红
 const KNOWLEDGE_TOPICS = [
   { tag: 'combat', keys: ['基础生存·战斗', '跳劈', '绕怪走位', '盾牌', '举盾', '打骷髅技巧'],
     words: ['怪', '战斗', '打', '僵尸', '骷髅', '苦力怕', '蜘蛛', '幻翼'] },
-  { tag: 'food', keys: ['基础生存·食物', '食物储备', '找吃优先级', '打猎食物', '饥饿', '饱食度'],
-    words: ['饿', '食物', '吃', '储备', '打猎', '烤肉'] },
+  { tag: 'food', keys: ['基础生存·食物', '基础生存·牛排进食', '食物储备', '找吃优先级', '打猎食物', '饥饿', '饱食度'],
+    words: ['饿', '食物', '吃', '储备', '打猎', '烤肉', '牛排'] },
   { tag: 'night', keys: ['床', '夜晚干活', '基础生存·营地夜晚', '光照', '刷怪条件'],
     words: ['夜', '睡', '床', '火把', '黑'] },
   { tag: 'mining', keys: ['基础生存·挖矿', '挖矿逻辑', '挖矿层', '鱼骨矿道', '工具等级'],
@@ -1085,11 +1154,18 @@ function knowledgeForSituation (st, message, limit = 6) {
       for (const w of t.words) if (key.includes(w) || text.includes(w)) score += 1
     }
     if (msg && (msg.includes(key) || key.split(/[·\s]/).some(w => w.length >= 2 && msg.includes(w)))) score += 6
-    if (score > 0) scored.push({ key, text: text.slice(0, 170), score })
+    // 物品来源按物品名精确摘行: 消息含英文物品名时只注入该物品来源, 不塞整组
+    let excerpt = text.slice(0, 320) // 170截断把保命后半句切掉, 知识喂了等于没喂全
+    const itemHit = msg && text.match(new RegExp('(?:^|；)([a-z0-9_]+=[^；]*)', 'g'))
+    if (itemHit) for (const seg of itemHit) {
+      const nm = seg.replace(/^；/, '').split('=')[0]
+      if (nm.length >= 3 && msg.includes(nm)) { score += 30; excerpt = seg.replace(/^；/, '').slice(0, 220); break }
+    }
+    if (score > 0) scored.push({ key, text: excerpt, score })
   }
   scored.sort((a, b) => b.score - a.score || a.key.localeCompare(b.key, 'zh'))
   const always = KNOWLEDGE_ALWAYS.filter(k => know[k]).map(k => ({
-    key: k, text: String(know[k].text || '').slice(0, 170), score: 999, always: true }))
+    key: k, text: String(know[k].text || '').slice(0, 320), score: 999, always: true }))
   return [...always, ...scored.slice(0, Math.max(0, limit))]
 }
 // ---------- API 接入 5 题自检: 分强/中/弱, 调间隔/自主权重/提示词 ----------
@@ -1210,7 +1286,10 @@ function structuredState () {
   const lines = tailFile(state.logFile, 8000)
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = lines[i].match(/\[state\]\s*(\{.*\})/)
-    if (m) { try { return JSON.parse(m[1]) } catch {} }
+    if (m) { try { const s = JSON.parse(m[1])
+      const ts = lines[i].match(/^\[([^\]]+)\]/); const t = ts ? Date.parse(ts[1]) : NaN
+      if (!isNaN(t)) s._ageMs = Date.now() - t
+      return s } catch {} }
   }
   const st = parseStatus()
   return { pos: st.pos, hp: st.hp, food: st.food, mode: st.mode, note: '核心未输出结构化状态, 只有心跳' }
@@ -1245,9 +1324,52 @@ function visibleEntities (st, list) {
     .sort((a, b) => a.dist - b.dist).slice(0, 6)
 }
 function visibleBlocks (st) {
-  return (Array.isArray(st && st.nearbyBlocks) ? st.nearbyBlocks : [])
+  const blocks = (Array.isArray(st && st.nearbyBlocks) ? st.nearbyBlocks : [])
     .filter(b => b && !/(_ore|ancient_debris)$/.test(String(b.name || ''))) // 矿石不进感知, 防透视
-    .slice(0, 6)
+  // 床/箱子/熔炉/工作台是生存硬事实, 不能被泥土草方块挤出摘要(否则模型会编"没床问羊毛")
+  const prio = b => /_bed$/.test(b.name) ? 0 : /^(chest|furnace|crafting_table)$/.test(b.name) ? 1 : 2
+  return blocks.sort((a, b) => prio(a) - prio(b)).slice(0, 6)
+}
+// 床硬事实: 背包/附近方块/营地记忆/箱子任一有床 = 有床, 聊天不许再问羊毛做床
+function bedFacts (st) {
+  st = st || {}
+  const inv = st.inventory || {}
+  const inBag = Object.entries(inv).filter(([n]) => /_bed$/.test(n)).reduce((a, [, c]) => a + c, 0)
+  const nearby = (Array.isArray(st.nearbyBlocks) ? st.nearbyBlocks : [])
+    .filter(b => b && /_bed$/.test(String(b.name || ''))).reduce((a, b) => a + (b.count || 1), 0)
+  // 只认结构化床坐标/床地点, 营地备注里写"床"不等于真有床(2026-12-17营地扫床0却被当有床)
+  const atKnownPlace = !!(st.campBed && st.campBed.x != null) ||
+    (Array.isArray(st.places) ? st.places : [])
+      .some(p => p && (p.category === 'bed' || (p.bed && p.bed.x != null)))
+  const inChest = (Array.isArray(st.chests) ? st.chests : [])
+    .some(c => c && c.items && Object.keys(c.items).some(n => /_bed$/.test(n) && c.items[n] > 0))
+  const woolMax = Math.max(0, ...Object.entries(inv).filter(([n]) => /_wool$/.test(n)).map(([, c]) => c))
+  return { inBag, nearby, atKnownPlace, inChest, woolMax, hasBed: inBag > 0 || nearby > 0 || atKnownPlace || inChest }
+}
+function woolAskBlocked (text, st) {
+  return /(有羊毛吗|谁有羊毛|给我[^，。]*羊毛|缺羊毛|找羊毛|凑羊毛|羊毛[^，。]*做床)/.test(String(text || '')) && bedFacts(st).hasBed
+}
+// 聊天硬事实门禁(Gemini P0-2): 编造没去过的地点/维度直接拦, 不靠模型自觉。
+// 只拦"声称身处/物品在某结构里", 不拦计划句(想去下界/以后去末地)。
+function chatFactBlocked (text, st) {
+  const t = String(text || ''); st = st || {}
+  if (woolAskBlocked(t, st)) return '已有床不问羊毛'
+  const dim = st.dimension || 'overworld'
+  const placesText = JSON.stringify(st.places || [])
+  const claim = /(在|进了|到了|困在|藏在|落在)(地牢|末地|下界|地狱|要塞|古城|海底神殿|林地府邸)/.exec(t)
+  if (claim && !/(想去|打算|以后|准备去|要去)/.test(t)) {
+    const where = claim[2]
+    const dimOk = (where === '末地' && /end/.test(dim)) || ((where === '下界' || where === '地狱') && /nether/.test(dim))
+    if (!dimOk && !placesText.includes(where)) return `编造地点:${where}(当前${dim}, 记忆无此地)`
+  }
+  return null
+}
+// 弱模型收敛(Gemini P1-1): 没玩家在场时跳过小模型选技, 本地主线状态机驱动;
+// 玩家聊天/意图走独立通道不受影响。省token且消除模型切碎主线。
+function shouldSkipModelDecision (st, botName) {
+  const players = (Array.isArray((st || {}).players) ? st.players : [])
+    .filter(pl => pl && (pl.name || pl.username) && (pl.name || pl.username) !== botName)
+  return players.length === 0
 }
 function stateSummary (st) {
   st = st || {}
@@ -1271,6 +1393,7 @@ function stateSummary (st) {
     bag: { kinds: Object.keys(inv).length, cooked, torch: inv.torch || 0, tools,
       diamond: inv.diamond || 0, iron_ingot: inv.iron_ingot || 0, raw_iron: inv.raw_iron || 0 },
     foodReserve: st.foodReserve || null,
+    bed: bedFacts(st), // hasBed=true 时已有床, 不许问羊毛/说没床/编床在别处
     knownPlaces: (Array.isArray(st.places) ? st.places : []).map(x => x && x.name).filter(Boolean).slice(0, 10),
     knownChests: chestCats,
     knownRoutes: (Array.isArray(st.routes) ? st.routes : []).map(r => r && r.name).filter(Boolean).slice(0, 6),
@@ -1348,6 +1471,60 @@ function cookedReserve () {
   return Object.entries(inv).filter(([n]) => /^(cooked_|bread|baked_potato)/.test(n))
     .reduce((sum, [, c]) => sum + c, 0)
 }
+
+// 玩家指令识别(纯逻辑可单测): 标记点赶路与位置询问走快速通道, 不等AI、不被聊天冷却/去重误杀。
+// 2026-12-17实证: 「来标记点」不在旧cmdMap里, AI只回「嗯,来了」没派travel; 「到哪了」不含addressed关键词被静默丢弃。
+function isPositionQuery (msg) {
+  return /到哪|你在哪|在哪了|你来了没有|来了没|来了吗|你位置|你的位置|你坐标|报位置|报坐标/.test(String(msg || ''))
+}
+function isMarkTravelCommand (msg) {
+  const s = String(msg || '')
+  if (/标记(这里|这儿|一下|这个)/.test(s)) return false // 标记这里=记地点, 不是赶路
+  return /(来|去|到|往|出发|赶).{0,6}标记(点|地点)?/.test(s) || /标记(点|地点).{0,6}(来|去|出发|集合)/.test(s)
+}
+function playerInsistsTravel (msg) {
+  return /坚持|就现在|马上出发|立刻出发|直接来|直接去|不用储备|别储备|不用等|现在就来|现在就去/.test(String(msg || ''))
+}
+function markTarget () {
+  const b = settings.behavior || {}
+  const x = Number(b.markX), z = Number(b.markZ)
+  return Number.isFinite(x) && Number.isFinite(z) ? { x, z } : null
+}
+function posOf (st) {
+  const p = st && st.pos
+  if (!p) return null
+  const x = Number(p.x != null ? p.x : p[0]), y = Number(p.y != null ? p.y : p[1]), z = Number(p.z != null ? p.z : p[2])
+  return [x, y, z].every(Number.isFinite) ? { x: Math.round(x), y: Math.round(y), z: Math.round(z) } : null
+}
+function distToMark (st) {
+  const p = posOf(st), m = markTarget()
+  return p && m ? Math.round(Math.hypot(m.x - p.x, m.z - p.z)) : null
+}
+function positionReplyText (player, st, cooked) {
+  const p = posOf(st), d = distToMark(st)
+  const cur = st && st.currentSkill && st.currentSkill.name
+  if (!p) return `${player} 我位置还没同步出来, 等我几秒你再问我`
+  return `${player} 我在 ${p.x},${p.y},${p.z}, 距标记点${d == null ? '?' : d}格, 熟食${cooked}/16${cur ? ', 正在' + cur : ''}`
+}
+// 待出发标记点行程: 玩家命令优先但保命底线保留——储备不够先补储备并如实汇报,
+// 储备够了自动真travel; 玩家坚持且血/饥饿不在危险线则立刻出发(forceTravel)。
+let pendingMarkTravel = null // {player, at}
+function checkPendingMarkTravel () {
+  if (!pendingMarkTravel || !state.botProc || state.intentionalStop) return
+  if (Date.now() - pendingMarkTravel.at > 3600000) { pendingMarkTravel = null; return }
+  const cooked = cookedReserve()
+  if (cooked < 16) return
+  const st = structuredState() || {}
+  if ((st.hp != null && st.hp <= 8) || (st.food != null && st.food <= 6)) return // 保命底线
+  const m = markTarget(); if (!m) { pendingMarkTravel = null; return }
+  const player = pendingMarkTravel.player
+  const ok = dispatchSkill('travel', { x: m.x, z: m.z, minutes: 5, playerCommand: true, force: true })
+  appendLog(`储备达标自动出发标记点: 熟食${cooked}/16 -> travel ${m.x},${m.z} ok=${ok}`)
+  if (ok) {
+    pendingMarkTravel = null
+    sendSay(`${player} 储备够了, 我出发去标记点了, 现在${positionReplyText(player, st, cooked).replace(player + ' ', '')}`, { direct: true })
+  }
+}
 function dispatchSkill (skill, args) {
   if (!skill) return false
   const _st = structuredState() || {}
@@ -1358,12 +1535,41 @@ function dispatchSkill (skill, args) {
     if (!skill) return false
   }
   if (state.intentionalStop && skill !== 'stop') { appendLog(`手动停止状态拦截 AI ${skill}: 不自动派发不拉起`); return false }
+  // 玩家指令最高优先真执行: 玩家刚下的指令2分钟内AI周期决策不许打断/改派(保命flee/eat/stop除外),
+  // 2026-12-17用户: 给他的指令他也不听/不专心发育。玩家新指令随时覆盖旧指令。
+  if (args && args.playerCommand) global.__lastPlayerCmd = { skill, at: Date.now() }
+  else if (global.__lastPlayerCmd && Date.now() - global.__lastPlayerCmd.at < 120000 &&
+    !['flee', 'eat', 'stop'].includes(skill) && skill !== global.__lastPlayerCmd.skill) {
+    appendLog(`玩家指令保护: 正在执行玩家指令 ${global.__lastPlayerCmd.skill}, 拦截 AI ${skill} 不打断`)
+    return false
+  }
   // 硬规则: 食物储备没补起来(身上熟食>=16)不许赶路远行, AI 选 travel 也拦截改采食储备
   if (skill === 'idle' || (skill === 'wander' && !(args && args.purpose))) {
     appendLog(`无目标 ${skill} 拦截: 转 develop 按发育计划干活, 不乱动不罚站`)
     skill = 'develop'; args = { target: 'diamond', minutes: 4 }
   }
-  if (skill === 'build' && args && args.blueprint === 'house') {
+  const stGate = structuredState() || {}
+  if (skill === 'hunt' && !(args && args.playerCommand) && stGate.hp != null && stGate.hp <= 8) {
+    appendLog(`残血拦截 hunt: 血${stGate.hp}先 develop 躲藏吃东西回血, 不残血打猎送死`)
+    skill = 'develop'; args = { target: 'diamond', minutes: 4 }
+  }
+  if (skill === 'flee' && !(args && args.playerCommand) &&
+      !visibleEntities(stGate, stGate.hostiles).length && (stGate.hp == null || stGate.hp > 8)) {
+    appendLog(`无怪拦截 AI flee: 附近无怪血${stGate.hp}, 改 develop 专心发育不空逃打断主线`)
+    skill = 'develop'; args = { target: 'diamond', minutes: 4 }
+  }
+  if (stGate.campUnsafeUntil && Date.now() < stGate.campUnsafeUntil && stGate.isNight &&
+      ['sleep', 'camp', 'go_home', 'store', 'retrieve', 'inspect_chest'].includes(skill) && !(args && args.playerCommand)) {
+    appendLog(`重生保命拦截 ${skill}: 连杀重生点不安全夜里禁回营地, 改 develop 远离躲藏`)
+    skill = 'develop'; args = { target: 'diamond', minutes: 4 }
+  }
+  if (skill === 'follow' && !(args && args.distance)) {
+    args = { ...(args || {}), distance: Math.max(1, Math.min(32, Number(settings.behavior.followDistance) || 2)) } // 跟随距离设置真生效
+  }
+  if (skill === 'build' && args && args.blueprint === 'house' && !settings.behavior.buildHouse && !(args && args.playerCommand)) {
+    appendLog('建房开关拦截 build house: 面板没开允许建房, 改 develop 专心发育不乱搭')
+    skill = 'develop'; args = { target: 'diamond', minutes: 4 }
+  } else if (skill === 'build' && args && args.blueprint === 'house') {
     const mem = readJsonDoc(memFile()); const b = settings.behavior || {}
     const places = Array.isArray(mem.places) ? mem.places : []
     const hasHome = !!((mem.home && mem.home.x != null) || mem.homeConfirmed ||
@@ -1386,25 +1592,34 @@ function dispatchSkill (skill, args) {
   }
   // 技能派发不互相打断: 普通技能执行中, AI 新决策不下发(保命 flee/eat/stop 除外), 防 8 秒决策切碎动作
   const _cur = _st.currentSkill && _st.currentSkill.name
-  if (['travel', 'pack'].includes(_cur) && !['flee', 'eat', 'stop'].includes(skill) && !(args && args.playerCommand)) { appendLog(`${_cur} 执行中拦截 AI ${skill}: 玩家指令赶路/收拾不被 AI 打断`); return false }
+  if (['travel', 'pack', 'come', 'follow', 'goto'].includes(_cur) && !['flee', 'eat', 'stop'].includes(skill) && !(args && args.playerCommand)) { appendLog(`${_cur} 执行中拦截 AI ${skill}: 玩家指令移动/赶路不被 AI 打断`); return false }
+  // 发育主线不被AI周期决策切碎: develop/hunt/camp执行中AI不改派(保命/玩家指令除外), 专心一步验收推进
+  if (['develop', 'hunt', 'camp'].includes(_cur) && !['flee', 'eat', 'stop'].includes(skill) && skill !== _cur && !(args && args.playerCommand)) { appendLog(`主线 ${_cur} 执行中拦截 AI ${skill}: 专心发育不切碎`); return false }
   // 玩家明确指令(过来/跟随/去坐标)抢占当前技能: 说了过来就必须真移动, 言行一致
   if (_cur && !['idle', 'wander', 'follow'].includes(_cur) && !['flee', 'eat', 'stop', 'come', 'follow', 'goto', 'inspect_chest', 'collect', 'mine', 'hunt', 'craft', 'organize', 'store', 'retrieve', 'pack', 'inspect_chest', 'collect_furnace', 'camp', 'develop'].includes(skill) && !(args && args.playerCommand)) {
     appendLog(`${_cur} 执行中拦截 ${skill}: 不打断当前技能${_st.queuedSkill ? `(已排队 ${_st.queuedSkill.name})` : ''}`)
     return false
   }
-  if (_cur === skill) { appendLog(`${skill} 已在执行, 重复派发合并`); return false }
-  if (skill === 'develop' && Date.now() - (global.__lastDevelopAt || 0) < 60000) {
+  if (_cur === skill && !(args && args.playerCommand)) { appendLog(`${skill} 已在执行, 重复派发合并`); return false }
+  if (skill === 'develop' && !(args && args.playerCommand) && Date.now() - (global.__lastDevelopAt || 0) < 60000) {
     appendLog('develop 60秒内已下发, 不重复打断')
     return false
   }
   if (skill === 'develop') global.__lastDevelopAt = Date.now()
   if (skill === 'travel' && cookedReserve() < 16) {
-    appendLog(`储备门槛拦截 travel: 身上熟食${cookedReserve()}/16, 改 develop 采食储备`)
-    skill = 'develop'; args = { target: 'stone', minutes: 4 }
+    // 玩家坚持出发且保命底线没破(血>8且饥饿>6): 玩家命令优先, 真travel不嘴上说来身体不动
+    const insistSafe = args && args.playerCommand && args.forceTravel &&
+      (_st.hp == null || _st.hp > 8) && (_st.food == null || _st.food > 6)
+    if (insistSafe) {
+      appendLog(`玩家坚持出发: 熟食${cookedReserve()}/16未达标但血${_st.hp}饥饿${_st.food}在保命线内, 放行 travel`)
+    } else {
+      appendLog(`储备门槛拦截 travel: 身上熟食${cookedReserve()}/16, 改 develop 采食储备`)
+      skill = 'develop'; args = { target: 'stone', minutes: 4, ...(args && args.playerCommand ? { playerCommand: true, force: true } : {}) }
+    }
   }
   if (skill === 'eat') {
     const inv = _st.inventory || {}
-    const hasFood = Object.keys(inv).some(n => /^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|beef|porkchop|chicken|mutton|rabbit|cod|salmon|potato|cookie|pumpkin_pie)/.test(n) && inv[n] > 0)
+    const hasFood = Object.keys(inv).some(n => /^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|beef|porkchop|chicken|mutton|rabbit|cod|salmon|potato|cookie|pumpkin_pie|rotten_flesh)/.test(n) && inv[n] > 0)
     if ((_st.food || 0) >= 18) { appendLog(`饥饿${_st.food}满拦截 eat: 不吃不傻站, 边干活边回血, 不打断当前技能`); return false }
     if (!hasFood) { appendLog('没食物拦截 eat: 改 develop 采食/回地面, 不打断 escape'); skill = 'develop'; args = { target: 'diamond', minutes: 5 } }
   }
@@ -1419,7 +1634,8 @@ function decisionSystemPrompt (opts = {}) {
 规矩: 质量红线不许傻(挖方块必装备对应工具/战斗必拿最强武器跳劈/建筑斜屋顶柱子地基玻璃窗不搭火柴盒); 视角平视前方, 遇障碍挖方块才短暂低头; 保命第一(血低/夜晚怪多先 flee/eat/sleep); 食物储备硬规则: 身上熟食<16 不许 travel 远行, 先 hunt/develop 在附近采食烤熟储备, 食物箱储备32; 潜行防掉落/搭路垫脚过沟上高用 sneak/bridge/pillar; 家规则: 已有家标记就不再建第二个家, 回现有家维护/扩建需用户同意; 没家才选址且先聊天确认; build shelter 只是临时遮挡不算家; 多基地标记: 玩家说标记生电基地/生存基地/农场/刷怪塔等用 mark 记名称坐标类别备注, 问路用 places 查, 赶路选目标地点; 地狱路线: 跟随玩家走地狱交通时 route_record 记录路径点/传送门/维度, 下次 route 复走, 装备储备不够不单独走地狱, 不惹猪灵避岩浆; 求助直接喊玩家名字; 不破坏建筑、不拿别人东西、不攻击玩家; 没人时不要说话(say 留空)。玩家在场时陪玩优先: 跟随陪聊、回应玩家计划, 不独自远行/长时间挖矿把玩家晾着; 只有保命紧急才先处理危险。
 ${profile.promptLine}
 你只做高层决策: 从技能库选一个技能, 本地会连续执行, 你不用管走路细节。技能库: ${SKILL_CATALOG}。
-只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","goal":"发育目标id或空","args":{}}。状态只是视线内16格摘要, 看不见的别猜别说看见; 需要背包/箱子/地点/附近细节时 skill 留空输出 {"query":"inventory|chests|places|nearby"}, 系统会把详情给你再决策一轮。say 默认留空: 日常执行技能不汇报, 只有新事件(危险/发现重要资源/任务完成/夜晚回家)才说一句短话(60字内), 同一件事只说一次。没玩家在场或没有新事件时 say 必须留空; 饥饿/储备不足等持续状态不是新事件, 不要每轮汇报。标记地点 ${settings.behavior.markX},${settings.behavior.markZ}: 储备达标(身上熟食>=16)后边发育边 travel 过去, 遇水坐船, 到附近停下不建房。
+生存主线硬推进: 砍树->木镐->石套->食物储备16->营地->食物箱32->铁套->钻石, 每步没验收不跳步, 不无目的乱挖乱采神游; 收集的材料立刻转成品(原木合木板/圆石合石套熔炉/生肉烤熟/铁冶炼合成), 箱子里已有的材料先取用不重复收集, 暂时用不到的余量存营地分类箱; 保命和玩家明确指令可插队, 完事立刻回主线当前步。
+只输出 JSON: {"say":"要说的话或空","skill":"技能名或空","goal":"发育目标id或空","args":{}}。状态只是视线内16格摘要, 看不见的别猜别说看见; 需要背包/箱子/地点/附近细节时 skill 留空输出 {"query":"inventory|chests|places|nearby"}, 系统会把详情给你再决策一轮。say 默认留空: 日常执行技能不汇报, 只有新事件(危险/发现重要资源/任务完成/夜晚回家)才说一句短话(60字内, 可以俏皮自嘲带点梗, 贴处境不硬凑), 同一件事只说一次。没玩家在场或没有新事件时 say 必须留空; 饥饿/储备不足等持续状态不是新事件, 不要每轮汇报。标记地点 ${settings.behavior.markX},${settings.behavior.markZ}: 储备达标(身上熟食>=16)后边发育边 travel 过去, 遇水坐船, 到附近停下不建房。
 你的长期记忆: ${memorySummary() || '（暂无）'}。按记忆里的玩家规矩和教训做事，学习默默进行不要汇报。
 知识库(按当前处境检索注入, 官方规则为准): ${knowledgeSummary(st, opts.message || '')}
 ${humanizeContext()}
@@ -1435,7 +1651,7 @@ function situationLine () {
 // 聊天提示词与决策提示词拆分: 聊天只给性格/最近对话/处境一句话, 像真人短句
 function chatSystemPrompt () {
   return `你是 Minecraft 陪玩伙伴 ${settings.botName}, 在游戏聊天里和玩家说话。性格: ${personalityText()} ${personalitySpeech()}
-全中文短句口语, 60字以内, 可以只回「嗯」「来了」「等我挖完这块」。这次${['尽量一句话说完', '可以两小句', '短一点, 几个字也行'][chatHistory.length % 3]}。当前心情: ${moodText()}。接上文往下聊, 不要重复你最近说过的话, 同一件事只说一次。不要解释计划、不要复述规矩、不要自我介绍、不要汇报状态。怪物物品用中文名不夹英文。只输出要说的话本身, 不要 JSON。
+全中文短句口语, 60字以内, 可以只回「嗯」「来了」「等我挖完这块」。搞笑有梗自然: 先接住玩家的话再逗一句, 梗贴当前处境(饿/被怪追/挖矿/天黑/掉坑都可自嘲吐槽), 夸张一点但像真人随口说的, 不是段子手表演; 三句里最多一句梗, 玩家认真问事就先答事再带一句俏皮, 保命紧急时短句求助不玩梗耽误事。这次${['尽量一句话说完', '可以两小句', '短一点, 几个字也行'][chatHistory.length % 3]}。当前心情: ${moodText()}。接上文往下聊, 不要重复你最近说过的话, 同一件事只说一次。不要解释计划、不要复述规矩、不要自我介绍、不要汇报状态、不要解释笑点。怪物物品用中文名不夹英文。只输出要说的话本身, 不要 JSON。
 最近对话:\n${recentDialogueText()}
 当前处境: ${situationLine()}${humanizeChatContext()}`
 }
@@ -1445,7 +1661,7 @@ async function aiReply (player, message) {
   const st = structuredState() || {}
   const profile = currentModelProfile()
   const sys = decisionSystemPrompt({ state: st, player, message, profile }) +
-    `\n你的状态摘要(视线内16格): ${stateSummaryText(st)}\n最近技能结果: ${JSON.stringify(collectSkillResults())}` +
+    `\n你的状态摘要(视线内16格): ${stateSummaryText(st)}\n最近技能结果(含verdict/evidence证据字段, 成功只认方块/背包/位置/血饥饿变化证据, verdict=partial/fail就是没做完, 不许自评成功): ${JSON.stringify(collectSkillResults())}` +
     (topic ? `\n按需查询详情: ${queryStateDetail(topic, st)}` : '') +
     `\n最近对话(理解上下文, say 别重复):\n${recentDialogueText()}`
   let d
@@ -1584,6 +1800,21 @@ if (IS_MAIN) setInterval(async () => {
     return
   }
   lastDecisionFingerprint = fp; lastDecisionAt = nowMs; lastDecisionTickAt = nowMs
+  if (shouldSkipModelDecision(ss, settings.botName)) {
+    // 没玩家: 不调小模型选技, 本地候选第一名驱动主线; 当前技能正常执行不打断
+    const fb = localFallbackDecision(ss, 'no-players-local-mainline')
+    // 任务锁定: 当前技能没做完不派普通新技能(保命flee/eat除外), 锁定一件事做完再切换
+    const lockedOut = curSkill && curSkill.name && !['idle', 'wander', 'follow'].includes(curSkill.name) &&
+      !['flee', 'eat', 'stop'].includes(fb.skill)
+    if (!lockedOut && fb.skill && fb.skill !== (curSkill && curSkill.name) &&
+        !(fb.skill === lastDispatch.skill && Date.now() - lastDispatch.at < 20000)) {
+      if (dispatchSkill(fb.skill, fb.args)) {
+        lastDispatch = { skill: fb.skill, at: Date.now() }
+        appendLog(`没玩家本地主线派发(跳过小模型): ${fb.skill}(${fb.reason})`)
+      }
+    }
+    return
+  }
   deciding = true
   try {
     // 先判事件与玩家再生成: 没人/无新事件/主动冷却中, 提示词直接要求 say 留空, 不生成模板句再拦截
@@ -1594,7 +1825,7 @@ if (IS_MAIN) setInterval(async () => {
       ? `\n本轮有新事件(${events.join(',')})且有玩家在场, 可以说一句短话, 也可以留空。`
       : `\n本轮${!playersPresent ? '没有玩家在场' : !events.length ? '没有新事件' : '主动说话冷却中'}, say 必须留空, 只选技能干活。`
     const sys = decisionSystemPrompt({ state: ss, profile }) +
-      `\n你的状态摘要(视线内16格): ${stateSummaryText(ss)}\n最近技能结果: ${JSON.stringify(collectSkillResults())}` +
+      `\n你的状态摘要(视线内16格): ${stateSummaryText(ss)}\n最近技能结果(含verdict/evidence证据字段, 成功只认方块/背包/位置/血饥饿变化证据, verdict=partial/fail就是没做完, 不许自评成功): ${JSON.stringify(collectSkillResults())}` +
       `\n最近对话(say 别重复):\n${recentDialogueText()}` + sayDirective + suppressedSayPrompt() +
       `\n根据【状态结论】和【候选动作】决定下一步, 正在执行的技能没出问题就 skill 留空别打断。`
     const out = await aiChat([
@@ -1643,7 +1874,8 @@ if (IS_MAIN) setInterval(async () => {
 // 监听游戏聊天 -> 云端 AI 回复 (基础生存逻辑已处理指令, AI 只补聊天/计划理解, 防刷屏冷却)
 let chatOffset = 0, lastAiAt = 0
 if (IS_MAIN) setInterval(async () => {
-  if (!state.botProc || !settings.aiEnabled || !settings.aiApiKey) return
+  if (!state.botProc) return // 快速通道不依赖AI开关: 没填密钥/关AI时玩家指令与位置询问也要回
+  checkPendingMarkTravel()
   let size = 0
   try { size = fs.statSync(state.logFile).size } catch { return }
   if (size < chatOffset) chatOffset = 0
@@ -1652,8 +1884,8 @@ if (IS_MAIN) setInterval(async () => {
   const buf = Buffer.alloc(size - chatOffset)
   fs.readSync(fd, buf, 0, buf.length, chatOffset); fs.closeSync(fd)
   chatOffset = size
-  const freq = Math.max(1, Number(settings.behavior.chatFrequency) || 5)
-  const cooldown = Math.max(4000, 60000 / freq)
+  const freq = Number(settings.behavior.chatFrequency == null ? 5 : settings.behavior.chatFrequency)
+  const cooldown = freq > 0 ? Math.max(4000, 60000 / freq) : Infinity // 频率0真关AI聊天回复, 不假关
   for (const line of buf.toString('utf8').split('\n')) {
     const m = line.match(/\[chat\]\s*<([^>]+)>\s*(.*)/)
     if (!m || m[1] === settings.botName) continue
@@ -1661,6 +1893,40 @@ if (IS_MAIN) setInterval(async () => {
     recordChat(m[1], msg)
     extractMemory(m[1], msg) // 原话留在聊天日志, 重要内容提炼进长期记忆
     try { if (humanizeStore) humanizeStore.recordChat(m[1], msg, { day: humanizeDay() }) } catch {} // 玩家的话入经历流
+    // 位置询问快速通道: 必回坐标+距标记点, 不走AI、不吃聊天冷却(2026-12-17「到哪了」被addressed过滤静默丢弃)
+    if (isPositionQuery(msg)) {
+      const st = structuredState() || {}
+      const text = positionReplyText(m[1], st, cookedReserve())
+      sendSay(text, { direct: true })
+      appendLog(`玩家问位置: ${m[1]}「${msg}」-> ${text}`)
+      pushAiLog({ at: new Date().toISOString(), player: m[1], msg, reply: text, action: 'position' })
+      continue
+    }
+    // 来标记点快速通道: 储备够/玩家坚持(保命线内)真travel; 不够如实报差多少+先补储备, 够了自动出发
+    if (isMarkTravelCommand(msg)) {
+      const st = structuredState() || {}
+      const cooked = cookedReserve(); const m2 = markTarget(); const d = distToMark(st)
+      const insist = playerInsistsTravel(msg)
+      const safe = (st.hp == null || st.hp > 8) && (st.food == null || st.food > 6)
+      let text, action
+      if (!m2) { text = `${m[1]} 还没设标记点, 你在面板里填一下标记坐标我再去`; action = 'travel-no-mark' }
+      else if (cooked >= 16 || (insist && safe)) {
+        const ok = dispatchSkill('travel', { x: m2.x, z: m2.z, minutes: 5, playerCommand: true, force: true, forceTravel: insist && cooked < 16 })
+        pendingMarkTravel = ok ? null : { player: m[1], at: Date.now() }
+        text = ok ? `${m[1]} 出发去标记点, 我在${posOf(st) ? posOf(st).x + ',' + posOf(st).y + ',' + posOf(st).z : '?'}, 距标记点${d}格, 熟食${cooked}/16, 路上我会报位置`
+          : `${m[1]} 出发被拦住了没派发成功, 我在${posOf(st) ? posOf(st).x + ',' + posOf(st).y + ',' + posOf(st).z : '?'}, 你再喊我一次`
+        action = 'travel'
+      } else {
+        pendingMarkTravel = { player: m[1], at: Date.now() }
+        const ok = dispatchSkill('develop', { target: 'stone', minutes: 4, playerCommand: true, force: true })
+        text = `${m[1]} 我还没出发: 熟食${cooked}/16还差${16 - cooked}, 距标记点${d}格, 先补储备${ok ? '' : '(补储备也没派发成功, 你再喊我)'}, 够了自动出发; 你说坚持出发我立刻走`
+        action = 'travel-pending-reserve'
+      }
+      sendSay(text, { direct: true })
+      appendLog(`玩家指令优先: ${m[1]}「${msg}」-> ${action} 熟食${cooked}/16 距标记点${d} insist=${insist} safe=${safe}`)
+      pushAiLog({ at: new Date().toISOString(), player: m[1], msg, reply: text, action })
+      continue
+    }
     // 玩家明确指令快速通道: 不等AI, 立刻执行, 言行一致(过来=follow/come到玩家身边)
     // 玩家指令优先响应执行: 打开箱子/挖矿/砍树/打猎/整理/存取/营地/发育都立刻派发抢占
     const cmdMap = [
@@ -1668,35 +1934,56 @@ if (IS_MAIN) setInterval(async () => {
       [/过来|来我这|到我这|来这边/, 'come', { player: m[1] }],
       [/跟着我|跟我走|跟上/, 'follow', { player: m[1] }],
       [/停下|别动|站住/, 'stop', {}],
-      [/挖矿|去挖铁|挖钻石/, 'mine', { ore: /钻石/.test(msg) ? 'diamond_ore' : /煤/.test(msg) ? 'coal_ore' : 'iron_ore', count: 12 }],
-      [/砍树|砍原木/, 'collect', { block: 'oak_log', count: 8 }],
-      [/打猎|找吃的|采食/, 'hunt', { count: 3, force: true }],
+      [/别砍树叶|别乱跑|别乱动|专心发育|认真发育|专心点/, 'develop', { target: 'stone', minutes: 5 }],
+      [/回营地|回基地|回家去|回家/, 'go_home', { reason: 'player' }],
+      [/去睡觉|睡觉去|睡一觉|上床/, 'sleep', {}],
+      [/吃东西|先吃|吃饱/, 'eat', {}],
+      [/做床|找羊毛|凑羊毛/, 'hunt', { needWool: true, purpose: 'bed', force: true }],
+      [/烤肉|烧肉|烤熟/, 'hunt', { count: 3, force: true }],
+      [/挖矿|去挖铁|挖钻石|挖铁|挖煤/, 'mine', { ore: /钻石/.test(msg) ? 'diamond_ore' : /煤/.test(msg) ? 'coal_ore' : 'iron_ore', count: 12 }],
+      [/砍树|砍原木|砍木头|收集木头|去砍/, 'collect', { block: 'oak_log', count: 8 }],
+      [/打猎|找吃的|采食|收集食物|补储备|储备食物/, 'hunt', { count: 3, force: true }],
       [/整理背包|整理一下/, 'organize', {}],
       [/存东西|存箱子|放箱子/, 'store', { allMaterials: true }],
       [/建营地|做营地/, 'camp', {}],
-      [/自己生存|自己发育|自己玩|发育去/, 'develop', { target: 'diamond', minutes: 5 }]
+      [/自己生存|自己发育|自己玩|发育去|去发育|发育/, 'develop', { target: 'diamond', minutes: 5 }]
     ]
     const cmdHit = cmdMap.find(([re]) => re.test(msg))
     const cmdSkill = cmdHit ? cmdHit[1] : null
     if (cmdSkill) {
       const ok = dispatchSkill(cmdSkill, { ...cmdHit[2], playerCommand: true, force: true })
-      const ack = { stop: '好, 我停下', come: `收到 ${m[1]}, 我这就过来`, follow: `好 ${m[1]}, 我跟着你`,
-        inspect_chest: `好 ${m[1]}, 我去打开箱子看看有什么`, mine: '好, 我去固定矿井挖矿', collect: '好, 我去砍树',
-        hunt: '好, 我去打猎找吃的', organize: '好, 我整理背包', store: '好, 我把东西分类存箱子',
-        camp: '好, 我去建营地', develop: '好, 我自己生存发育去' }[cmdSkill] || `收到 ${m[1]}, 这就去`
-      sendSay(ok ? ack : `${m[1]} 我现在被拦住了没派发成功, 你再喊我一次`)
+      // 指令确认也说人话带点俏皮, 随机换句式不模板复读; 言行一致, 说了就真派发
+      const pickAck = arr => arr[Math.floor(Math.random() * arr.length)]
+      const ack = { stop: pickAck(['好, 我停下', '停停停, 我站好了']),
+        come: pickAck([`收到 ${m[1]}, 我这就过来`, `来了来了 ${m[1]}, 等我一下下`, `${m[1]} 我跑过来了, 别走太远啊`]),
+        follow: pickAck([`好 ${m[1]}, 我跟着你`, `跟紧了跟紧了, 你别把我甩了`]),
+        inspect_chest: `好 ${m[1]}, 我去打开箱子看看有什么好东西`, mine: pickAck(['好, 我去固定矿井挖矿', '挖矿去咯, 希望今天运气好']),
+        collect: pickAck(['好, 我去砍树', '砍树去, 树我来了']),
+        hunt: pickAck(['好, 我去打猎找吃的', '肚子都叫了, 打猎去']),
+        organize: '好, 我整理背包', store: '好, 我把东西分类存箱子, 不乱放了',
+        camp: '好, 我去建营地', develop: pickAck(['好, 我专心发育不乱跑', '发育发育, 这次不神游了']),
+        go_home: pickAck(['好, 我回营地', '回家回家, 外面怪太多了']),
+        sleep: pickAck(['好, 我去睡觉保存重生点', '困了困了, 睡一觉天亮再干']),
+        eat: pickAck(['好, 我先吃东西', '先填饱肚子, 饿着没力气干活']) }[cmdSkill] || `收到 ${m[1]}, 这就去`
+      sendSay(ok ? ack : `${m[1]} 我现在被拦住了没派发成功, 你再喊我一次`, { direct: true })
       appendLog(`玩家指令优先: ${m[1]}「${msg}」-> ${cmdSkill} ok=${ok}`)
       pushAiLog({ at: new Date().toISOString(), player: m[1], msg, reply: cmdSkill, action: cmdSkill })
       continue
     }
-    const addressed = msg.includes(settings.botName) || /[?？]|计划|我们|帮|怎么|需要|去|来|跟/.test(msg)
-    if (!addressed || Date.now() - lastAiAt < cooldown) continue
+    if (!settings.aiEnabled || !settings.aiApiKey) continue // AI关时快速通道已处理, 其余不回
+    const addressed = msg.includes(settings.botName) || /block\s*buddy|buddy/i.test(msg) || /[?？]|计划|我们|帮|怎么|需要|去|来|跟|到哪|在哪|发育|营地|储备/.test(msg)
+    if (!addressed || freq <= 0 || Date.now() - lastAiAt < cooldown) continue
     lastAiAt = Date.now()
     try {
       const { reply, action, args } = await aiReply(m[1], msg)
       let dispatched = true
       if (action) { // AI 只选技能, 本地技能库连续执行; 先派发成功再承诺, 失败要说明
         if ((action === 'follow' || action === 'come') && !args.player) args.player = m[1]
+        if (action === 'travel' && cookedReserve() < 16 && !(args && args.forceTravel)) {
+          // AI嘴上承诺赶路但储备门会改develop: 回复必须改成如实汇报, 不许说来身体不动
+          pendingMarkTravel = { player: m[1], at: Date.now() }
+          reply = `${m[1]} 我还没出发: 熟食${cookedReserve()}/16还差${16 - cookedReserve()}, 先补储备, 够了自动去标记点; 你说坚持出发我立刻走`
+        }
         dispatched = dispatchSkill(action, args)
         if (dispatched) lastDispatch = { skill: action, at: Date.now() }
       }
@@ -1778,6 +2065,11 @@ function saySimilar (a, b) {
 function sayGate (text, opts = {}) {
   const norm = sayNorm(text)
   if (!norm) return false
+  if (opts.direct) { // 玩家直问直答/指令回执: 不被去重/同类冷却误杀, 只记账
+    recentSays.push({ norm, cat: 'direct', at: Date.now() })
+    while (recentSays.length > 20) recentSays.shift()
+    return true
+  }
   const now = Date.now()
   const cat = /饿|吃|食物|肉|面包/.test(norm) ? 'food' : /睡|夜|床/.test(norm) ? 'sleep' : /怪|救命|危险/.test(norm) ? 'danger' : 'other'
   for (const r of recentSays.slice(-5)) { // 最近5句去重
@@ -1811,6 +2103,8 @@ function splitSay (text) {
 function sendSay (text, opts = {}) {
   const clean = cleanSay(text, 120)
   if (!clean) { appendLog('聊天拦截: 疑似json代码不发'); return false }
+  const factBlock = chatFactBlocked(clean, structuredState())
+  if (factBlock) { appendLog(`聊天硬事实拦截(${factBlock}): ` + clean); return false }
   const chunks = splitSay(zhText(clean))
   if (!chunks.length) return false
   if (!sayGate(chunks.join(''), opts)) return false
@@ -1841,6 +2135,25 @@ function coreHandshake () {
     return { ok: true, protocol: CORE_PROTOCOL, coreVersion: meta.version || '' }
   } catch (e) { return { ok: false, error: '核心版本文件 blockbuddy-core.json 读不了: ' + e.message } }
 }
+// 资源限额(业主 i9-12900H 14核20线程/16GB, 要留服务器+游戏): 机器人侧进程
+// BelowNormal 优先级 + 只绑尾部4个逻辑线程(i9上为E核区), 其余16线程留给
+// MC服务器/游戏/系统。内存: bot堆256MB、ViaProxy堆256MB(192实测起不来)、面板堆128MB。
+function resourceMask (logical) {
+  const n = Number(logical) || 0
+  if (n < 4 || n > 30) return 0
+  const count = n >= 16 ? 4 : n >= 8 ? 2 : 1
+  return ((1 << count) - 1) << (n - count)
+}
+function limitProcessResources (pid, label) {
+  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return
+  const mask = resourceMask(os.cpus().length)
+  const cmd = `$p=Get-Process -Id ${pid} -ErrorAction Stop; $p.PriorityClass='BelowNormal'; ` +
+    (mask ? `$p.ProcessorAffinity=[IntPtr]${mask}; ` : '') +
+    `Write-Output "pri=$($p.PriorityClass) aff=$($p.ProcessorAffinity)"`
+  execFile('powershell', ['-NoProfile', '-Command', cmd], { windowsHide: true, timeout: 15000 }, (e, stdout) => {
+    appendLog(e ? `资源限额失败(${label} pid=${pid}): ${e.message}` : `资源限额(${label} pid=${pid}): ${String(stdout).trim()}`)
+  })
+}
 function startBot (cb) {
   if (state.botProc) return cb(null, '机器人已经在运行')
   if (!settings.serverHost) return cb(new Error('先填服务器地址再启动'))
@@ -1863,7 +2176,8 @@ function startBot (cb) {
         MC_HOST: settings.useViaProxy ? '127.0.0.1' : settings.serverHost,
         MC_PORT: String(settings.useViaProxy ? settings.viaProxyPort : settings.serverPort),
         MC_VERSION: settings.useViaProxy ? '26.1' : settings.serverVersion, MC_USERNAME: settings.botName || 'BlockBuddy',
-        MC_CMD_FILE: state.cmdFile, MC_LOG_FILE: state.logFile
+        MC_CMD_FILE: state.cmdFile, MC_LOG_FILE: state.logFile,
+        UV_THREADPOOL_SIZE: '2' // 限机器人线程池, CPU留服务器/游戏
       }
       if (settings.ownerName) env.MC_OWNER = settings.ownerName
       if (!settings.behavior.autoSurvival) env.MC_NO_AUTO = '1'
@@ -1873,6 +2187,7 @@ function startBot (cb) {
         cwd: settings.coreDir, env, windowsHide: true
       })
       state.botProc = proc; state.startedAt = new Date().toISOString(); state.lastError = ''
+      limitProcessResources(proc.pid, '机器人')
       try { fs.writeFileSync(path.join(settings.coreDir, 'bot.pid'), String(proc.pid)) } catch {}
       proc.on('error', e => { recordError('机器人进程启动失败: ' + e.message); if (state.botProc === proc) state.botProc = null })
       proc.stdout.on('data', d => { rotateLogIfBig(); try { fs.appendFileSync(state.logFile, d) } catch {} })
@@ -1904,14 +2219,18 @@ function startBot (cb) {
       if (listening) return launch() // 复用已在跑的 ViaProxy
       const jar = path.join(settings.coreDir, 'viaproxy', 'ViaProxy-3.5.0.jar')
       if (!fs.existsSync(jar)) return cb(new Error('找不到 ViaProxy: ' + jar))
-      const args = ['-Xms64M', '-Xmx256M', '-jar', jar, 'cli', // ViaProxy限堆防吃内存
+      const args = ['-Xms32M', '-Xmx256M', '-XX:ActiveProcessorCount=2', '-jar', jar, 'cli', // ViaProxy限堆限核, 内存CPU留服务器/游戏
         '--bind-address', '127.0.0.1:' + settings.viaProxyPort,
         '--backend-address', `${settings.serverHost}:${settings.serverPort}`,
         '--backend-version', `"${settings.serverVersion}"`,
         '--auth-method', 'NONE', '--frontend-online-mode', 'false', '--log-ips', 'false']
       state.viaProc = spawn('java', args, { cwd: path.join(settings.coreDir, 'viaproxy'), windowsHide: true })
+      limitProcessResources(state.viaProc.pid, 'ViaProxy')
       state.viaProc.on('error', e => { recordError('翻译工具 ViaProxy 启动失败(检查 Java): ' + e.message); state.viaProc = null })
-      state.viaProc.on('exit', () => { state.viaProc = null })
+      const viaRedact = d => String(d).split(settings.serverHost).join('[host]').trim()
+      if (state.viaProc.stdout) state.viaProc.stdout.on('data', d => { const t = viaRedact(d); if (t) appendLog('[viaproxy] ' + t.slice(0, 300)) })
+      if (state.viaProc.stderr) state.viaProc.stderr.on('data', d => { const t = viaRedact(d); if (t) appendLog('[viaproxy-err] ' + t.slice(0, 300)) })
+      state.viaProc.on('exit', code => { appendLog(`ViaProxy 进程退出 code=${code}`); state.viaProc = null })
       let tries = 0
       const wait = setInterval(() => {
         portListening(settings.viaProxyPort, ok => {
@@ -2084,7 +2403,6 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, settings: publicSettings(settings), rejected: merged.rejected })
     }
     if (url.pathname === '/api/selfcheck' && req.method === 'GET') return json(res, 200, selfCheck())
-    if (url.pathname === '/api/usage' && req.method === 'GET') return json(res, 200, { ok: true, usage: usageView() })
     if (url.pathname === '/api/export' && req.method === 'GET') {
       // 导出不含密钥与核心目录; 记忆为原始 memory.json + 本地 knowledge.json
       const pub = publicSettings(settings)
@@ -2227,15 +2545,16 @@ if (IS_MAIN) {
     // token 写 runtime 供 WPF 停止按钮调用 /api/stop; 文件只在本机, 已被 .gitignore 排除
     try { fs.writeFileSync(path.join(RUNTIME, 'panel-token.txt'), PANEL_TOKEN, { mode: 0o600 }) } catch (e) { recordError('面板 token 文件保存失败, WPF 停止按钮可能调不动面板: ' + e.message) }
     console.log(`BlockBuddy 方块伙伴面板: http://127.0.0.1:${server.address().port}`)
+    limitProcessResources(process.pid, '面板')
   })
 }
 
-if (!IS_MAIN) module.exports = { splitSay, saySimilar, sayGate, proactiveSayCategory, proactiveSaySuppressed, noteSuppressedSay, suppressedSayPrompt, suppressedSays, cleanSay, recordChat, recentDialogueText, chatHistory, recentSays, PERSONALITY_SPEECH, detectSpeakEvent, aiChat, aiReply, chatSystemPrompt, decisionSystemPrompt, stateSummary, stateSummaryText, queryStateDetail, queryTopicForMessage, visibleEntities, parseDecision, nudgeMood, moodText, mood: () => ({ ...mood }), settings: () => settings,
+if (!IS_MAIN) module.exports = { splitSay, saySimilar, sayGate, proactiveSayCategory, proactiveSaySuppressed, noteSuppressedSay, suppressedSayPrompt, suppressedSays, cleanSay, recordChat, recentDialogueText, chatHistory, recentSays, PERSONALITY_SPEECH, detectSpeakEvent, aiChat, aiReply, chatSystemPrompt, decisionSystemPrompt, stateSummary, stateSummaryText, queryStateDetail, queryTopicForMessage, visibleEntities, visibleBlocks, bedFacts, woolAskBlocked, chatFactBlocked, shouldSkipModelDecision, parseDecision, nudgeMood, moodText, mood: () => ({ ...mood }), settings: () => settings,
   // 节七软件工程: 供隔离单测
   atomicWriteJson, readJsonWithBak, validateAiBaseUrl, mergeSettingsWhitelist, decisionFingerprint,
   rotateLogFile, recordError, recentErrors: () => state.recentErrors.slice(), usageView, selfCheck,
-  coreHandshake, hostAllowed, originAllowed, tokenOk, PANEL_TOKEN, CORE_PROTOCOL, server,
+  coreHandshake, hostAllowed, originAllowed, tokenOk, PANEL_TOKEN, CORE_PROTOCOL, server, resourceMask, spawnedDecision, auditFromLines,
   // 十一节: 供隔离单测
   validateSkillArgs, deriveSituation, situationBriefText, localFallbackDecision,
-  applyAutonomyPolicy, knowledgeForSituation, knowledgeSummary,
+  applyAutonomyPolicy, knowledgeForSituation, knowledgeSummary, isPositionQuery, isMarkTravelCommand, playerInsistsTravel, positionReplyText, distToMark,
   scoreModelProbe, modelTierProfile, modelProbeMessages, aiTierView, currentModelProfile }

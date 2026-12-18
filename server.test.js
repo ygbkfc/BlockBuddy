@@ -70,7 +70,7 @@ async function startPanel (appDir) {
     assert.strictEqual(settings.coreDir, 'D:\\keep')
     assert.strictEqual(settings.hacker, undefined)
     assert.strictEqual(settings.serverPort, 65535)
-    assert.strictEqual(settings.behavior.chatFrequency, 60)
+    assert.strictEqual(settings.behavior.chatFrequency, 10) // 与界面0-10一致, 0=关AI聊天回复
     assert.strictEqual(settings.behavior.evilBehavior, undefined)
     assert.ok(rejected.includes('coreDir') && rejected.includes('hacker'))
   })
@@ -189,6 +189,9 @@ async function startPanel (appDir) {
       assert.ok(keys.length <= 9, '检索注入有上限, 不全量塞: ' + keys.length)
     }
     assert.notDeepStrictEqual(night, mine)
+    const steak = srv.knowledgeForSituation(
+      { pos: { x: 0, y: 64, z: 0 }, hp: 20, food: 12, inventory: { cooked_beef: 3 }, players: [] }, '饥饿12了有牛排')
+    assert.ok(steak.some(e => e.key === '基础生存·牛排进食' && e.text.includes('12+8=20')), '饥饿12牛排知识被模型决策检索引用: ' + steak.map(e => e.key).join(','))
   })
 
   await ok('十一节5题自检分强中弱 + 间隔/自主权重/提示词档位', () => {
@@ -235,6 +238,11 @@ async function startPanel (appDir) {
     const view = srv.aiTierView()
     assert.strictEqual(view.tier, 'unknown'); assert.strictEqual(view.label, '未自检')
     assert.strictEqual(view.decisionIntervalMs, 12000); assert.strictEqual(view.autonomyWeight, 0.55)
+    // 生存主线硬推进 + 说话搞笑有梗自然(2026-12-17用户)
+    assert.ok(prompt.includes('生存主线硬推进') && prompt.includes('收集的材料立刻转成品'))
+    const chatPrompt = srv.chatSystemPrompt()
+    assert.ok(chatPrompt.includes('搞笑有梗自然') && chatPrompt.includes('三句里最多一句梗'))
+    assert.ok(srv.PERSONALITY_SPEECH.playful.includes('梗从当前处境长出来'))
   })
 
   // ---- 集成: 临时目录面板 ----
@@ -294,9 +302,7 @@ async function startPanel (appDir) {
       assert.ok(Array.isArray(sc.json.checks) && sc.json.checks.length >= 6)
       assert.ok(sc.json.checks.some(c => /鉴权/.test(c.name) && c.ok))
       assert.ok(sc.json.checks.some(c => /模型档位/.test(c.name)), '自检暴露模型档位')
-      const u = await req(panel.port, 'GET', '/api/usage', { headers: auth })
-      assert.strictEqual(u.status, 200)
-      assert.strictEqual(typeof u.json.usage.requests, 'number')
+      assert.strictEqual(typeof sc.json.aiUsage.requests, 'number', '用量并入自检, 不留无人调用的接口')
       const st = await req(panel.port, 'GET', '/api/status', { headers: auth })
       assert.strictEqual(st.status, 200)
       assert.ok(st.json.aiTier && st.json.aiTier.label, '面板状态暴露档位')
@@ -334,6 +340,88 @@ async function startPanel (appDir) {
       const sc = await req(panel.port, 'GET', '/api/selfcheck', { headers: auth })
       assert.ok(sc.json.recentErrors.some(e => /恢复/.test(e.error)), '恢复应记关键错误日志')
     } finally { panel.proc.kill() }
+  })
+
+
+  await ok('标记点/位置快速通道识别: 来标记点派travel, 到哪必回, 标记这里不误判', () => {
+    assert.strictEqual(srv.isMarkTravelCommand('来标记点'), true)
+    assert.strictEqual(srv.isMarkTravelCommand('去标记地点集合'), true)
+    assert.strictEqual(srv.isMarkTravelCommand('标记这里'), false)
+    assert.strictEqual(srv.isMarkTravelCommand('过来找我'), false)
+    assert.strictEqual(srv.isPositionQuery('到哪了'), true)
+    assert.strictEqual(srv.isPositionQuery('Block buddy你到哪了'), true)
+    assert.strictEqual(srv.isPositionQuery('你在哪'), true)
+    assert.strictEqual(srv.isPositionQuery('你来了没有'), true)
+    assert.strictEqual(srv.playerInsistsTravel('坚持出发, 现在就来标记点'), true)
+    const txt = srv.positionReplyText('Aneglectedboy', { pos: { x: -59, y: 75, z: 39 }, currentSkill: { name: 'hunt' } }, 0)
+    assert.ok(txt.includes('-59,75,39') && txt.includes('距标记点') && txt.includes('熟食0/16'), txt)
+    // direct直答不被去重杀: 同句连发两次都放行
+    assert.strictEqual(srv.sayGate(txt, { direct: true }), true)
+    assert.strictEqual(srv.sayGate(txt, { direct: true }), true)
+    const v = srv.validateSkillArgs('travel', { x: 100, z: -200, playerCommand: true, force: true, forceTravel: true }, {})
+    assert.strictEqual(v.args.forceTravel, true)
+  })
+
+  await ok('有床不问羊毛: 床硬事实进摘要, 附近床不被泥土挤掉, 问羊毛拦截', () => {
+    const st = { inventory: {}, nearbyBlocks: [{ name: 'dirt', count: 120 }, { name: 'grass_block', count: 54 }, { name: 'stone', count: 16 }, { name: 'dark_oak_leaves', count: 4 }, { name: 'leaf_litter', count: 1 }, { name: 'short_grass', count: 1 }, { name: 'white_bed', count: 3 }],
+      places: [{ name: '生存基地', category: 'survival_base', note: '安全营地: 床/分类箱' }], chests: [] }
+    assert.strictEqual(srv.bedFacts(st).hasBed, true)
+    assert.strictEqual(srv.bedFacts(st).nearby, 3)
+    assert.ok(srv.visibleBlocks(st).some(b => b.name === 'white_bed'), '床必须进可见摘要')
+    assert.strictEqual(srv.stateSummary(st).bed.hasBed, true)
+    assert.strictEqual(srv.woolAskBlocked('Aneglectedboy 你有羊毛吗，我想做床睡觉保存重生点', st), true)
+    assert.strictEqual(srv.woolAskBlocked('你有羊毛吗', { inventory: {}, nearbyBlocks: [], places: [], chests: [] }), false)
+    assert.strictEqual(srv.woolAskBlocked('我有床了，今晚睡营地', st), false)
+    // 营地备注写"床"不等于真有床: 扫床0时不许假报有床拦羊毛需求
+    const noteOnly = { inventory: {}, nearbyBlocks: [], chests: [],
+      places: [{ name: '生存基地', category: 'survival_base', note: '安全营地: 床/分类箱/火把/围墙' }] }
+    assert.strictEqual(srv.bedFacts(noteOnly).hasBed, false, '备注床假阳性')
+    assert.strictEqual(srv.bedFacts({ ...noteOnly, campBed: { x: -128, y: 83, z: 75 } }).hasBed, true, '结构化营地床才算有床')
+  })
+  await ok('Gemini新方案: 聊天编造地点拦截+没玩家跳过小模型选技', () => {
+    const st = { inventory: {}, nearbyBlocks: [], places: [], chests: [], dimension: 'overworld' }
+    assert.ok(srv.chatFactBlocked('哈哈我床还在地牢里呢', st), '编造地牢拦')
+    assert.ok(srv.chatFactBlocked('我现在在下界挖石英', st), '主世界编下界拦')
+    assert.strictEqual(srv.chatFactBlocked('以后想去下界看看', st), null, '计划句不拦')
+    assert.strictEqual(srv.chatFactBlocked('我现在在下界', { ...st, dimension: 'the_nether' }), null, '真在下界不拦')
+    assert.strictEqual(srv.shouldSkipModelDecision({ players: [] }, 'BlockBuddy'), true, '没玩家跳过模型')
+    assert.strictEqual(srv.shouldSkipModelDecision({ players: [{ name: 'BlockBuddy' }] }, 'BlockBuddy'), true, '只有自己跳过')
+    assert.strictEqual(srv.shouldSkipModelDecision({ players: [{ name: 'Steve' }] }, 'BlockBuddy'), false, '有玩家走模型聊天决策')
+  })
+
+  await ok('DeepSeek评审P0: spawn慢旧心跳不冒充本轮进服, 不提前派技能', () => {
+    const start = '2026-12-17T12:32:47.000Z'; const now = Date.parse('2026-12-17T12:33:00.000Z')
+    const old = ['[2026-12-17T12:32:38.000Z] [heartbeat] -114,78,25 hp 20 food 20',
+      '[2026-12-17T12:32:43.000Z] [app] 手动停止机器人']
+    assert.strictEqual(srv.spawnedDecision(old, start, now).spawned, false, '本轮启动前心跳不算spawn')
+    const fresh = [...old, '[2026-12-17T12:32:55.000Z] [heartbeat] -114,78,25 hp 20 food 20']
+    assert.strictEqual(srv.spawnedDecision(fresh, start, now).spawned, true, '本轮心跳才算spawn')
+    const kicked = [...fresh, '[2026-12-17T12:32:58.000Z] [bot] kicked: slow_login']
+    assert.strictEqual(srv.spawnedDecision(kicked, start, now).spawned, false, '心跳后被踢不算spawn')
+  })
+
+  await ok('行为审计: 主线/当前目标/卡点/最近失败可视化', () => {
+    const a = srv.auditFromLines([
+      '[主线] 1砍树✓ 2木镐✓ 3石套✓ 4食物16←当前(熟食0/16) 5营地',
+      '[develop] 阶段stone 下一步 hunt: 饥饿9没食物采食',
+      '[state] {"hp":13,"food":9,"inventory":{"stone_pickaxe":1,"stone_sword":1},"foodReserve":{"cooked":0,"chestFood":0},"campBed":null}',
+      '[skill-result] {"skill":"hunt","ok":false,"detail":"采食储备 熟食0/18 打猎0只"}',
+      '[skill-result] {"skill":"hunt","ok":false,"detail":"采食储备 熟食0/18 打猎0只"}'])
+    assert.ok(a.mainline.includes('食物16'), '主线进度')
+    assert.ok(a.currentAction.includes('hunt'), '当前目标')
+    assert.ok(a.bottleneck.includes('零收获2轮'), '卡点: ' + a.bottleneck)
+    assert.strictEqual(a.recentFailures.length, 2)
+    const scored = srv.auditFromLines([
+      '[评分] 总分40/100 石套30/30 烤肉0/30(熟食0/16生肉0) 食物箱0/20(0/32) 营地床0/10 生存10/10 纠正:扩圈找猎区 | 基线变化+0/30分钟 | [反思] 30分钟分数没涨',
+      '[state] {"hp":20,"food":20,"inventory":{"stone_pickaxe":1,"stone_sword":1},"foodReserve":{"cooked":0,"chestFood":0},"campBed":null}'])
+    assert.strictEqual(scored.score, 40, '审计解析总分')
+    assert.strictEqual(scored.scoreDelta, 0, '审计解析基线变化')
+    assert.strictEqual(scored.reflectionDue, true, '审计解析反思触发')
+    assert.ok(scored.bottleneck.includes('评分反思'), '反思进卡点')
+    const stale = srv.localFallbackDecision({ hp: 7, food: 20, _ageMs: 30000, hostiles: [{ name: 'zombie', dist: 5 }], inventory: {}, currentSkill: { name: 'develop' } }, 'test')
+    assert.notStrictEqual(stale.skill, 'flee', '过期状态不派flee打断主线')
+    const fresh = srv.localFallbackDecision({ hp: 7, food: 20, _ageMs: 1000, hostiles: [{ name: 'zombie', dist: 5 }], inventory: {} }, 'test')
+    assert.strictEqual(fresh.skill, 'flee', '新鲜残血状态仍派flee')
   })
 
   console.log(`\nserver.test.js: ${passed} 组全过`)

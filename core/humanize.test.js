@@ -74,7 +74,7 @@ ok('技能结果: 去重/失败写教训/成功路线蓝图入经验库', () => 
   assert.strictEqual(mem.skillLessons.length, 1)
   h.recordSkillResult(mem, { skill: 'route', ok: true, detail: '复走完成', at: T0 + 1, args: { name: '回家' } })
   h.recordSkillResult(mem, { skill: 'build', ok: true, detail: '房子建好', at: T0 + 2, args: { blueprint: 'house' } })
-  h.recordSkillResult(mem, { skill: 'travel', ok: true, detail: '到达', at: T0 + 3, args: { x: 1337, z: -1577 } })
+  h.recordSkillResult(mem, { skill: 'travel', ok: true, detail: '到达', at: T0 + 3, args: { x: 100, z: -200 } })
   assert.strictEqual(mem.learnedSkills.length, 3)
   const routes = h.findLearnedSkills(mem, { kind: 'route', text: '回家路线' })
   assert.ok(routes.some(s => s.name === '路线:回家'))

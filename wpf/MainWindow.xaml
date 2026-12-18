@@ -573,7 +573,7 @@
                   </Grid>
                   <Ellipse Width="128" Height="20" HorizontalAlignment="Center" VerticalAlignment="Bottom"
                            Margin="0,0,0,40" Fill="#2E4023" Opacity="0.20"/>
-                  <Image x:Name="SkinImage" Stretch="Fill" SnapsToDevicePixels="True"/>
+                  <Viewport3D x:Name="SkinViewport" IsHitTestVisible="False" ClipToBounds="False"/>
                 </Grid>
               </Border>
             </DockPanel>
@@ -715,11 +715,10 @@
 
             <TextBlock Style="{StaticResource SecHead}" Text="行为开关" Margin="0,16,0,0"/>
             <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Margin="0,4,0,4"/>
-            <CheckBox x:Name="ChkSurvivalFirst" Content="保命优先（血低饿了先躲先吃）" Margin="0,8,0,0"/>
             <CheckBox x:Name="ChkAutoSurvival" Content="进服自动自主生存" Margin="0,8,0,0"/>
             <CheckBox x:Name="ChkBuildHouse" Content="允许建房（没定家地点前建议关）" Margin="0,8,0,0"/>
             <TextBlock Style="{StaticResource Note}" Margin="0,16,0,0"
-              Text="保命优先开着时，血量低、饥饿低或夜里怪多，它会先避险吃东西，任务往后放。没定固定家地点前不要开建房，免得到处搭烂尾。"/>
+              Text="保命优先是硬规则常开：血量低、饥饿低或夜里怪多，它会先避险吃东西，任务往后放。没定固定家地点前不要开建房，免得到处搭烂尾。"/>
             <TextBlock Style="{StaticResource SecHead}" Text="性格说明" Margin="0,16,0,0"/>
             <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Margin="0,4,0,8"/>
             <TextBlock Style="{StaticResource Note}"
@@ -734,18 +733,10 @@
               <TextBox x:Name="TxtChatFreq" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
             <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="152"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <TextBlock Style="{StaticResource RowLbl}" Text="调皮频率（0-10）"/>
-              <TextBox x:Name="TxtPrankFreq" Grid.Column="1" Style="{StaticResource Inp}"/>
-            </Grid>
-            <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="152"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
               <TextBlock Style="{StaticResource RowLbl}" Text="跟随距离（格）"/>
               <TextBox x:Name="TxtFollow" Grid.Column="1" Style="{StaticResource Inp}"/>
             </Grid>
-            <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="152"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <TextBlock Style="{StaticResource RowLbl}" Text="发育阶段（1-5）"/>
-              <TextBox x:Name="TxtStage" Grid.Column="1" Style="{StaticResource Inp}"/>
-            </Grid>
-            <TextBlock Style="{StaticResource Note}" Margin="152,8,0,0" Text="1 生存 → 2 农场 → 3 挖矿 → 4 机器 → 5 药水"/>
+            <TextBlock Style="{StaticResource Note}" Margin="152,8,0,0" Text="发育阶段由主线自动验收推进：砍树→石套→储备→营地→铁→钻石，不用手动填。"/>
 
             <TextBlock Style="{StaticResource SecHead}" Text="地点" Margin="0,16,0,0"/>
             <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Margin="0,4,0,4"/>
@@ -766,7 +757,7 @@
             <Button x:Name="BtnSave2" Style="{StaticResource PrimaryBtn}" Content="保存设置"
                     HorizontalAlignment="Left" Margin="152,16,0,0"/>
             <TextBlock Style="{StaticResource Note}" Margin="0,16,0,0"
-              Text="频率填 0 是关掉。调皮只会空手轻拍一下就跑，不连打、不追人，玩家说别闹它会记住。家地点没定就留空，标记地点是以后要去安家的位置，现在不会自己跑过去。"/>
+              Text="聊天频率填 0 是关掉 AI 聊天回复（指令和问位置仍会回）。家地点没定就留空，标记地点是以后要去安家的位置，储备够了才边发育边过去。"/>
           </StackPanel>
         </Grid>
 
@@ -831,7 +822,10 @@
         <!-- 记忆页: 长期记忆分类管理, 数据在机器人核心 memory.json / knowledge.json -->
         <Grid Grid.Row="1" x:Name="PageMemory" Margin="24,4,24,16" Visibility="Collapsed">
           <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-          <StackPanel Grid.Column="0">
+          <!-- 左栏独立滚动: 最小窗口高度/150%缩放时说明文字不再溢出压到底部启动栏 -->
+          <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                        BorderThickness="0" Background="Transparent">
+          <StackPanel>
             <TextBlock Style="{StaticResource SecHead}" Text="长期记忆"/>
             <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Margin="0,8,0,12"/>
             <Button x:Name="MemCatPlayers" Style="{StaticResource MemCatBtn}" Tag="on">
@@ -854,17 +848,19 @@
             <TextBlock Style="{StaticResource Note}" Margin="4,12,0,0"
               Text="清空聊天日志不会删记忆；在这里删掉一条，它就真忘掉，AI 决策也不再带这条。记忆重启不丢。"/>
           </StackPanel>
+          </ScrollViewer>
 
           <Grid Grid.Column="2">
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <!-- 标题/说明/刷新分列: 说明只在中间列换行, 不再钻到刷新按钮底下重叠 -->
             <Grid Margin="0,0,0,12">
-              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock x:Name="MemCatTitle" Style="{StaticResource SecHead}" Text="玩家"/>
-                <TextBlock x:Name="MemCatHint" Style="{StaticResource Note}" Margin="12,0,0,0"
-                           Text="认识的玩家、喜好和规矩"/>
-              </StackPanel>
-              <Button x:Name="BtnMemRefresh" Style="{StaticResource SmallBtn}" Content="刷新"
-                      HorizontalAlignment="Right" Margin="0"/>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <TextBlock x:Name="MemCatTitle" Style="{StaticResource SecHead}" Text="玩家"
+                         VerticalAlignment="Center"/>
+              <TextBlock x:Name="MemCatHint" Grid.Column="1" Style="{StaticResource Note}" Margin="12,0,12,0"
+                         VerticalAlignment="Center" Text="认识的玩家、喜好和规矩"/>
+              <Button x:Name="BtnMemRefresh" Grid.Column="2" Style="{StaticResource SmallBtn}" Content="刷新"
+                      Margin="0" VerticalAlignment="Center"/>
             </Grid>
             <Border Grid.Row="1" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="{StaticResource RadiusL}">
               <Grid>
@@ -882,25 +878,27 @@
             <StackPanel Grid.Row="2" Margin="0,16,0,0">
               <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="88"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <TextBlock x:Name="MemTitleLbl" Style="{StaticResource RowLbl}" Text="名字"/>
+                <TextBlock x:Name="MemTitleLbl" Style="{StaticResource RowLbl}" Text="名字"
+                           TextWrapping="Wrap" Margin="0,0,8,0"/>
                 <TextBox x:Name="MemTitle" Grid.Column="1" Style="{StaticResource Inp}"/>
               </Grid>
               <Grid Margin="0,12,0,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="88"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <TextBlock x:Name="MemBodyLbl" Style="{StaticResource RowLbl}" Text="喜好 / 规矩" VerticalAlignment="Top" Margin="0,8,0,0"/>
+                <TextBlock x:Name="MemBodyLbl" Style="{StaticResource RowLbl}" Text="喜好 / 规矩" VerticalAlignment="Top" Margin="0,8,8,0" TextWrapping="Wrap"/>
                 <TextBox x:Name="MemBody" Grid.Column="1" Style="{StaticResource Inp}" Height="64" Padding="8,8"
                          TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"
                          VerticalScrollBarVisibility="Auto"/>
               </Grid>
-              <Grid Margin="88,12,0,0">
+              <!-- 按钮一行、提示独立一行(预留高度防跳动): 提示再长也只换行, 不压按钮文字 -->
+              <StackPanel Margin="88,12,0,0">
                 <WrapPanel>
                   <Button x:Name="BtnMemAdd" Style="{StaticResource PrimaryBtn}" Content="添加为新记忆"/>
                   <Button x:Name="BtnMemSave" Style="{StaticResource SmallBtn}" Content="保存修改"/>
-                  <Button x:Name="BtnMemDelete" Style="{StaticResource SmallBtn}" Content="删除这条"/>
+                  <Button x:Name="BtnMemDelete" Style="{StaticResource SmallBtn}" Content="删除这条" Margin="0"/>
                 </WrapPanel>
-                <TextBlock x:Name="MemMsg" Style="{StaticResource Note}" HorizontalAlignment="Right"
-                           VerticalAlignment="Center" Text=""/>
-              </Grid>
+                <TextBlock x:Name="MemMsg" Style="{StaticResource Note}" Margin="0,8,0,0"
+                           MinHeight="20" Text=""/>
+              </StackPanel>
             </StackPanel>
           </Grid>
         </Grid>
