@@ -45,7 +45,7 @@ const CATALOG = [
   { name: 'build', args: '{blueprint:"shelter|house",confirmedByUser}', desc: 'shelter=临时遮挡不算家; house=固定家, 已有家标记绝不建第二个, 没家先聊天确认选址' },
   { name: 'build_blueprint', args: '{id:"camp|cabin|farm_plot|mob_tower_core|iron_farm_core",confirmedByUser}', desc: '内置自建蓝图库逐层建造: 材料清单预览缺料先收集, 放后实查验收; 小屋/刷怪塔/刷铁机须玩家确认选址' },
   { name: 'organize', args: '{}', desc: '整理背包: 同类合并分区排序, 背包满只存自己箱子(owner=bot), 玩家/未知箱子不动' },
-  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存自己箱子: 只复用/新建自己放的箱子(owner=bot)并记清单, 玩家/未知箱子不自主存, 叫存才存' },
+  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存箱子: 自主只存自己箱子(owner=bot), 玩家明确叫存可存玩家/未知箱子且不改归属' },
   { name: 'inspect_chest', args: '{}', desc: '未知/玩家箱子只打开看并报告清单, 不拿不改归属; 玩家明确叫拿才拿有用物, 贵重不拿' },
   { name: 'retrieve', args: '{item,count}', desc: '只从自己箱子(owner=bot)自主取物; 玩家/未知箱子须玩家明确叫拿才取' },
   { name: 'pack', args: '{}', desc: '收拾营地自己家当: 只取自己分类箱(owner=bot), 玩家/未知箱子不动' },
@@ -682,7 +682,6 @@ function zeroCooldownReplacement (plan = {}, inv = {}, isNight = false, ctx = {}
   return { action: 'collect_log', count: 2, reason: `${plan.action}熔断冷却, 换下一候选砍树补材料` }
 }
 
-// 分类箱只放营地(截图教训: 四处放箱子不用): 一类一箱固定槽位, 空箱复用收编, 没营地/回不了营地绝不沿途新建
 const CAMP_CHEST_RADIUS = 16
 const CAMP_CHEST_SLOTS = { food: [-2, -2], ore: [-1, -2], tool: [0, -2], wood: [1, -2], misc: [2, -2] }
 function placeYOf (place) {
@@ -9964,13 +9963,14 @@ function attach (bot, opts = {}) {
       return { ok: orgOk, verdict: orgOk ? 'success' : 'partial', detail, summary: r.summary }
     },
     async store (a, gen) {
-      { const cd = chestAccessDecision({ action: 'store', owner: 'bot' }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } } // store只复用/新建自己箱子
-      // 分类箱只放营地: 没营地/回不了营地/已打包赶路一律不沿途放箱子; 一类一箱固定槽位, 空箱复用收编
+      if (a && a.playerCommand && a.explicitChest) { const cand = (loadMemory().chests || []).filter(c => c && c.x != null && c.owner !== 'bot').sort((x, y) => Math.hypot(x.x - pos().x, x.z - pos().z) - Math.hypot(y.x - pos().x, y.z - pos().z))[0]
+        if (cand) { const target = new Vec3(cand.x, cand.y, cand.z); const go = await gotoNear(target.x, target.y, target.z, 2, gen, 60000); if (!go.ok) return { ok: false, detail: `玩家箱子走不到: ${go.detail}` }
+          const r = await depositIntoChest(target, a.item ? { item: a.item, count: a.count } : { allMaterials: true }, gen, null); return { ok: r.ok, verdict: r.ok ? 'success' : 'partial', detail: `按玩家指令存玩家/未知箱子(归属不变): ${r.detail}` } } }
+      { const cd = chestAccessDecision({ action: 'store', owner: 'bot' }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } } // 自主store只复用/新建自己箱子
       if (loadMemory().packedForTravel && !a.force) {
         return { ok: false, detail: '已打包赶路, 不存箱也不沿途乱放箱子; 到达安家后再存' }
       }
       let camp0 = storeAnchorOf(loadMemory())
-      // 床箱同址: 床锚128格内回床边存(收拢), 超128不跨图送死才就地安全箱; 无床旧营地>64就地(19:56教训)
       const anchorDist0 = camp0 ? Math.hypot(camp0.x - pos().x, camp0.z - pos().z) : 999
       if (camp0 && a.item && /^(cooked_|bread|baked_potato)/.test(a.item)) {
         const choice = storeAnchorChoice({ dist: anchorDist0, source: camp0.source,

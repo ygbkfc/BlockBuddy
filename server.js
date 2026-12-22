@@ -1667,7 +1667,8 @@ function checkPendingMarkTravel () {
 // explicitChest只认玩家原话明确叫存/叫拿: 看箱子只授权看, 拿须另说拿/取
 function explicitChestGrantDecision (msg, skill) {
   const t = String(msg || '')
-  if (skill === 'store') return /存(东西|箱子|进去|起来)?|放(进|到)?箱子|收进箱子/.test(t)
+  if (/(不要|别|不用|不许|禁止|没让你|没有让你).{0,8}(存|放|拿|取|收拾|打包)/.test(t)) return false // 否定句不授予
+  if (skill === 'store') return /(把|将).{0,16}(存|放进|放回|收进).{0,8}箱子|存(东西|材料|食物|进去|起来|进箱子|到箱子)|放(进|到|回)箱子|收进箱子/.test(t) // 裸存不授予须箱子语境
   if (skill === 'retrieve') return /(拿|取|带).{0,12}(箱子|出来)|箱子里.{0,8}(拿|取)/.test(t)
   if (skill === 'inspect_chest') return /(拿|取).{0,12}(箱子|出来)|箱子里.{0,8}(拿|取)/.test(t)
   if (skill === 'pack') return /收拾.{0,8}(家当|营地|东西)|打包.{0,6}(出发|家当)/.test(t)

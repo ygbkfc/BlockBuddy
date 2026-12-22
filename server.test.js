@@ -405,6 +405,10 @@ async function startPanel (appDir) {
     assert.strictEqual(srv.explicitChestGrantDecision('从箱子里拿钻石出来', 'retrieve'), true)
     assert.strictEqual(srv.explicitChestGrantDecision('存东西进箱子', 'store'), true)
     assert.strictEqual(srv.explicitChestGrantDecision('去打猎', 'retrieve'), false)
+    assert.strictEqual(srv.explicitChestGrantDecision('存一下', 'store'), false, '裸存不授予')
+    assert.strictEqual(srv.explicitChestGrantDecision('不要存东西进箱子', 'store'), false, '否定不授予')
+    assert.strictEqual(srv.explicitChestGrantDecision('别从箱子里拿东西', 'retrieve'), false, '否定拿不授予')
+    assert.strictEqual(srv.explicitChestGrantDecision('把钻石存到箱子里', 'store'), true)
   })
 
   await ok('有床不问羊毛: 床硬事实进摘要, 附近床不被泥土挤掉, 问羊毛拦截', () => {
