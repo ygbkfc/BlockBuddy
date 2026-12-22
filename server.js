@@ -927,8 +927,8 @@ function validateSkillArgs (skill, args, ctx = {}) {
   }
   const fallbackTo = (fbSkill, fbArgs, why) => {
     repairs.push(why)
-    return { skill: fbSkill, args: { ...fbArgs, ...(src.playerCommand ? { playerCommand: true } : {}),
-      ...(src.force ? { force: true } : {}) }, repairs, valid: false }
+    return { skill: fbSkill, args: { ...fbArgs, ...(ctx.trustedFlags && src.playerCommand ? { playerCommand: true } : {}),
+      ...(ctx.trustedFlags && src.force ? { force: true } : {}) }, repairs, valid: false }
   }
   switch (name) {
     case 'follow': case 'come': {
@@ -1014,7 +1014,9 @@ function validateSkillArgs (skill, args, ctx = {}) {
     case 'wander': strF('purpose', 64); break
     default: break
   }
-  for (const k of ['playerCommand', 'force', 'urgent', 'forceTravel', 'explicitChest']) if (k in src && !(k in out)) { used.add(k); out[k] = !!src[k] }
+  // 特权标志不许AI/外部args自授: 只有派发层opts.trusted(玩家聊天/本地规则)才透传, explicitChest永不透传只由派发层按玩家原话授予
+  for (const k of ['playerCommand', 'force', 'urgent', 'forceTravel']) if (k in src && !(k in out)) { used.add(k); if (ctx.trustedFlags) out[k] = !!src[k] }
+  if ('explicitChest' in src) { used.add('explicitChest'); if (!ctx.trustedFlags) repairs.push('explicitChest自授已剥离') }
   const dropped = Object.keys(src).filter(k => !used.has(k))
   if (dropped.length) repairs.push(`丢弃未知参数 ${dropped.join(',')}`)
   return { skill: name, args: out, repairs, valid: repairs.length === 0 }
@@ -1655,18 +1657,27 @@ function checkPendingMarkTravel () {
   if ((st.hp != null && st.hp <= 8) || (st.food != null && st.food <= 6)) return // 保命底线
   const m = markTarget(); if (!m) { pendingMarkTravel = null; return }
   const player = pendingMarkTravel.player
-  const ok = dispatchSkill('travel', { x: m.x, z: m.z, minutes: 5, playerCommand: true, force: true })
+  const ok = dispatchSkill('travel', { x: m.x, z: m.z, minutes: 5, playerCommand: true, force: true }, { trusted: true })
   appendLog(`储备达标自动出发标记点: 熟食${cooked}/16 食物箱${chestFoodReserve()}/32 -> travel ${m.x},${m.z} ok=${ok}`)
   if (ok) {
     pendingMarkTravel = null
     sendSay(`${player} 储备够了, 我出发去标记点了, 现在${positionReplyText(player, st, cooked).replace(player + ' ', '')}`, { direct: true })
   }
 }
-function dispatchSkill (skill, args) {
+// explicitChest只认玩家原话明确叫存/叫拿: 看箱子只授权看, 拿须另说拿/取
+function explicitChestGrantDecision (msg, skill) {
+  const t = String(msg || '')
+  if (skill === 'store') return /存(东西|箱子|进去|起来)?|放(进|到)?箱子|收进箱子/.test(t)
+  if (skill === 'retrieve') return /(拿|取|带).{0,12}(箱子|出来)|箱子里.{0,8}(拿|取)/.test(t)
+  if (skill === 'inspect_chest') return /(拿|取).{0,12}(箱子|出来)|箱子里.{0,8}(拿|取)/.test(t)
+  if (skill === 'pack') return /收拾.{0,8}(家当|营地|东西)|打包.{0,6}(出发|家当)/.test(t)
+  return false
+}
+function dispatchSkill (skill, args, opts = {}) {
   if (!skill) return false
   const _st = structuredState() || {}
   { // 派发前最后一道枚举参数校验(玩家指令/本地兜底也过), 非法本地修复不下发坏参数
-    const v = validateSkillArgs(skill, args, { state: _st })
+    const v = validateSkillArgs(skill, args, { state: _st, trustedFlags: !!opts.trusted })
     if (v.repairs.length) appendLog(`派发参数本地修复 ${skill}: ` + v.repairs.join('; '))
     skill = v.skill; args = v.args
     if (!skill) return false
@@ -1676,10 +1687,10 @@ function dispatchSkill (skill, args) {
     if (!mg.allow) { if (Date.now() - (global.__modeGateLogAt || 0) > 60000) { global.__modeGateLogAt = Date.now(); appendLog(mg.reason) } return false } }
   // 玩家指令最高优先真执行: 玩家刚下的指令2分钟内AI周期决策不许打断/改派(保命flee/eat/stop除外),
   // 2026-12-17用户: 给他的指令他也不听/不专心发育。玩家新指令随时覆盖旧指令。
-  // 箱子按归属(2026-12-23修正): 自己箱子自主存取, 玩家/未知执行层按owner拦; 玩家指令带explicitChest放行
-  if (['store', 'retrieve', 'inspect_chest', 'pack'].includes(skill) && args && args.playerCommand) {
-    args = { ...args, explicitChest: true }
-  }
+  // 箱子按归属: 自己箱子自主存取; 玩家/未知只在派发层opts.explicitChest(玩家原话授予)时放行, 不自动授予
+  if (args) { args = { ...args }; delete args.explicitChest
+    if (opts.explicitChest && ['store', 'retrieve', 'inspect_chest', 'pack'].includes(skill))
+      args = { ...args, playerCommand: true, explicitChest: true } }
   if (args && args.playerCommand) global.__lastPlayerCmd = { skill, at: Date.now() }
   else if (global.__lastPlayerCmd && Date.now() - global.__lastPlayerCmd.at < 120000 &&
     !['flee', 'eat', 'stop'].includes(skill) && skill !== global.__lastPlayerCmd.skill) {
@@ -2079,14 +2090,14 @@ if (IS_MAIN) setInterval(async () => {
       let text, action
       if (!m2) { text = `${m[1]} 还没设标记点, 你在面板里填一下标记坐标我再去`; action = 'travel-no-mark' }
       else if ((cooked >= 16 && chest >= 32) || (insist && safe)) {
-        const ok = dispatchSkill('travel', { x: m2.x, z: m2.z, minutes: 5, playerCommand: true, force: true, forceTravel: insist && (cooked < 16 || chest < 32) })
+        const ok = dispatchSkill('travel', { x: m2.x, z: m2.z, minutes: 5, playerCommand: true, force: true, forceTravel: insist && (cooked < 16 || chest < 32) }, { trusted: true })
         pendingMarkTravel = ok ? null : { player: m[1], at: Date.now() }
         text = ok ? `${m[1]} 出发去标记点, 我在${posOf(st) ? posOf(st).x + ',' + posOf(st).y + ',' + posOf(st).z : '?'}, 距标记点${d}格, 熟食${cooked}/16, 路上我会报位置`
           : `${m[1]} 出发被拦住了没派发成功, 我在${posOf(st) ? posOf(st).x + ',' + posOf(st).y + ',' + posOf(st).z : '?'}, 你再喊我一次`
         action = 'travel'
       } else {
         pendingMarkTravel = { player: m[1], at: Date.now() }
-        const ok = dispatchSkill('develop', { target: 'stone', minutes: 4, playerCommand: true, force: true })
+        const ok = dispatchSkill('develop', { target: 'stone', minutes: 4, playerCommand: true, force: true }, { trusted: true })
         text = `${m[1]} 我还没出发: 熟食${cooked}/16 食物箱${chest}/32, 距标记点${d}格, 先补储备${ok ? '' : '(补储备也没派发成功, 你再喊我)'}, 够了自动出发; 你说坚持出发我立刻走`
         action = 'travel-pending-reserve'
       }
@@ -2119,8 +2130,8 @@ if (IS_MAIN) setInterval(async () => {
     const sleepCmd = sleepCommandDecision(msg, structuredState() || {})
     if (sleepCmd.isSleep) {
       let ok = true
-      if (sleepCmd.action === 'sleep') ok = dispatchSkill('sleep', { confirmed: true, playerCommand: true, force: true })
-      else if (sleepCmd.action === 'hunt') ok = dispatchSkill('hunt', { needWool: true, purpose: 'bed', force: true, playerCommand: true })
+      if (sleepCmd.action === 'sleep') ok = dispatchSkill('sleep', { confirmed: true, playerCommand: true, force: true }, { trusted: true })
+      else if (sleepCmd.action === 'hunt') ok = dispatchSkill('hunt', { needWool: true, purpose: 'bed', force: true, playerCommand: true }, { trusted: true })
       sendSay(ok ? sleepCmd.ack : `${m[1]} 我现在被拦住了没派发成功, 你再喊我一次`, { direct: true })
       appendLog(`玩家喊睡觉: ${m[1]} -> ${sleepCmd.action} ok=${ok} ${sleepCmd.ack}`)
       pushAiLog({ at: new Date().toISOString(), player: m[1], msg, reply: sleepCmd.ack, action: sleepCmd.action })
@@ -2131,7 +2142,7 @@ if (IS_MAIN) setInterval(async () => {
     const cmdHit = cmdMap.find(([re]) => re.test(msg))
     const cmdSkill = cmdHit ? cmdHit[1] : null
     if (cmdSkill) {
-      const ok = dispatchSkill(cmdSkill, { ...cmdHit[2], playerCommand: true, force: true })
+      const ok = dispatchSkill(cmdSkill, { ...cmdHit[2], playerCommand: true, force: true }, { trusted: true, explicitChest: explicitChestGrantDecision(msg, cmdSkill) })
       // 指令确认也说人话带点俏皮, 随机换句式不模板复读; 言行一致, 说了就真派发
       const pickAck = arr => arr[Math.floor(Math.random() * arr.length)]
       const ack = { stop: pickAck(['好, 我停下', '停停停, 我站好了']),
@@ -2165,7 +2176,7 @@ if (IS_MAIN) setInterval(async () => {
           pendingMarkTravel = { player: m[1], at: Date.now() }
           reply = `${m[1]} 我还没出发: 熟食${cookedReserve()}/16 食物箱${chestFoodReserve()}/32, 先补储备, 够了自动去标记点; 你说坚持出发我立刻走`
         }
-        dispatched = dispatchSkill(action, args)
+        dispatched = dispatchSkill(action, args, botMode === 'command' ? { trusted: true, explicitChest: explicitChestGrantDecision(msg, action) } : {})
         if (dispatched) lastDispatch = { skill: action, at: Date.now() }
       }
       if (reply && dispatched) sendSay(reply)
@@ -2891,6 +2902,6 @@ if (!IS_MAIN) module.exports = { splitSay, saySimilar, sayGate, proactiveSayCate
   rotateLogFile, recordError, recentErrors: () => state.recentErrors.slice(), usageView, selfCheck,
   isKnowledgeLocked, KNOWLEDGE_LOCKED_SOURCES, coreHandshake, syncSkillsHandshake, skillsHash, threeWayVersionHandshake, versionRecord, mergeModelList, ZHIPU_MODELS, hostAllowed, originAllowed, tokenOk, PANEL_TOKEN, CORE_PROTOCOL, server, resourceMask, spawnedDecision, auditFromLines,
   // 十一节: 供隔离单测
-  validateSkillArgs, deriveSituation, situationBriefText, localFallbackDecision,
+  validateSkillArgs, explicitChestGrantDecision, deriveSituation, situationBriefText, localFallbackDecision,
   applyAutonomyPolicy, knowledgeForSituation, knowledgeSummary, isPositionQuery, sleepCommandDecision, isMarkTravelCommand, playerInsistsTravel, positionReplyText, distToMark,
   canLaunch, startAuditLine, persistStopState, loadStopState, stopState: () => ({ intentionalStop: state.intentionalStop, stopping: state.stopping }), scoreModelProbe, modelTierProfile, modelProbeMessages, aiTierView, currentModelProfile, travelGateDecision, viaHealthDecision, heartbeatSinceStart, modeCommandDecision, modeGateDecision, botMode: () => botMode }

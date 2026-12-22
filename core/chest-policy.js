@@ -24,11 +24,18 @@ function chestAccessDecision (st = {}) {
 }
 // develop计划层: 存粮进自己箱子(没有就自己放一个标记owner=bot)自主派;
 // 取食/取材只认自己箱子清单(chestFood/chestItems已按owner=bot过滤), 有货才派, 无货改打猎/砍树不空转
+// owner写入校验: 只有自己合成放下(bot_placed)能写owner=bot, 玩家明说(player_explicit)能写player;
+// 看过未知箱子/旧memory无owner/任意调用方传owner都不许改归属, 保留原值(无则null=未知默认玩家)
+function chestOwnerWriteDecision (existing, requested, source) {
+  if (requested === 'bot' && source === 'bot_placed') return 'bot'
+  if (requested === 'player' && source === 'player_explicit') return 'player'
+  return existing === 'bot' || existing === 'player' ? existing : null
+}
 function chestPlanGate (plan = {}, st = {}) {
   const action = plan.action
   if (!CHEST_ACTIONS.has(action)) return plan
-  const explicit = !!((st.playerCommand || plan.playerCommand) && (st.explicitChest || plan.explicitChest))
-  if (explicit || action === 'inspect_chest' || action === 'store' || action === 'store_food' || action === 'pack') return plan
+  // 计划层是自主发育, 永不认explicitChest/playerCommand(防AI/计划自授); 玩家叫拿走派发层opts
+  if (action === 'inspect_chest' || action === 'store' || action === 'store_food' || action === 'pack') return plan
   const ownFood = st.ownChestFood != null ? st.ownChestFood : st.chestFood
   const ownItems = st.ownChestItems || st.chestItems
   const hasOwn = action === 'retrieve_food' ? (ownFood > 0)
@@ -39,4 +46,4 @@ function chestPlanGate (plan = {}, st = {}) {
   return { action: fallback, stage: plan.stage, chestBlocked: action,
     reason: `自己箱子里没货(${action}), 玩家/未知箱子不自主拿; 改${fallback === 'hunt' ? '打猎找食' : '砍树推进'}` }
 }
-module.exports = { CHEST_ACTIONS, chestOwnerOf, chestAccessDecision, chestPlanGate }
+module.exports = { CHEST_ACTIONS, chestOwnerOf, chestAccessDecision, chestPlanGate, chestOwnerWriteDecision }

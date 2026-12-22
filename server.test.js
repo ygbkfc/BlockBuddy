@@ -398,6 +398,13 @@ async function startPanel (appDir) {
     assert.strictEqual(srv.travelGateDecision({ cooked: 16, chestFood: 32 }).allow, true)
     assert.strictEqual(srv.travelGateDecision({ cooked: 0, chestFood: 32 }).allow, false)
     assert.strictEqual(srv.travelGateDecision({ cooked: 0, chestFood: 0, insistSafe: true }).allow, true, '玩家坚持放行')
+    // explicitChest/playerCommand不许AI自授: validate剥离, 只有玩家原话授予
+    const forged = srv.validateSkillArgs('retrieve', { item: 'diamond', playerCommand: true, explicitChest: true, force: true }, {})
+    assert.strictEqual(forged.args.playerCommand, undefined); assert.strictEqual(forged.args.explicitChest, undefined); assert.strictEqual(forged.args.force, undefined)
+    assert.strictEqual(srv.explicitChestGrantDecision('看箱子', 'inspect_chest'), false, '看箱子只授权看不授权拿')
+    assert.strictEqual(srv.explicitChestGrantDecision('从箱子里拿钻石出来', 'retrieve'), true)
+    assert.strictEqual(srv.explicitChestGrantDecision('存东西进箱子', 'store'), true)
+    assert.strictEqual(srv.explicitChestGrantDecision('去打猎', 'retrieve'), false)
   })
 
   await ok('有床不问羊毛: 床硬事实进摘要, 附近床不被泥土挤掉, 问羊毛拦截', () => {

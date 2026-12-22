@@ -14,7 +14,7 @@
 const { Vec3 } = require('vec3')
 const blueprints = require('./blueprints')
 const feasibleSet = require('./feasible-set')
-const { chestAccessDecision, chestPlanGate } = require('./chest-policy') // 箱子叫拿才拿(2026-12-23)
+const { chestAccessDecision, chestPlanGate, chestOwnerWriteDecision } = require('./chest-policy') // 箱子叫拿才拿(2026-12-23)
 
 const HOSTILES = new Set(['zombie', 'skeleton', 'creeper', 'spider', 'cave_spider', 'enderman',
   'witch', 'slime', 'drowned', 'husk', 'stray', 'pillager', 'vindicator', 'phantom', 'warden',
@@ -44,11 +44,11 @@ const CATALOG = [
   { name: 'sleep', args: '{}', desc: '找附近的床睡觉(夜晚)' },
   { name: 'build', args: '{blueprint:"shelter|house",confirmedByUser}', desc: 'shelter=临时遮挡不算家; house=固定家, 已有家标记绝不建第二个, 没家先聊天确认选址' },
   { name: 'build_blueprint', args: '{id:"camp|cabin|farm_plot|mob_tower_core|iron_farm_core",confirmedByUser}', desc: '内置自建蓝图库逐层建造: 材料清单预览缺料先收集, 放后实查验收; 小屋/刷怪塔/刷铁机须玩家确认选址' },
-  { name: 'organize', args: '{}', desc: '整理背包: 同类合并, 工具/食物/材料分区排序, 背包满自动存材料进箱子' },
-  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存箱子: 食物/矿石材料/工具装备/木材建筑/杂物各进各箱, 没有新建并记category+坐标+清单; 身上熟食常备16多余才存' },
-  { name: 'inspect_chest', args: '{}', desc: '没标记箱子打开看里面有什么, 有用基础物拿走并标记记录清单, 贵重物品和别人贵重物不拿' },
-  { name: 'retrieve', args: '{item,count}', desc: '按记忆找到存了该物品的箱子, 过去取出并更新记忆' },
-  { name: 'pack', args: '{}', desc: '收拾营地全部家当: 营地分类箱装备食物铁锭羊毛全取回背包, 穿最好盔甲带盾, 整理后出发赶路' },
+  { name: 'organize', args: '{}', desc: '整理背包: 同类合并分区排序, 背包满只存自己箱子(owner=bot), 玩家/未知箱子不动' },
+  { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存自己箱子: 只复用/新建自己放的箱子(owner=bot)并记清单, 玩家/未知箱子不自主存, 叫存才存' },
+  { name: 'inspect_chest', args: '{}', desc: '未知/玩家箱子只打开看并报告清单, 不拿不改归属; 玩家明确叫拿才拿有用物, 贵重不拿' },
+  { name: 'retrieve', args: '{item,count}', desc: '只从自己箱子(owner=bot)自主取物; 玩家/未知箱子须玩家明确叫拿才取' },
+  { name: 'pack', args: '{}', desc: '收拾营地自己家当: 只取自己分类箱(owner=bot), 玩家/未知箱子不动' },
   { name: 'hunt', args: '{count}', desc: '采食补储备: 打猎/浆果/苹果/作物/钓鱼/农场, 烤熟到身上熟食>=16才停; 血低/附近有怪先保命' },
   { name: 'smelt', args: '{item,count}', desc: '熔炉冶炼如 raw_iron->iron_ingot, 没熔炉用8圆石合成放旁边, 自动加燃料等出炉' },
   { name: 'camp', args: '{}', desc: '安全营地优先: 床设重生点+分类箱存装备食物+火把照明+临时围墙+标记生存基地, 夜里回营地, 死亡不全丢' },
@@ -453,7 +453,7 @@ function chestItemsForPlan (chests = [], pos = null, bed = null) {
   }
   return acc
 }
-function recordChestInMemory (mem, chestPos, itemsMap, note, category, owner) {
+function recordChestInMemory (mem, chestPos, itemsMap, note, category, owner, ownerSource) {
   if (!mem || typeof mem !== 'object') mem = {}
   if (!Array.isArray(mem.chests)) mem.chests = []
   if (!Array.isArray(mem.places)) mem.places = []
@@ -464,9 +464,11 @@ function recordChestInMemory (mem, chestPos, itemsMap, note, category, owner) {
   let entry = mem.chests.find(c => c.x === x && c.y === y && c.z === z)
   if (!entry) { entry = { x, y, z }; mem.chests.push(entry) }
   entry.items = items; entry.updatedAt = updatedAt
-  if (owner) entry.owner = owner // 自己合成放下标记owner=bot; 未标记默认玩家箱子
-  if (category && CHEST_CATEGORIES[category]) entry.category = category
-  if (!entry.category) {
+  const nextOwner = chestOwnerWriteDecision(entry.owner, owner, ownerSource)
+  if (nextOwner) entry.owner = nextOwner; else delete entry.owner // 未知看完不写成自己, 旧memory无owner保持未知
+  if (entry.owner === 'bot' && category && CHEST_CATEGORIES[category]) entry.category = category
+  if (entry.owner !== 'bot') delete entry.category // 玩家/未知箱子不冒充营地分类箱
+  if (!entry.category && entry.owner === 'bot') {
     const first = Object.keys(items)[0]
     // 空箱不默认标杂物箱: 标了杂物后食物/工具存物不认它又新建, 地上留一排空箱(截图教训); 空箱未分类可被任何分类复用收编
     if (first) entry.category = chestCategory(first)
@@ -5317,9 +5319,9 @@ function attach (bot, opts = {}) {
     globalThis.__bbHuntZeroStreak = n
     const mem = loadMemory(); mem.huntZeroStreak = n; saveMemory(mem)
   }
-  function updateChestMemory (chestPos, itemsMap, note, category, owner) {
+  function updateChestMemory (chestPos, itemsMap, note, category, owner, ownerSource) {
     const mem = loadMemory()
-    const entry = recordChestInMemory(mem, chestPos, itemsMap, note, category, owner)
+    const entry = recordChestInMemory(mem, chestPos, itemsMap, note, category, owner, ownerSource)
     saveMemory(mem)
     return entry
   }
@@ -7495,7 +7497,7 @@ function attach (bot, opts = {}) {
         if (!item) { fnOk[key] = false; continue }
         const r = await placeBlockAt(spot, item.name)
         fnOk[key] = r.ok
-        if (key === 'chest' && r.ok) updateChestMemory(spot, {}, null, 'misc', 'bot') // 自己放下立刻标记owner=bot
+        if (key === 'chest' && r.ok) updateChestMemory(spot, {}, null, 'misc', 'bot', 'bot_placed') // 自己放下立刻标记owner=bot
         if (!r.ok) log(`[build] 入驻${key}失败: ${r.detail}`)
       }
       let torches = 0
@@ -10032,7 +10034,7 @@ function attach (bot, opts = {}) {
             const placed = await placeBlockAt(spot, 'chest')
             if (!placed.ok) { results.push(`${CHEST_CATEGORIES[cat]}营地槽位放不下: ${placed.detail}, 不换地方乱放`); break }
             chestPos = spot
-            updateChestMemory(spot, {}, null, cat, 'bot') // 放下那刻标记owner=bot进memory, 重启可区分
+            updateChestMemory(spot, {}, null, cat, 'bot', 'bot_placed') // 放下那刻标记owner=bot进memory, 重启可区分
             log(`[skill] ${CHEST_CATEGORIES[cat]}放在营地固定槽位 ${chestPos.x},${chestPos.y},${chestPos.z}`)
           }
         }
@@ -10617,7 +10619,7 @@ function attach (bot, opts = {}) {
       const after = windowInvMap(win)
       // 打开箱子读实际内容更新记忆, 不靠自己记的账; 双向判定: 背包减少=箱子增加才算存入
       const inside = aggregateToMap(readContainerItems(win))
-      updateChestMemory(chestPos, inside, null, category, 'bot')
+      updateChestMemory(chestPos, inside, null, category) // 存入不改归属: 自己箱子放下时已标记, 复用未知箱子不洗成自己
       const transfer = judgeTransfer(before, after, boxBefore, inside)
       const deposited = {}
       for (const p of plan) {

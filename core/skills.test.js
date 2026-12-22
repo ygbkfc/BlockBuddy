@@ -162,7 +162,7 @@ async function main () {
     { category: 'food' })
   assert.strictEqual(foodPlan.reduce((n, p) => n + p.count, 0), 16, '熟食总量18留2存16进安全箱')
   const mem0 = { lessons: ['别丢'] }
-  _test.recordChestInMemory(mem0, { x: 1, y: 64, z: 2 }, { oak_log: 16 }, null)
+  _test.recordChestInMemory(mem0, { x: 1, y: 64, z: 2 }, { oak_log: 16 }, null, null, 'bot', 'bot_placed')
   assert.strictEqual(mem0.lessons[0], '别丢')
   assert.strictEqual(mem0.chests[0].items.oak_log, 16)
   assert.strictEqual(mem0.places[0].name, '木材建筑箱')
@@ -275,6 +275,13 @@ async function main () {
     const memBlank = { chests: [] }
     _test.recordChestInMemory(memBlank, { x: 1, y: 64, z: 1 }, {}, null)
     assert.strictEqual(memBlank.chests[0].category, undefined, '空箱不默认标杂物')
+    // owner边界: 未知看完不写成自己/不冒充营地分类箱; 旧memory无owner保持未知; 营地分类只复用自己箱
+    const memUnknown = { places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }], chests: [{ x: 2, y: 64, z: 0, category: 'food', items: { cooked_beef: 9 } }] }
+    _test.recordChestInMemory(memUnknown, { x: 2, y: 64, z: 0 }, { cooked_beef: 9 }, '看过报告', 'food', 'bot', 'inspect')
+    assert.strictEqual(memUnknown.chests[0].owner, undefined, '未知看完不写owner=bot')
+    assert.strictEqual(memUnknown.chests[0].category, undefined, '未知不冒充营地食物箱')
+    assert.strictEqual(_test.campChestCandidates(memUnknown, 'food', memUnknown.places[0]).length, 0, '营地分类不复用未知箱')
+    assert.strictEqual(_test.chestItemsForPlan(memUnknown.chests, { x: 0, z: 0 }).cooked_beef, undefined, '计划不算未知箱粮')
     // 床箱同址: 废弃旧营地+自有床+漂移安全箱, 存箱槽位在床边不随锚漂
     const memBed = { campAbandoned: true, campBed: { x: 100, y: 64, z: 100, at: '2026-12-20T00:00:00Z' },
       safeChest: { x: 0, y: 64, z: 0 }, places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }],
@@ -461,8 +468,8 @@ main().catch(e => { console.error(e); process.exit(1) })
   assert.strictEqual(chestCategory('birch_log'), 'wood')
   assert.strictEqual(chestCategory('lead'), 'misc')
   const mem = {}
-  recordChestInMemory(mem, { x: 1, y: 64, z: 2 }, { cooked_beef: 32 }, null, 'food')
-  recordChestInMemory(mem, { x: 3, y: 64, z: 2 }, { diamond: 5 }, null, 'ore')
+  recordChestInMemory(mem, { x: 1, y: 64, z: 2 }, { cooked_beef: 32 }, null, 'food', 'bot', 'bot_placed')
+  recordChestInMemory(mem, { x: 3, y: 64, z: 2 }, { diamond: 5 }, null, 'ore', 'bot', 'bot_placed')
   assert.strictEqual(mem.chests[0].category, 'food')
   assert.strictEqual(mem.places[0].name, '食物箱')
   assert.strictEqual(findChestsForItem(mem, 'diamond', { x: 0, y: 64, z: 0 })[0].category, 'ore')

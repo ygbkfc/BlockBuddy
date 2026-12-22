@@ -1,6 +1,6 @@
 'use strict'
 const assert = require('assert')
-const { chestAccessDecision, chestPlanGate } = require('./chest-policy')
+const { chestAccessDecision, chestPlanGate, chestOwnerWriteDecision } = require('./chest-policy')
 for (const a of ['retrieve', 'retrieve_food', 'retrieve_material', 'store', 'store_food', 'pack']) {
   assert.strictEqual(chestAccessDecision({ action: a, owner: 'bot' }).allow, true, a + '自己箱子自主')
   assert.strictEqual(chestAccessDecision({ action: a, chest: { owner: 'bot' } }).allow, true, a + 'chest.owner=bot自主')
@@ -20,4 +20,13 @@ assert.strictEqual(chestPlanGate({ action: 'retrieve_food' }, { food: 8, chestFo
 assert.strictEqual(chestPlanGate({ action: 'retrieve_food' }, { food: 8, chestFood: 0 }).action, 'hunt')
 assert.strictEqual(chestPlanGate({ action: 'retrieve_material' }, { food: 20, chestItems: { iron_ingot: 3 } }).action, 'retrieve_material')
 assert.strictEqual(chestPlanGate({ action: 'retrieve' }, { food: 20 }).action, 'collect_log')
+// owner写入校验: 看过未知不写成自己, 旧无owner保持未知, 只有自己放下能写bot
+assert.strictEqual(chestOwnerWriteDecision(null, 'bot', 'inspect'), null)
+assert.strictEqual(chestOwnerWriteDecision(undefined, 'bot'), null)
+assert.strictEqual(chestOwnerWriteDecision(null, 'bot', 'bot_placed'), 'bot')
+assert.strictEqual(chestOwnerWriteDecision('bot', null, 'inspect'), 'bot')
+assert.strictEqual(chestOwnerWriteDecision(null, 'player', 'inspect'), null)
+assert.strictEqual(chestOwnerWriteDecision(null, 'player', 'player_explicit'), 'player')
+// 计划层不认自授explicitChest: 自己箱没货仍改打猎不空转派取玩家箱
+assert.strictEqual(chestPlanGate({ action: 'retrieve_food', playerCommand: true, explicitChest: true }, { food: 8, chestFood: 0 }).action, 'hunt')
 console.log('chest-policy.test.js PASS')
