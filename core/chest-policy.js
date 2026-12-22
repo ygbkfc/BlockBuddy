@@ -46,4 +46,19 @@ function chestPlanGate (plan = {}, st = {}) {
   return { action: fallback, stage: plan.stage, chestBlocked: action,
     reason: `自己箱子里没货(${action}), 玩家/未知箱子不自主拿; 改${fallback === 'hunt' ? '打猎找食' : '砍树推进'}` }
 }
-module.exports = { CHEST_ACTIONS, chestOwnerOf, chestAccessDecision, chestPlanGate, chestOwnerWriteDecision }
+// 玩家叫存目标选择: 只认32格内玩家/未知箱, 或玩家明确指认(chestPos精确匹配已知箱);
+// 找不到不静默换存自己箱, 回报明说。自主store不走这里, 存自己箱。
+function storeTargetDecision (st = {}) {
+  const pos = st.pos || { x: 0, z: 0 }
+  const chests = (st.chests || []).filter(c => c && c.x != null && c.owner !== 'bot')
+  const pointed = st.pointedChest || st.chestPos
+  if (pointed && pointed.x != null) {
+    const hit = chests.find(c => c.x === pointed.x && c.z === pointed.z && (pointed.y == null || c.y === pointed.y))
+    return hit ? { ok: true, chest: hit, pointed: true, reason: '玩家明确指认的箱子' }
+      : { ok: false, reason: '玩家指认的箱子不在已知玩家/未知箱清单里, 不存, 请指近一点或先让我看一眼记下' }
+  }
+  const near = chests.map(c => ({ c, d: Math.hypot(c.x - pos.x, c.z - pos.z) })).filter(x => x.d <= 32).sort((a, b) => a.d - b.d)[0]
+  return near ? { ok: true, chest: near.c, dist: Math.round(near.d), reason: `32格内最近玩家/未知箱(${Math.round(near.d)}格)` }
+    : { ok: false, reason: '附近32格内没有已知玩家/未知箱子, 没存; 不静默改存自己箱子, 请指认要存的箱子' }
+}
+module.exports = { CHEST_ACTIONS, chestOwnerOf, chestAccessDecision, chestPlanGate, chestOwnerWriteDecision, storeTargetDecision }

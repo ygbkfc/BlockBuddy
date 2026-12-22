@@ -199,7 +199,7 @@ async function main () {
       getMemory: () => memory,
       saveMemory: m => { saves++; assert.strictEqual(m, memory) }
     })
-    const r = await skills.run('store', { playerCommand: true, explicitChest: true,  allMaterials: true })
+    const r = await skills.run('store', {  allMaterials: true })
     assert(r.ok, r.detail)
     assert.strictEqual(memory.chests.length, 3) // 木材+杂物+食物(面包3留2存1)
     assert.strictEqual(memory.chests.find(c => c.category === 'wood').items.oak_log, 16)
@@ -232,7 +232,7 @@ async function main () {
   {
     const { bot } = makeBot([[9, 'iron_ingot', 5]])
     const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => ({ places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }] }), saveMemory: () => {} })
-    const r = await skills.run('store', { playerCommand: true, explicitChest: true,  allMaterials: true })
+    const r = await skills.run('store', {  allMaterials: true })
     assert(!r.ok && r.detail.includes('材料不够') && r.detail.includes('12 木板'), r.detail)
     console.log('ok store 缺材料报错:', r.detail)
   }
@@ -242,7 +242,7 @@ async function main () {
     const { bot, world } = makeBot([[9, 'oak_log', 20], [10, 'oak_planks', 20]])
     const memory = { places: [] }
     const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
-    const r = await skills.run('store', { playerCommand: true, explicitChest: true,  allMaterials: true })
+    const r = await skills.run('store', {  allMaterials: true })
     assert(r.ok, r.detail) // 先一个安全箱全存, 不等营地
     assert([...world.values()].includes('chest'), '安全箱已放')
     console.log('ok 一箱全存:', r.detail)
@@ -255,7 +255,7 @@ async function main () {
       chests: [{ x: -2, y: 64, z: -2, owner: 'bot', category: 'misc', items: {}, note: '杂物箱(自己放的, 不是建房)' },
                { x: 2, y: 64, z: 2, owner: 'bot', category: 'misc', items: {}, note: '杂物箱(自己放的, 不是建房)' }] }
     const skills = skillsLib.attach(bot, { log: () => {}, getMemory: () => memory, saveMemory: () => {} })
-    const r = await skills.run('store', { playerCommand: true, explicitChest: true,  category: 'food' })
+    const r = await skills.run('store', {  category: 'food' })
     assert(r.ok, r.detail)
     assert.strictEqual(memory.chests.length, 1, JSON.stringify(memory.chests))
     assert.strictEqual(memory.chests[0].category, 'food')
@@ -318,7 +318,7 @@ async function main () {
       places: [{ name: '生存基地', category: 'survival_base', x: 0, y: 64, z: 0 }] }))
     const { bot } = makeBot([[9, 'iron_ingot', 5]], { '2,64,0': 'chest' })
     const skills = skillsLib.attach(bot, { log: () => {}, memoryPath: file })
-    const r = await skills.run('store', { playerCommand: true, explicitChest: true,  item: 'iron_ingot', count: 5 })
+    const r = await skills.run('store', {  item: 'iron_ingot', count: 5 })
     assert(r.ok, r.detail)
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.strictEqual(saved.otherField, '保留')

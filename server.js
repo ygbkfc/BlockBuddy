@@ -966,6 +966,7 @@ function validateSkillArgs (skill, args, ctx = {}) {
     case 'build': enumF('blueprint', ['shelter', 'house'], 'shelter'); boolF('confirmedByUser'); break
     case 'store': {
       boolF('allMaterials')
+      if (ctx.trustedFlags && src.chestPos && src.chestPos.x != null) { take('chestPos'); out.chestPos = { x: Math.round(+src.chestPos.x), y: src.chestPos.y == null ? null : Math.round(+src.chestPos.y), z: Math.round(+src.chestPos.z) } } // 玩家指认箱子, AI自授剥离
       const item = itemF('item', '')
       if (!item && !out.allMaterials) { out.allMaterials = true; repairs.push('store 缺 item→allMaterials 存全部材料') }
       if (item) intF('count', null, 1, 2304)
@@ -1668,7 +1669,7 @@ function checkPendingMarkTravel () {
 function explicitChestGrantDecision (msg, skill) {
   const t = String(msg || '')
   if (/(不要|别|不用|不许|禁止|没让你|没有让你).{0,8}(存|放|拿|取|收拾|打包)/.test(t)) return false // 否定句不授予
-  if (skill === 'store') return /(把|将).{0,16}(存|放进|放回|收进).{0,8}箱子|存(东西|材料|食物|进去|起来|进箱子|到箱子)|放(进|到|回)箱子|收进箱子/.test(t) // 裸存不授予须箱子语境
+  if (skill === 'store') return /(把|将).{0,16}(存|放进|放回|收进).{0,8}箱子|存(东西|材料|食物|进去|进箱子|到箱子)|放(进|到|回)箱子|收进箱子/.test(t) // 裸存不授予须箱子语境
   if (skill === 'retrieve') return /(拿|取|带).{0,12}(箱子|出来)|箱子里.{0,8}(拿|取)/.test(t)
   if (skill === 'inspect_chest') return /(拿|取).{0,12}(箱子|出来)|箱子里.{0,8}(拿|取)/.test(t)
   if (skill === 'pack') return /收拾.{0,8}(家当|营地|东西)|打包.{0,6}(出发|家当)/.test(t)
