@@ -50,7 +50,7 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <label class="switch"><input type="checkbox" id="aiEnabled"> 启用 AI 大脑（聊天理解、计划理解、需求表达）</label>
 <label>接口地址</label><input id="aiBaseUrl" placeholder="https://api.openai.com/v1">
 <label>密钥（只存你电脑，界面脱敏）</label><input id="aiApiKey" type="password" placeholder="sk-...">
-<label>模型名</label><input id="aiModel" placeholder="gpt-4o-mini">
+<label>模型名（可手填） <button type="button" class="btn ghost" style="padding:2px 10px;font-size:12px" onclick="readModels()">读取模型</button></label><input id="aiModel" list="modelList" placeholder="gpt-4o-mini"><datalist id="modelList"></datalist>
 <label>每日 AI 请求上限（0=不限，超限周期决策自动降频）</label><input id="aiDailyLimit" type="number" min="0" placeholder="0">
 <p class="note" id="aiUsage">今日用量：-</p>
 <div class="btns"><button class="btn ghost" onclick="testAi()">测试 AI 接口</button>
@@ -107,8 +107,8 @@ input[type=range]{padding:0}.switch{display:flex;align-items:center;gap:8px;marg
 <label id="memTitleLbl">名字</label><input id="memTitle">
 <label id="memBodyLbl">喜好 / 规矩</label><textarea id="memBody" rows="3"></textarea>
 <div class="btns"><button class="btn" onclick="memAdd()">添加为新记忆</button>
-<button class="btn ghost" onclick="memSave()">保存修改</button>
-<button class="btn ghost" onclick="memDelete()">删除这条</button></div>
+<button class="btn ghost" id="memSaveBtn" onclick="memSave()">保存修改</button>
+<button class="btn ghost" id="memDelBtn" onclick="memDelete()">删除这条</button></div>
 <div class="msg" id="memMsg"></div>
 </section>
 
@@ -185,6 +185,11 @@ async function startBot(){await save();const r=await api('/api/start','POST',{})
 async function stopBot(){const r=await api('/api/stop','POST',{});$('runMsg').textContent=r.message}
 async function cmd(c){const r=await api('/api/command','POST',{command:c});$('runMsg').innerHTML=r.ok?'<span class="ok">指令已发</span>':'<span class="err">'+r.error+'</span>'}
 function say(){const t=$('sayText').value.trim();if(t)cmd('say '+t)}
+async function readModels(){const c=collect();if(c.aiBaseUrl&&!confirmAiUrl(c.aiBaseUrl))return;$('aiMsg').textContent='正在读取模型列表…';
+ const r=await api('/api/ai/models','POST',{aiBaseUrl:c.aiBaseUrl,aiApiKey:c.aiApiKey,confirmAiBaseUrl:true});
+ if(!r.ok){$('aiMsg').innerHTML='<span class="err">'+esc(r.error||'读取失败')+'</span>';return}
+ $('modelList').innerHTML=r.models.map(m=>'<option value="'+esc(m.id)+'" label="'+esc(m.id+(m.label?'（'+m.label+'）':''))+'">').join('');
+ $('aiMsg').innerHTML='<span class="ok">读到 '+r.count+' 个模型（含免费模型），点模型名下拉选一个，也可以手填</span>'}
 async function testAi(){await save();$('aiMsg').textContent='测试中…';const c=collect();c.confirmAiBaseUrl=true;const r=await api('/api/ai/test','POST',c);
  $('aiMsg').innerHTML=r.ok?'<span class="ok">AI 通了：'+r.reply+'</span>':'<span class="err">'+r.error+'</span>'}
 async function chatAi(){const r=await api('/api/ai/chat','POST',{message:$('aiChatText').value});
@@ -323,7 +328,7 @@ function renderMemory(){
  $('memList').innerHTML=list.length?list.map((e,i)=>'<div onclick="memPick('+i+')" style="padding:8px 10px;border-bottom:1px solid #e2e8f0;cursor:pointer;'+(memSel===i?'background:#e6efe0;border-radius:8px':'')+'"><b>'+esc(e.title||String(e.body||'').slice(0,34))+'</b>'+(e.body&&e.title?'<div style="font-size:13px;color:#475569">'+esc(String(e.body).slice(0,90))+'</div>':'')+(e.meta?'<div style="font-size:12px;color:#94a3b8">'+esc(e.meta)+'</div>':'')+'</div>').join('')
   :'<p class="note">这一类还没有记忆，在下面填好点「添加为新记忆」。</p>'}
 function memSwitch(k){memCat=k;memSel=null;$('memTitle').value='';$('memBody').value='';renderMemory()}
-function memPick(i){memSel=i;const e=(memData[memCat]||[])[i];if(!e)return;$('memTitle').value=e.title||'';$('memBody').value=e.body||'';renderMemory()}
+function memPick(i){memSel=i;const e=(memData[memCat]||[])[i];if(!e)return;$('memTitle').value=e.title||'';$('memBody').value=e.body||'';$('memTitle').readOnly=!!e.locked;$('memBody').readOnly=!!e.locked;$('memSaveBtn').disabled=!!e.locked;$('memDelBtn').disabled=!!e.locked;if(e.locked)$('memMsg').innerHTML='<span class="note">基础知识已锁定，不能删除或修改；玩家教的可以改</span>';renderMemory()}
 async function memPost(action){const entry=memSel!=null?(memData[memCat]||[])[memSel]:null
  if(action!=='add'&&!entry){$('memMsg').innerHTML='<span class="err">先在上面选一条</span>';return}
  if(action==='delete'&&!confirm('删除这条记忆？'))return

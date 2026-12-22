@@ -225,7 +225,7 @@ namespace BlockBuddy
             Dictionary<string, object> d = new Dictionary<string, object>();
             d["serverHost"] = ""; d["serverPort"] = 25565; d["serverVersion"] = "26.4";
             d["useViaProxy"] = true; d["viaProxyPort"] = 25568; d["botName"] = "BlockBuddy"; d["ownerName"] = "";
-            d["coreDir"] = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "muse-bot");
+            d["coreDir"] = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "core"); // 发布包自带 bot 核心
             d["aiEnabled"] = false; d["aiBaseUrl"] = "https://api.openai.com/v1"; d["aiApiKey"] = "";
             d["aiModel"] = "gpt-4o-mini"; d["personality"] = "playful"; d["role"] = "default"; d["personalityCustom"] = "";
             d["behavior"] = b; d["skin"] = "卫衣少年.png"; d["theme"] = "system";
@@ -675,7 +675,7 @@ namespace BlockBuddy
 
         void ShowPage(string page, string title)
         {
-            string[] pages = { "PageHome", "PageSkin", "PageSettings", "PageAi", "PageMemory", "PageLog" };
+            string[] pages = { "PageHome", "PageSkin", "PageSettings", "PageAi", "PageMemory", "PageBlueprint", "PageLog" };
             foreach (string p in pages)
             {
                 FrameworkElement el = F<FrameworkElement>(p);
@@ -706,9 +706,10 @@ namespace BlockBuddy
                 : page == "PageSettings" ? "性格和行为都在这里调，改完保存"
                 : page == "PageAi" ? "AI 只走云端 API，不填密钥用基础模式陪玩"
                 : page == "PageMemory" ? "它记住的玩家、地点、教训、计划和知识都在这里"
+                : page == "PageBlueprint" ? "内置自建蓝图，缺料先收集，逐层建造实查验收"
                 : "游戏聊天和机器人日志都在这里";
             try { F<TextBlock>("PageSub").Text = sub; } catch { }
-            string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavMemory", "NavLog" };
+            string[] navs = { "NavHome", "NavSkin", "NavSettings", "NavAi", "NavMemory", "NavBlueprint", "NavLog" };
             for (int i = 0; i < navs.Length; i++)
             {
                 Button btn = F<Button>(navs[i]);
@@ -720,6 +721,53 @@ namespace BlockBuddy
                 btn.FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
             }
         }
+
+        List<Dictionary<string, object>> bpDocs = new List<Dictionary<string, object>>();
+        void RefreshBlueprints()
+        {
+            try
+            {
+                string file = Path.Combine(appDir, "core", "blueprints.json");
+                if (!File.Exists(file)) { F<TextBox>("BpPreview").Text = "蓝图库文件不在软件目录 core/blueprints.json"; return; }
+                JavaScriptSerializer js = new JavaScriptSerializer(); js.MaxJsonLength = 8 * 1024 * 1024;
+                Dictionary<string, object> doc = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
+                bpDocs.Clear(); F<ListBox>("BpList").Items.Clear();
+                foreach (object o in (ArrayList)doc["blueprints"])
+                {
+                    Dictionary<string, object> bp = (Dictionary<string, object>)o; bpDocs.Add(bp);
+                    F<ListBox>("BpList").Items.Add(bp["name"] + "（" + bp["category"] + "）");
+                }
+                F<ListBox>("BpList").SelectionChanged -= BpSel; F<ListBox>("BpList").SelectionChanged += BpSel;
+                if (bpDocs.Count > 0) F<ListBox>("BpList").SelectedIndex = 0;
+                F<Button>("BtnBuildBp").Click -= BpBuild; F<Button>("BtnBuildBp").Click += BpBuild;
+            }
+            catch (Exception ex) { F<TextBox>("BpPreview").Text = "蓝图库读取失败: " + ex.Message; }
+        }
+        void BpSel(object sender, SelectionChangedEventArgs e)
+        {
+            int i = F<ListBox>("BpList").SelectedIndex; if (i < 0 || i >= bpDocs.Count) return;
+            Dictionary<string, object> bp = bpDocs[i];
+            Dictionary<string, object> legend = (Dictionary<string, object>)bp["legend"];
+            Dictionary<string, int> mats = new Dictionary<string, int>();
+            foreach (object layerObj in (ArrayList)bp["layers"])
+                foreach (object rowObj in (ArrayList)layerObj)
+                    foreach (char ch in (string)rowObj)
+                        if (ch != '.') { string n = (string)legend[ch.ToString()]; mats[n] = mats.ContainsKey(n) ? mats[n] + 1 : 1; }
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine(bp["name"] + " · " + bp["category"] + " · " + bp["author"] + " · " + bp["license"]);
+            sb.AppendLine((string)bp["desc"]); sb.AppendLine("阶段: " + bp["stage"]); sb.AppendLine("材料清单预览:");
+            foreach (KeyValuePair<string, int> kv in mats) sb.AppendLine("  " + kv.Key + " x" + kv.Value);
+            ArrayList manual = bp["requiresManual"] as ArrayList;
+            if (manual != null && manual.Count > 0) sb.AppendLine("还需玩家配合: " + string.Join(", ", manual.ToArray()));
+            F<TextBox>("BpPreview").Text = sb.ToString();
+        }
+        void BpBuild(object sender, RoutedEventArgs e)
+        {
+            int i = F<ListBox>("BpList").SelectedIndex; if (i < 0 || i >= bpDocs.Count) return;
+            string id = (string)bpDocs[i]["id"];
+            File.AppendAllText(cmdFile, "skill build_blueprint {\"id\":\"" + id + "\",\"confirmedByUser\":true}\n", Encoding.UTF8);
+            F<TextBox>("BpPreview").Text += "\n已派发建造指令，缺料先收集，进度看聊天与日志。";
+        }
         void WireUi()
         {
             F<Button>("NavHome").Click += delegate { ShowPage("PageHome", "首页启动"); };
@@ -727,6 +775,7 @@ namespace BlockBuddy
             F<Button>("NavSettings").Click += delegate { ShowPage("PageSettings", "服务器与行为"); };
             F<Button>("NavAi").Click += delegate { ShowPage("PageAi", "AI 大脑"); };
             F<Button>("NavMemory").Click += delegate { ShowPage("PageMemory", "记忆"); RefreshMemory(); };
+            F<Button>("NavBlueprint").Click += delegate { ShowPage("PageBlueprint", "蓝图库"); RefreshBlueprints(); };
             F<Button>("NavLog").Click += delegate { ShowPage("PageLog", "聊天与日志"); RefreshStatus(); };
             ShowPage("PageHome", "首页启动");
             if (startPage == "ai") ShowPage("PageAi", "AI 大脑");
@@ -807,6 +856,11 @@ namespace BlockBuddy
             F<Button>("BtnStopCmd").Click += delegate { SendCmd("stop"); };
             F<Button>("BtnTestAi").Click += delegate { SaveSettings(); TestAi(); };
             F<Button>("BtnReadModels").Click += delegate { ReadModels(); };
+            F<ComboBox>("CmbAiModel").SelectionChanged += delegate
+            {
+                ComboBoxItem mi = F<ComboBox>("CmbAiModel").SelectedItem as ComboBoxItem;
+                if (mi != null && mi.Tag != null) F<ComboBox>("CmbAiModel").Text = mi.Tag.ToString();
+            };
             F<ComboBox>("CmbAiProvider").SelectionChanged += delegate
             {
                 ComboBoxItem it = F<ComboBox>("CmbAiProvider").SelectedItem as ComboBoxItem;
@@ -1845,6 +1899,36 @@ namespace BlockBuddy
                             }
                     }
                     models.Sort();
+                    // 智谱 /models 不返回免费模型: 合并已知全量清单, 免费排前面标注, 其余收费
+                    if (baseUrl.Contains("open.bigmodel.cn"))
+                    {
+                        string[][] known = new string[][] {
+                            new string[]{"glm-4-flash","免费"}, new string[]{"glm-4.7-flash","免费·限流"},
+                            new string[]{"glm-4-flash-250414","免费"}, new string[]{"glm-4.5-flash","免费"},
+                            new string[]{"glm-z1-flash","免费"}, new string[]{"glm-4.6v-flash","免费·视觉"},
+                            new string[]{"glm-4v-flash","免费·视觉"}, new string[]{"glm-4.1v-thinking-flash","免费·视觉"},
+                            new string[]{"glm-4.5","收费"}, new string[]{"glm-4.5-air","收费"},
+                            new string[]{"glm-4.6","收费"}, new string[]{"glm-4.7","收费"},
+                            new string[]{"glm-4.7-flashx","收费"}, new string[]{"glm-5","收费"},
+                            new string[]{"glm-5-turbo","收费"}, new string[]{"glm-5.1","收费"},
+                            new string[]{"glm-5.2","收费"}, new string[]{"glm-5.3","收费"},
+                            new string[]{"glm-5.3-flash","收费"} };
+                        List<string> merged = new List<string>();
+                        foreach (string[] k in known) merged.Add(k[0] + "|" + k[1]);
+                        foreach (string m in models)
+                        {
+                            bool dup = false;
+                            foreach (string[] k in known) if (k[0] == m) dup = true;
+                            if (!dup) merged.Add(m + "|收费");
+                        }
+                        models = merged;
+                    }
+                    else
+                    {
+                        List<string> plain = new List<string>();
+                        foreach (string m in models) plain.Add(m + "|");
+                        models = plain;
+                    }
                     if (models.Count == 0) error = "接口没返回模型列表，可以手填模型名";
                 }
                 catch (WebException wex)
@@ -1861,10 +1945,19 @@ namespace BlockBuddy
                     if (error != "") { F<TextBlock>("AiMsg").Text = error; return; }
                     ComboBox cmb = F<ComboBox>("CmbAiModel");
                     cmb.Items.Clear();
-                    foreach (string m in models) cmb.Items.Add(m);
-                    cmb.Text = models.Contains(curModel) ? curModel : models[0];
+                    bool hasCur = false;
+                    foreach (string m in models)
+                    {
+                        string[] parts = m.Split('|');
+                        ComboBoxItem item = new ComboBoxItem();
+                        item.Tag = parts[0];
+                        item.Content = parts.Length > 1 && parts[1] != "" ? parts[0] + "（" + parts[1] + "）" : parts[0];
+                        cmb.Items.Add(item);
+                        if (parts[0] == curModel) hasCur = true;
+                    }
+                    cmb.Text = hasCur ? curModel : models[0].Split('|')[0];
                     cmb.IsDropDownOpen = true;
-                    F<TextBlock>("AiMsg").Text = "读到 " + models.Count + " 个模型，点下拉框选一个，保存后生效";
+                    F<TextBlock>("AiMsg").Text = "读到 " + models.Count + " 个模型（含免费模型），点下拉框选一个，也可以手填，保存后生效";
                 }));
             });
             th.IsBackground = true; th.Start();
@@ -1937,7 +2030,7 @@ namespace BlockBuddy
             foreach (KeyValuePair<string, object> kv in bundledDoc)
             {
                 Dictionary<string, object> o = kv.Value as Dictionary<string, object>;
-                if (o != null && (DStr(o, "source") == "default" || DStr(o, "locked").ToLowerInvariant() == "true"))
+                if (o != null && ((DStr(o, "source") == "default" || DStr(o, "source") == "official" || DStr(o, "source") == "community") || DStr(o, "locked").ToLowerInvariant() == "true"))
                     bundledKeys.Add(kv.Key);
             }
         }
@@ -2203,10 +2296,10 @@ namespace BlockBuddy
                     Dictionary<string, object> kv = merged[k] as Dictionary<string, object>;
                     string kbody = kv != null ? DStr(kv, "text") : (merged[k] == null ? "" : merged[k].ToString());
                     string ksrc = kv != null ? DStr(kv, "source") : "";
-                    bool locked = IsDefaultKnowledge(k);
+                    bool locked = IsDefaultKnowledge(k) || DStr(kv, "locked").ToLowerInvariant() == "true" || ksrc == "official" || ksrc == "community" || ksrc == "default";
                     list.Add(new MemEntry { Cat = cat, Source = "knowledge", Index = -1, RefKey = k,
                         Title = k, Body = kbody, Locked = locked,
-                        Meta = locked ? "默认自带 · 已锁定" : ksrc == "official" ? "官方知识" : ksrc == "community" ? "社区技巧" : "知识库" });
+                        Meta = locked ? (ksrc == "official" ? "官方知识 · 已锁定" : ksrc == "community" ? "社区技巧 · 已锁定" : "默认自带 · 已锁定") : ksrc == "玩家教学" ? "玩家教的 · 可改" : "知识库" });
                 }
                 ArrayList taught = DocArr(memDoc, "taught");
                 for (int i = taught.Count - 1; i >= 0; i--)
@@ -2345,8 +2438,8 @@ namespace BlockBuddy
             F<TextBox>("MemBody").Text = "";
             F<TextBox>("MemTitle").IsReadOnly = false;
             F<TextBox>("MemBody").IsReadOnly = false;
-            F<Button>("BtnMemSave").IsEnabled = true;
-            F<Button>("BtnMemDelete").IsEnabled = true;
+            F<Button>("BtnMemSave").IsEnabled = false;
+            F<Button>("BtnMemDelete").IsEnabled = false;
             memMsgBase = BotRunning() ? "机器人运行中，改动可能被它覆盖，建议停下再改" : "";
             ApplyMemMsg();
         }
@@ -2444,7 +2537,7 @@ namespace BlockBuddy
             {
                 if (title == "" || body == "") { MemSay("知识点和内容都要填"); return; }
                 if (IsDefaultKnowledge(title)) { MemSay("基础生存默认知识已锁定，不能修改"); return; }
-                knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "community" }, { "url", "" } };
+                knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "玩家教学" }, { "url", "" } };
                 WriteJsonDoc(KnowFile(), knowDoc);
                 RefreshMemory(); MemSay("已记住");
                 return;
@@ -2512,7 +2605,7 @@ namespace BlockBuddy
                 Dictionary<string, object> prev = knowDoc.ContainsKey(e.RefKey) ? knowDoc[e.RefKey] as Dictionary<string, object> : null;
                 if (title != e.RefKey) knowDoc.Remove(e.RefKey);
                 if (prev != null) { prev["text"] = body; knowDoc[title] = prev; }
-                else knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "community" }, { "url", "" } };
+                else knowDoc[title] = new Dictionary<string, object> { { "text", body }, { "source", "玩家教学" }, { "url", "" } };
                 WriteJsonDoc(KnowFile(), knowDoc);
                 RefreshMemory(); MemSay("已保存");
                 return;
@@ -2692,6 +2785,27 @@ namespace BlockBuddy
             catch { return new string[0]; }
         }
         string statusSig = "", statusPlan = "", statusPlanStamp = "";
+        static string SkillCn(string s)
+        {
+            switch (s)
+            {
+                case "hunt": return "打猎找食"; case "collect_log": return "砍树";
+                case "collect_stone": return "挖石头"; case "collect": return "采集";
+                case "craft": return "合成"; case "smelt": return "烤肉/冶炼";
+                case "eat": return "吃东西"; case "flee": return "逃跑保命";
+                case "hide": return "躲藏避险"; case "sleep": return "睡觉设重生点";
+                case "camp": return "建营地"; case "store_food": return "存粮食进箱";
+                case "retrieve_food": return "去箱子取食"; case "store": return "存东西进箱";
+                case "retrieve": return "去箱子取东西"; case "develop": return "自主发育";
+                case "fight": return "打怪"; case "mine": case "mine_system": return "挖矿";
+                case "escape": return "脱困"; case "go_home": return "回营地";
+                case "follow": return "跟随玩家"; case "come": return "去玩家身边";
+                case "inspect_chest": return "查看箱子"; case "respawn_safe": return "重生后保命";
+                case "leave_danger": return "撤离危险区"; case "travel": return "赶路";
+                case "fish": return "钓鱼"; case "farm": return "种田";
+                default: return s;
+            }
+        }
         void RefreshStatus()
         {
             bool running = BotRunning();
@@ -2706,7 +2820,7 @@ namespace BlockBuddy
             statusSig = sig;
             string[] lines = Tail(logFile, 400);
             if (lines.Length == 0) lines = Tail(Path.Combine(S("coreDir"), "bot.log"), 200);
-            string pos = "-", hp = "-", food = "-", plan = "", auditMain = "-", auditCur = "-", auditBlock = "-", auditScore = "-"; int huntZero = 0;
+            string pos = "-", hp = "-", food = "-", plan = "", auditMain = "-", auditCur = "-", auditBlock = "-", auditScore = "-", devAction = "", devItem = "", devReason = "", skillNow = ""; int huntZero = 0;
             bool spawned = false;
             DateTime lastHeartbeatUtc = DateTime.MinValue;
             List<string> chat = new List<string>();
@@ -2730,7 +2844,10 @@ namespace BlockBuddy
                 if (l.Contains("[bot] disconnected") || l.Contains("[bot] kicked")) spawned = false;
                 if (l.Contains("[主线]")) { int i = l.IndexOf("[主线]"); auditMain = l.Substring(i + 4).Trim(); }
                 if (l.Contains("[评分]")) { int i = l.IndexOf("[评分]"); auditScore = l.Substring(i + 4).Trim(); if (auditScore.Length > 150) auditScore = auditScore.Substring(0, 150); }
-                if (l.Contains("[develop]") && l.Contains("下一步")) { int i = l.IndexOf("下一步"); auditCur = l.Substring(i + 3).Trim(); if (auditCur.Length > 90) auditCur = auditCur.Substring(0, 90); }
+                if (l.Contains("[develop]") && l.Contains("下一步")) { int i = l.IndexOf("下一步"); auditCur = l.Substring(i + 3).Trim(); if (auditCur.Length > 90) auditCur = auditCur.Substring(0, 90);
+                    Match dm = Regex.Match(l, @"\[develop\] 阶段\S+ 下一步\s*(\S+)(?:\s+(\S+))?:\s*(.*)");
+                    if (dm.Success) { devAction = dm.Groups[1].Value; devItem = dm.Groups[2].Value; devReason = dm.Groups[3].Value.Trim(); if (devReason.Length > 90) devReason = devReason.Substring(0, 90); } }
+                { Match sm = Regex.Match(l, @"\[skill\] 开始\s+(\S+)"); if (sm.Success) skillNow = sm.Groups[1].Value; }
                 if (l.Contains("[skill-result]") && l.Contains("\"skill\":\"hunt\"") && l.Contains("打猎0只")) huntZero++;
                 if (l.Contains("[chat]"))
                 {
@@ -2784,14 +2901,22 @@ namespace BlockBuddy
                 : auditMain.Contains("食物16←当前") ? "食物储备卡点，先烤肉到16"
                 : auditMain.Contains("石套←当前") ? "石套未齐，先挖石合成核心件"
                 : auditMain.Contains("营地←当前") ? "营地/床未建成" : "主线推进中";
+            // 首页目标卡: 真实日志派生, 没运行/没数据如实显示不编造
+            string doingSkill = (skillNow != "" && skillNow != "develop") ? skillNow : devAction;
+            string seg = ""; { Match gm = Regex.Match(auditMain, @"\S*←当前[^\s]*"); if (gm.Success) seg = gm.Value.Replace("←当前", ""); }
+            F<TextBlock>("GoalText").Text = !running ? "还没启动机器人"
+                : seg != "" ? "主线推进到「" + seg + "」这一步"
+                : auditMain != "-" ? "主线：" + auditMain : "暂无主线日志（启动后生成）";
+            F<TextBlock>("DoingText").Text = !running ? "-"
+                : doingSkill != "" ? SkillCn(doingSkill) + (devItem != "" && doingSkill == devAction ? "（" + devItem + "）" : "")
+                : "暂无正在执行的技能";
+            F<TextBlock>("WhyText").Text = !running ? "-" : (devReason != "" ? devReason : auditBlock);
+            F<TextBlock>("NextText").Text = !running ? "-" : "做完这步按主线重新评估；当前卡点：" + auditBlock;
             F<TextBlock>("StatText").Text =
                 "运行状态：" + stateText + "\n大脑模式：" + aiMode +
                 "\n位置：" + pos + "    血量/饥饿：" + hp + " / " + food +
                 "\n当前计划：" + (plan == "" ? "-" : plan) +
-                "\n行为审计 评分：" + auditScore +
-                "\n主线：" + auditMain +
-                "\n当前目标：" + auditCur +
-                "\n卡点：" + auditBlock;
+                "\n行为审计 评分：" + auditScore;
             List<string> logLines = new List<string>();
             if (chat.Count > 0) { logLines.AddRange(chat.GetRange(Math.Max(0, chat.Count - 30), Math.Min(30, chat.Count))); logLines.Add(""); }
             logLines.AddRange(Tail(logFile, 60)); // 日志上限: 聊天30+日志60, 且走Tail缓存

@@ -21,6 +21,9 @@ BlockBuddy 方块伙伴 — Minecraft AI 陪玩机器人，Blockbox 家族。自
 - 依赖与测试：`package.json`/`package-lock.json` 锁定 mineflayer 4.39.1、mineflayer-pathfinder 2.4.5、vec3 0.2.0 与 Node ≥18；`npm ci && npm test` 一键语法检查+全部单测（隔离临时目录/端口，不连服务器）。CI 在 push/PR 自动跑测试，发布包附 `BlockBuddy-windows.zip.sha256` 校验清单。
 - 面板↔核心协议版本 v1：核心目录放 `blockbuddy-core.json` 写 `{"protocol":1}`，面板启动时握手，不匹配明确报错不启动；没有该文件按旧核心兼容启动并警告。
 
+## 箱子规矩
+箱子叫拿才拿：机器人不会自主打开、拿取或存放任何箱子物品；只有玩家明确叫它拿/存时才动箱子。食物靠随身携带与打猎，不靠存粮箱。
+
 ## 隐私
 密钥、服务器地址、私人配置、长期记忆数据只存本机，已被 `.gitignore` 排除，不进仓库。
 
@@ -29,7 +32,7 @@ BlockBuddy 方块伙伴 — Minecraft AI 陪玩机器人，Blockbox 家族。自
 `powershell -ExecutionPolicy Bypass -File wpf\build.ps1`，产物 `BlockBuddy.exe` 在软件根目录，settings.json/skins/runtime 在 exe 旁边。
 
 ## 下载
-GitHub Releases 下载 `BlockBuddy-windows.zip`，解压双击 `BlockBuddy.exe`（Windows 10/11，无需安装）。发布包不含默认皮肤，首次打开请在皮肤页导入自己的皮肤 PNG。首个 Release 为未签名版（SignPath 申请前置要求），首次运行若弹 SmartScreen，点「更多信息 → 仍要运行」；签名批准后的版本发布者显示为 SignPath Foundation。
+GitHub Releases 下载 `BlockBuddy-windows.zip`，解压双击 `BlockBuddy.exe`（Windows 10/11）。发布包自带面板（server.js）、bot 核心（core/）与生产依赖；仍需本机装 Node.js ≥18（机器人本体运行环境）。进高于 Mineflayer 支持版本的服务器（如 26.4）还需 Java + ViaProxy 翻译工具，发布包不含 ViaProxy，需自行放置到核心目录 viaproxy/ 下。发布包不含默认皮肤，首次打开请在皮肤页导入自己的皮肤 PNG。首个 Release 为未签名版（SignPath 申请前置要求），首次运行若弹 SmartScreen，点「更多信息 → 仍要运行」；签名批准后的版本发布者显示为 SignPath Foundation。
 
 ## 代码签名政策 (Code signing policy)
 只有本仓库 GitHub Actions 从公开源码构建、并经维护者批准的 Release 产物才提交签名；本地构建的二进制永不签名。免费代码签名由 SignPath 提供（申请中，批准后生效）：

@@ -162,6 +162,10 @@ async function startPanel (appDir) {
     assert.ok(brief.includes('【状态结论】') && brief.includes('【候选动作】') && brief.includes('理由:'))
     const hungry = srv.deriveSituation({ pos: { x: 0, y: 64, z: 0 }, hp: 20, food: 5, inventory: {} })
     assert.strictEqual(hungry.candidates[0].skill, 'hunt')
+    const nightHunt = srv.deriveSituation({ pos: { x: 0, y: 64, z: 0 }, hp: 12, food: 13, isNight: true,
+      inventory: { stone_sword: 1, stone_pickaxe: 1 }, animals: [], hostiles: [] })
+    assert.ok(!nightHunt.candidates.some(c => c.skill === 'hunt'), '夜里残血无猎物不派hunt送死')
+    assert.strictEqual(nightHunt.candidates[0].skill, 'develop')
   })
 
   await ok('十一节玩家在场陪玩优先: follow 压过独自 develop/travel', () => {
@@ -243,6 +247,30 @@ async function startPanel (appDir) {
     const chatPrompt = srv.chatSystemPrompt()
     assert.ok(chatPrompt.includes('搞笑有梗自然') && chatPrompt.includes('三句里最多一句梗'))
     assert.ok(srv.PERSONALITY_SPEECH.playful.includes('梗从当前处境长出来'))
+    // 玩家喊睡觉: 裸睡觉也真派sleep, 白天/没床如实说, 我去睡觉了不算指令
+    assert.strictEqual(srv.sleepCommandDecision('睡觉', { isNight: true, inventory: { white_bed: 1 } }).action, 'sleep')
+    assert.strictEqual(srv.sleepCommandDecision('快睡觉', { isNight: true, campBed: { x: 1, y: 64, z: 2 } }).action, 'sleep')
+    assert.ok(srv.sleepCommandDecision('睡觉吧', { isNight: true, inventory: {} }).ack.includes('没床'))
+    assert.strictEqual(srv.sleepCommandDecision('睡觉吧', { isNight: true, inventory: {} }).action, 'hunt')
+    assert.ok(srv.sleepCommandDecision('去睡觉', { isNight: false, inventory: { white_bed: 1 } }).ack.includes('白天睡不了'))
+    assert.strictEqual(srv.sleepCommandDecision('我去睡觉了', { isNight: true, inventory: { white_bed: 1 } }).isSleep, false)
+    assert.strictEqual(srv.sleepCommandDecision('你睡了吗', { isNight: true, inventory: { white_bed: 1 } }).isSleep, false)
+    assert.ok(chatPrompt.includes('先答他的问题再带回骂合并一句') && chatPrompt.includes('不报坐标'))
+    // 两种模式: 黑奴=玩家指令只听指令, 去玩去吧=自由生存; 保命插队
+    assert.strictEqual(srv.modeCommandDecision('黑奴').mode, 'command')
+    assert.strictEqual(srv.modeCommandDecision('黑奴模式').mode, 'command')
+    assert.ok(srv.modeCommandDecision('黑奴').ack.includes('玩家指令模式'))
+    assert.strictEqual(srv.modeCommandDecision('去玩去吧').mode, 'free')
+    assert.ok(srv.modeCommandDecision('去玩去吧').ack.includes('自由生存模式'))
+    assert.strictEqual(srv.modeCommandDecision('自由生存').mode, 'free')
+    assert.strictEqual(srv.modeCommandDecision('砍树').isMode, false)
+    assert.strictEqual(srv.modeCommandDecision('别当黑奴').isMode, false)
+    assert.strictEqual(srv.modeGateDecision('command', 'develop', {}).allow, false)
+    assert.strictEqual(srv.modeGateDecision('command', 'hunt', {}).allow, false)
+    assert.strictEqual(srv.modeGateDecision('command', 'collect', { playerCommand: true }).allow, true)
+    assert.strictEqual(srv.modeGateDecision('command', 'flee', {}).allow, true)
+    assert.strictEqual(srv.modeGateDecision('command', 'eat', {}).allow, true)
+    assert.strictEqual(srv.modeGateDecision('free', 'develop', {}).allow, true)
   })
 
   // ---- 集成: 临时目录面板 ----
@@ -309,6 +337,10 @@ async function startPanel (appDir) {
       assert.strictEqual(typeof st.json.aiTier.decisionIntervalMs, 'number')
       assert.strictEqual(typeof st.json.aiTier.autonomyWeight, 'number')
       assert.ok('aiFallback' in st.json, '面板状态暴露本地兜底记录')
+      const bp = await req(panel.port, 'GET', '/api/blueprints', { headers: auth })
+      assert.strictEqual(bp.status, 200)
+      assert.deepStrictEqual(bp.json.blueprints.map(b => b.id), ['cabin','camp','mob_tower_core','iron_farm_core','farm_plot'], '内置蓝图库五张')
+      assert.ok(bp.json.blueprints.every(b => b.totalBlocks > 0 && Object.keys(b.materials).length > 0), '材料清单预览非空')
     })
 
     await ok('导出不含密钥/coreDir; 导入需确认且不导入密钥', async () => {
@@ -360,6 +392,12 @@ async function startPanel (appDir) {
     assert.strictEqual(srv.sayGate(txt, { direct: true }), true)
     const v = srv.validateSkillArgs('travel', { x: 100, z: -200, playerCommand: true, force: true, forceTravel: true }, {})
     assert.strictEqual(v.args.forceTravel, true)
+    // travel双门槛: 熟食16不够, 食物箱必须>=32; 玩家坚持保命线内放行
+    assert.strictEqual(srv.travelGateDecision({ cooked: 16, chestFood: 0 }).allow, false, '食物箱0拦travel')
+    assert.strictEqual(srv.travelGateDecision({ cooked: 16, chestFood: 31 }).allow, false)
+    assert.strictEqual(srv.travelGateDecision({ cooked: 16, chestFood: 32 }).allow, true)
+    assert.strictEqual(srv.travelGateDecision({ cooked: 0, chestFood: 32 }).allow, false)
+    assert.strictEqual(srv.travelGateDecision({ cooked: 0, chestFood: 0, insistSafe: true }).allow, true, '玩家坚持放行')
   })
 
   await ok('有床不问羊毛: 床硬事实进摘要, 附近床不被泥土挤掉, 问羊毛拦截', () => {
@@ -400,6 +438,22 @@ async function startPanel (appDir) {
     assert.strictEqual(srv.spawnedDecision(kicked, start, now).spawned, false, '心跳后被踢不算spawn')
   })
 
+  await ok('知识库锁定: 基础全锁玩家教学可改', () => {
+    const know = JSON.parse(fs.readFileSync(path.join(__dirname, 'core', 'knowledge.json'), 'utf8'))
+    const vals = Object.values(know)
+    assert.ok(vals.filter(v => ['default', 'official', 'community'].includes(v.source)).every(v => v.locked === true), '基础条目全部locked')
+    assert.ok(vals.filter(v => v.source === '玩家教学').every(v => !v.locked), '玩家教学不锁')
+    const src = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8')
+    assert.ok(src.includes("KNOWLEDGE_LOCKED_SOURCES = ['default', 'official', 'community']"), '后端锁定判定含official/community')
+    for (const source of ['default', 'official', 'community']) assert.strictEqual(srv.isKnowledgeLocked({ source }), true, source + '不可改')
+    assert.strictEqual(srv.isKnowledgeLocked({ locked: true }), true, 'locked不可改')
+    assert.strictEqual(srv.isKnowledgeLocked({ source: '玩家教学' }), false, '玩家教学可改')
+    assert.ok(src.includes('isKnowledgeLocked(know[entry.refKey])'), '删除保存接口与UI同口径拦本地official/community')
+    assert.ok(src.includes("source: '玩家教学'"), '记忆页新增标玩家教学可改')
+    const wpf = fs.readFileSync(path.join(__dirname, 'wpf', 'Program.cs'), 'utf8')
+    assert.ok(wpf.includes('DStr(o, "source") == "official"'), 'WPF锁定判定含official/community')
+    assert.ok(!wpf.includes('{ "source", "community" }'), 'WPF新增不再标community误锁')
+  })
   await ok('行为审计: 主线/当前目标/卡点/最近失败可视化', () => {
     const a = srv.auditFromLines([
       '[主线] 1砍树✓ 2木镐✓ 3石套✓ 4食物16←当前(熟食0/16) 5营地',
@@ -409,8 +463,17 @@ async function startPanel (appDir) {
       '[skill-result] {"skill":"hunt","ok":false,"detail":"采食储备 熟食0/18 打猎0只"}'])
     assert.ok(a.mainline.includes('食物16'), '主线进度')
     assert.ok(a.currentAction.includes('hunt'), '当前目标')
+    assert.ok(a.goalCard.goal.includes('食物16'), '目标卡目标来自主线: ' + a.goalCard.goal)
+    assert.ok(a.goalCard.doing.includes('打猎找食'), '目标卡正在做中文技能名')
+    assert.ok(a.goalCard.why.includes('饥饿9'), '目标卡为什么来自develop原因')
+    assert.ok(a.goalCard.next.includes('卡点'), '目标卡下一步带卡点')
     assert.ok(a.bottleneck.includes('零收获2轮'), '卡点: ' + a.bottleneck)
     assert.strictEqual(a.recentFailures.length, 2)
+    const a2 = srv.auditFromLines([
+      '[skill-result] {"skill":"hunt","ok":false,"detail":"采食储备 熟食0/4 打猎0只"}',
+      '[skill-result] {"skill":"hunt","ok":false,"detail":"采食储备 熟食2/4 打猎2只"}',
+      '[skill-result] {"skill":"hunt","ok":false,"detail":"采食储备 熟食0/4 未实际搜猎(拴绳秒停)"}'])
+    assert.strictEqual(a2.huntZero, 0, '审计打到猎清零+未搜猎不计数')
     const scored = srv.auditFromLines([
       '[评分] 总分40/100 石套30/30 烤肉0/30(熟食0/16生肉0) 食物箱0/20(0/32) 营地床0/10 生存10/10 纠正:扩圈找猎区 | 基线变化+0/30分钟 | [反思] 30分钟分数没涨',
       '[state] {"hp":20,"food":20,"inventory":{"stone_pickaxe":1,"stone_sword":1},"foodReserve":{"cooked":0,"chestFood":0},"campBed":null}'])
@@ -422,6 +485,30 @@ async function startPanel (appDir) {
     assert.notStrictEqual(stale.skill, 'flee', '过期状态不派flee打断主线')
     const fresh = srv.localFallbackDecision({ hp: 7, food: 20, _ageMs: 1000, hostiles: [{ name: 'zombie', dist: 5 }], inventory: {} }, 'test')
     assert.strictEqual(fresh.skill, 'flee', '新鲜残血状态仍派flee')
+  })
+
+  await ok('ViaProxy僵死自愈: 连续3次秒断未进服才重启, 进过服/活久清零, 1小时上限3次', () => {
+    const now = Date.parse('2026-12-20T04:10:00.000Z')
+    let d = srv.viaHealthDecision({ livedMs: 5000, spawned: false, streak: 0, now })
+    assert.strictEqual(d.streak, 1); assert.strictEqual(d.restartVia, false, '第1次不重启')
+    d = srv.viaHealthDecision({ livedMs: 5000, spawned: false, streak: 1, now })
+    assert.strictEqual(d.streak, 2); assert.strictEqual(d.restartVia, false, '第2次不重启')
+    d = srv.viaHealthDecision({ livedMs: 5000, spawned: false, streak: 2, now })
+    assert.strictEqual(d.restartVia, true, '连续3次秒断重启ViaProxy'); assert.strictEqual(d.streak, 0); assert.strictEqual(d.restartCount, 1)
+    d = srv.viaHealthDecision({ livedMs: 5000, spawned: true, streak: 2, now })
+    assert.strictEqual(d.streak, 0); assert.strictEqual(d.restartVia, false, '进过服清零不误杀')
+    d = srv.viaHealthDecision({ livedMs: 300000, spawned: false, streak: 2, now })
+    assert.strictEqual(d.streak, 0); assert.strictEqual(d.restartVia, false, '活过120秒不算秒断')
+    d = srv.viaHealthDecision({ livedMs: 5000, spawned: false, streak: 2, restartCount: 3, windowAt: now - 60000, now })
+    assert.strictEqual(d.restartVia, false, '1小时重启3次上限停下等人工')
+    d = srv.viaHealthDecision({ livedMs: 5000, spawned: false, streak: 2, restartCount: 3, windowAt: now - 3700000, now })
+    assert.strictEqual(d.restartVia, true, '过1小时窗口可再重启')
+    const start = '2026-12-20T04:08:56.000Z'
+    assert.strictEqual(srv.heartbeatSinceStart(['[2026-12-20T04:09:27.000Z] [heartbeat] 0,64,0 hp 14 food 13'], start), true, '本轮心跳算进服')
+    assert.strictEqual(srv.heartbeatSinceStart(['[2026-12-20T04:01:00.000Z] [heartbeat] 0,64,0 hp 14 food 13'], start), false, '旧心跳不算本轮进服')
+    const src = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8')
+    assert.ok(src.includes('killViaProxy(() => spawnVia())'), 'pending时先杀旧ViaProxy再起新')
+    assert.ok(src.includes('ProcessName -eq') && src.includes('java'), '只杀监听ViaProxy端口的java, 不误杀别的服务')
   })
 
   console.log(`\nserver.test.js: ${passed} 组全过`)

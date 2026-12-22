@@ -12,9 +12,9 @@
   "name": "blockbuddy",
   "private": true,
   "scripts": {
-    "check": "node --check server.js && node --check core/skills.js && node --check core/humanize.js && node --check core/memory-store.js && node --check core/ai-url.js && node --check core/patch-bot-memory.js",
+    "check": "node --check server.js && node --check core/skills.js && node --check core/bot.js && node --check core/humanize.js && node --check core/memory-store.js && node --check core/ai-url.js && node --check core/patch-bot-memory.js && node --check core/feasible-set.js && node --check core/reference-mechanisms.js && node --check core/chest-policy.js",
     "start": "node server.js",
-    "test": "npm run check && node core/humanize.test.js && node core/memory-store.test.js && node core/skills.test.js && node server.test.js"
+    "test": "npm run check && node core/chest-policy.test.js && node core/humanize.test.js && node core/memory-store.test.js && node core/skills.test.js && node core/feasible-set.test.js && node core/reference-mechanisms.test.js && node core/scenarios.test.js && node core/blueprints.test.js && node server.test.js"
   },
   "version": "1.3.0"
 }

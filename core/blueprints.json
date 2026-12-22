@@ -1,0 +1,394 @@
+{
+ "version": 1,
+ "blueprints": [
+  {
+   "id": "cabin",
+   "name": "林间小屋",
+   "category": "家",
+   "desc": "石地基+原木角柱+木板墙+玻璃窗+斜屋顶,带门床工作台熔炉箱子;固定家须玩家确认选址,已有家不建第二个",
+   "author": "小乂656 / BlockBuddy自建",
+   "license": "自建可分享",
+   "stage": "石套+储备后",
+   "requiresManual": [],
+   "legend": {
+    "#": "cobblestone",
+    "P": "oak_planks",
+    "L": "oak_log",
+    "G": "glass",
+    "D": "oak_door",
+    "T": "torch",
+    "C": "chest",
+    "F": "furnace",
+    "W": "crafting_table",
+    "B": "white_bed",
+    "S": "oak_slab",
+    "f": "oak_fence",
+    "H": "hopper",
+    "h": "oak_trapdoor",
+    "I": "iron_bars",
+    "A": "oak_stairs"
+   },
+   "layers": [
+    [
+     "#######",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#######"
+    ],
+    [
+     "LPPPPPL",
+     "P.....P",
+     "P.W.F.P",
+     "P.....P",
+     "P.C.B.P",
+     "P.....P",
+     "LPPDPPL"
+    ],
+    [
+     "LPPGPPL",
+     "P.....P",
+     "G.....G",
+     "P.....P",
+     "G.....G",
+     "P.....P",
+     "LPPGPPL"
+    ],
+    [
+     "LPPPPPL",
+     "P.....P",
+     "P.....P",
+     "P.....P",
+     "P.....P",
+     "P.....P",
+     "LPPPPPL"
+    ],
+    [
+     "SSSSSSS",
+     "S.....S",
+     "S.....S",
+     "S.....S",
+     "S.....S",
+     "S.....S",
+     "SSSSSSS"
+    ],
+    [
+     ".......",
+     ".SSSSS.",
+     ".S...S.",
+     ".S...S.",
+     ".S...S.",
+     ".SSSSS.",
+     "......."
+    ],
+    [
+     ".......",
+     ".......",
+     "..SSS..",
+     "..S.S..",
+     "..SSS..",
+     ".......",
+     "......."
+    ]
+   ]
+  },
+  {
+   "id": "camp",
+   "name": "安全营地",
+   "category": "营地",
+   "desc": "7x7平整地面+栅栏围墙+四角火把+分类箱熔炉工作台床位;夜里回营地",
+   "author": "小乂656 / BlockBuddy自建",
+   "license": "自建可分享",
+   "stage": "石套后",
+   "requiresManual": [],
+   "legend": {
+    "#": "cobblestone",
+    "P": "oak_planks",
+    "L": "oak_log",
+    "G": "glass",
+    "D": "oak_door",
+    "T": "torch",
+    "C": "chest",
+    "F": "furnace",
+    "W": "crafting_table",
+    "B": "white_bed",
+    "S": "oak_slab",
+    "f": "oak_fence",
+    "H": "hopper",
+    "h": "oak_trapdoor",
+    "I": "iron_bars",
+    "A": "oak_stairs"
+   },
+   "layers": [
+    [
+     "#######",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#PPPPP#",
+     "#######"
+    ],
+    [
+     "fffffff",
+     "fT...Tf",
+     "f.W.F.f",
+     "f.....f",
+     "f.C.B.f",
+     "fT...Tf",
+     "fff.fff"
+    ],
+    [
+     "f.....f",
+     ".......",
+     ".......",
+     ".......",
+     ".......",
+     ".......",
+     "f.....f"
+    ]
+   ]
+  },
+  {
+   "id": "mob_tower_core",
+   "name": "刷怪塔核心",
+   "category": "生电",
+   "desc": "全黑刷怪层+活板门诱导+掉落井+漏斗箱收集核心;完整效率需加高掉落约22格、清周围洞穴光照、挂机点24-128格",
+   "author": "小乂656 / BlockBuddy自建",
+   "license": "自建可分享",
+   "stage": "铁套+储备后,玩家确认",
+   "requiresManual": [
+    "加高掉落井",
+    "周围洞穴插火把防分流",
+    "挂机点选址"
+   ],
+   "legend": {
+    "#": "cobblestone",
+    "P": "oak_planks",
+    "L": "oak_log",
+    "G": "glass",
+    "D": "oak_door",
+    "T": "torch",
+    "C": "chest",
+    "F": "furnace",
+    "W": "crafting_table",
+    "B": "white_bed",
+    "S": "oak_slab",
+    "f": "oak_fence",
+    "H": "hopper",
+    "h": "oak_trapdoor",
+    "I": "iron_bars",
+    "A": "oak_stairs"
+   },
+   "layers": [
+    [
+     "#########",
+     "#########",
+     "#########",
+     "####H####",
+     "###HCH###",
+     "####H####",
+     "#########",
+     "#########",
+     "#########"
+    ],
+    [
+     "#########",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#...#...#",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#########"
+    ],
+    [
+     "#########",
+     "#SSSSSSS#",
+     "#S.....S#",
+     "#S.....S#",
+     "#S..h..S#",
+     "#S.....S#",
+     "#S.....S#",
+     "#SSSSSSS#",
+     "#########"
+    ],
+    [
+     "#########",
+     "#.......#",
+     "#.#####.#",
+     "#.#...#.#",
+     "#.#.h.#.#",
+     "#.#...#.#",
+     "#.#####.#",
+     "#.......#",
+     "#########"
+    ],
+    [
+     "#########",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#.......#",
+     "#########"
+    ],
+    [
+     "#########",
+     "#########",
+     "#########",
+     "#########",
+     "#########",
+     "#########",
+     "#########",
+     "#########",
+     "#########"
+    ]
+   ]
+  },
+  {
+   "id": "iron_farm_core",
+   "name": "刷铁机核心",
+   "category": "生电",
+   "desc": "村民床位层+僵尸玻璃舱+击杀收集漏斗箱核心;村民/僵尸/水流岩浆需玩家配合,机器人不擅自抓村民",
+   "author": "小乂656 / BlockBuddy自建",
+   "license": "自建可分享",
+   "stage": "铁套+储备后,玩家确认",
+   "requiresManual": [
+    "村民x3",
+    "僵尸x1命名牌",
+    "水桶/岩浆桶"
+   ],
+   "legend": {
+    "#": "cobblestone",
+    "P": "oak_planks",
+    "L": "oak_log",
+    "G": "glass",
+    "D": "oak_door",
+    "T": "torch",
+    "C": "chest",
+    "F": "furnace",
+    "W": "crafting_table",
+    "B": "white_bed",
+    "S": "oak_slab",
+    "f": "oak_fence",
+    "H": "hopper",
+    "h": "oak_trapdoor",
+    "I": "iron_bars",
+    "A": "oak_stairs"
+   },
+   "layers": [
+    [
+     "#######",
+     "#######",
+     "#######",
+     "###H###",
+     "###C###",
+     "#######",
+     "#######"
+    ],
+    [
+     "#######",
+     "#GGGGG#",
+     "#G...G#",
+     "#G.I.G#",
+     "#G...G#",
+     "#GGGGG#",
+     "#######"
+    ],
+    [
+     "#######",
+     "#.....#",
+     "#.###.#",
+     "#.#I#.#",
+     "#.###.#",
+     "#.....#",
+     "#######"
+    ],
+    [
+     "#######",
+     "#B...B#",
+     "#.....#",
+     "#..W..#",
+     "#.....#",
+     "#B...B#",
+     "#######"
+    ],
+    [
+     "#######",
+     "#GGGGG#",
+     "#G...G#",
+     "#G...G#",
+     "#G...G#",
+     "#GGGGG#",
+     "#######"
+    ],
+    [
+     "#######",
+     "#######",
+     "#######",
+     "#######",
+     "#######",
+     "#######",
+     "#######"
+    ]
+   ]
+  },
+  {
+   "id": "farm_plot",
+   "name": "农场小院",
+   "category": "农场",
+   "desc": "栅栏小院+工作台,内圈留耕地水源位置玩家/机器人后续开垦种植",
+   "author": "小乂656 / BlockBuddy自建",
+   "license": "自建可分享",
+   "stage": "营地后",
+   "requiresManual": [
+    "水桶",
+    "种子"
+   ],
+   "legend": {
+    "#": "cobblestone",
+    "P": "oak_planks",
+    "L": "oak_log",
+    "G": "glass",
+    "D": "oak_door",
+    "T": "torch",
+    "C": "chest",
+    "F": "furnace",
+    "W": "crafting_table",
+    "B": "white_bed",
+    "S": "oak_slab",
+    "f": "oak_fence",
+    "H": "hopper",
+    "h": "oak_trapdoor",
+    "I": "iron_bars",
+    "A": "oak_stairs"
+   },
+   "layers": [
+    [
+     "#######",
+     "#.....#",
+     "#.PPP.#",
+     "#.PWP.#",
+     "#.PPP.#",
+     "#.....#",
+     "#######"
+    ],
+    [
+     "fffffff",
+     "f.....f",
+     "f.....f",
+     "f.....f",
+     "f.....f",
+     "f.....f",
+     "fff.fff"
+    ]
+   ]
+  }
+ ]
+}

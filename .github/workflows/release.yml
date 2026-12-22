@@ -14,26 +14,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Test before release
+        shell: powershell
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
       - name: Build BlockBuddy.exe (unsigned)
         shell: powershell
         run: |
           powershell -ExecutionPolicy Bypass -File wpf\build.ps1
           if (-not (Test-Path BlockBuddy.exe)) { throw "BlockBuddy.exe not produced" }
 
-      - name: Package (no default skins)
+      - name: Package (bot core included, no default skins)
         shell: powershell
-        run: |
-          # SignPath requires no proprietary components: the LittleSkin default
-          # skins (unclear license, see skins/README.md) must NOT enter the
-          # release/signing package. Users import their own skin PNG in-app.
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item BlockBuddy.exe dist\
-          Copy-Item README.md dist\
-          Copy-Item LICENSE dist\
-          if (Test-Path dist\skins) { throw "skins must not be in release package" }
-          $pngs = Get-ChildItem dist -Recurse -Filter *.png
-          if ($pngs) { throw "unexpected png in release package: $pngs" }
-          Compress-Archive -Path dist\* -DestinationPath BlockBuddy-windows.zip -Force
+        run: powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
 
       - name: Upload unsigned artifact
         id: upload-unsigned
@@ -60,5 +60,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: BlockBuddy-windows.zip
+          files: |
+            BlockBuddy-windows.zip
+            BlockBuddy-windows.zip.sha256
           generate_release_notes: true

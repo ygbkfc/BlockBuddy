@@ -1,4 +1,5 @@
 'use strict'
+const refMech = require('./reference-mechanisms')
 /* BlockBuddy 拟人化批次 B: 经历流 + 反思 + 失败教训库 + 规划分层 + 技能积累
 * 依据: Generative Agents(记忆流/检索/反思) + Reflexion(失败一句话教训)
 * + Voyager/JARVIS-1(成功技能/路线存库复用) + GITM/DEPS(本地依赖树规划, 模型只选目标)
@@ -252,7 +253,7 @@ function recordSkillFailure (mem, result = {}, opts = {}) {
 function lessonsFor (mem, skill, context = {}, limit = 3) {
   ensure(mem)
   const ctxTags = new Set(extractTags(context.text || '', context.tags))
-  return mem.skillLessons
+  return refMech.lessonGovernance(mem.skillLessons).active
   .map(l => {
       let score = 0
       if (skill && l.skill === skill) score += 10

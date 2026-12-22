@@ -12,6 +12,9 @@
  *   // 每 5 秒: console.log('[state] ' + JSON.stringify(skills.state()))
  */
 const { Vec3 } = require('vec3')
+const blueprints = require('./blueprints')
+const feasibleSet = require('./feasible-set')
+const { chestAccessDecision, chestPlanGate } = require('./chest-policy') // 箱子叫拿才拿(2026-12-23)
 
 const HOSTILES = new Set(['zombie', 'skeleton', 'creeper', 'spider', 'cave_spider', 'enderman',
   'witch', 'slime', 'drowned', 'husk', 'stray', 'pillager', 'vindicator', 'phantom', 'warden',
@@ -40,6 +43,7 @@ const CATALOG = [
   { name: 'equip', args: '{}', desc: '自动穿最好盔甲: 头盔胸甲护腿靴子+盾进副手, 捡到/玩家给装备立刻穿不躺背包' },
   { name: 'sleep', args: '{}', desc: '找附近的床睡觉(夜晚)' },
   { name: 'build', args: '{blueprint:"shelter|house",confirmedByUser}', desc: 'shelter=临时遮挡不算家; house=固定家, 已有家标记绝不建第二个, 没家先聊天确认选址' },
+  { name: 'build_blueprint', args: '{id:"camp|cabin|farm_plot|mob_tower_core|iron_farm_core",confirmedByUser}', desc: '内置自建蓝图库逐层建造: 材料清单预览缺料先收集, 放后实查验收; 小屋/刷怪塔/刷铁机须玩家确认选址' },
   { name: 'organize', args: '{}', desc: '整理背包: 同类合并, 工具/食物/材料分区排序, 背包满自动存材料进箱子' },
   { name: 'store', args: '{item,count}或{allMaterials:true}', desc: '分类存箱子: 食物/矿石材料/工具装备/木材建筑/杂物各进各箱, 没有新建并记category+坐标+清单; 身上熟食常备16多余才存' },
   { name: 'inspect_chest', args: '{}', desc: '没标记箱子打开看里面有什么, 有用基础物拿走并标记记录清单, 贵重物品和别人贵重物不拿' },
@@ -55,6 +59,7 @@ const CATALOG = [
   { name: 'sneak', args: '{seconds,forward}', desc: '潜行身法: 按住潜行防边缘掉落, 可缓慢前移' },
   { name: 'bridge', args: '{distance,dx,dz}', desc: '搭路垫脚: 潜行在边缘向指定方向逐格放方块过沟' },
   { name: 'pillar', args: '{height}', desc: '垫脚上高: 跳起在脚下放方块逐格升高' },
+  { name: 'burrow', args: '{}', desc: '挖洞庇护发育: 楼梯下挖3层封顶, 地下放台炉烧制挖煤铁石凑盾, 天亮带成品回营地' },
   { name: 'descend', args: '{x,z,y}', desc: '受控下降: 会摔伤优先落地水(放水减伤+回收水桶), 没水桶挖柱/搭台阶缓降或绕路, 绝不硬跳' },
   { name: 'mark', args: '{name,category,note}', desc: '标记多基地地点: 家/生存基地/生电基地/农场/刷怪塔/矿洞/村庄/传送门, 记名称坐标类别备注' },
   { name: 'places', args: '{query}', desc: '查记住的地点/基地, 问路时报名称类别坐标' },
@@ -350,6 +355,36 @@ function aggregateItems (items) {
   }
   return [...map.values()]
 }
+// 装备槽计数: inventory.items()不含盔甲5-8/副手45, 盾进副手后has('shield')永远false会重复挖铁合盾
+// (2026-12-20 11:44真机盾进副手后又派mine铁); 库存口径必须并装备槽
+const EQUIP_SLOTS = [5, 6, 7, 8, 45]
+function equippedItems (slots) { return EQUIP_SLOTS.map(i => (slots || [])[i]).filter(i => i && i.name) }
+function mergeEquippedIntoMap (map, slots) { for (const i of equippedItems(slots)) map[i.name] = (map[i.name] || 0) + (i.count || 1); return map }
+// 工具去重(业主截图: 多把镐两把剑斧锹重复): 每类只留最好一把随身, 多余存安全箱
+const TOOL_TIER = { wooden: 1, golden: 2, stone: 3, iron: 4, diamond: 5, netherite: 6 }
+function duplicateToolPlan (items) {
+  const agg = aggregateItems(items)
+  const byType = {}
+  for (const i of agg) {
+    const m = i.name.match(/^(wooden|golden|stone|iron|diamond|netherite)_(pickaxe|sword|axe|shovel|hoe)$/)
+    if (!m) continue
+    ;(byType[m[2]] = byType[m[2]] || []).push({ ...i, tier: TOOL_TIER[m[1]] })
+  }
+  const plan = []
+  for (const list of Object.values(byType)) {
+    list.sort((a, b) => b.tier - a.tier)
+    list.forEach((i, idx) => { const surplus = i.count - (idx === 0 ? 1 : 0); if (surplus > 0) plan.push({ name: i.name, type: i.type, count: surplus }) })
+  }
+  return plan
+}
+function craftDuplicateGate (inv, item) {
+  const m = String(item || '').match(/^(wooden|golden|stone|iron|diamond|netherite)_(pickaxe|sword|axe|shovel|hoe)$/)
+  if (!m) return { allow: true, reason: '非工具正常合成' }
+  const have = Object.entries(inv || {}).filter(([n, c]) => c > 0 && new RegExp('^(wooden|golden|stone|iron|diamond|netherite)_' + m[2] + '$').test(n))
+  const best = Math.max(0, ...have.map(([n]) => TOOL_TIER[n.split('_')[0]] || 0))
+  if (best >= TOOL_TIER[m[1]]) return { allow: false, reason: `已有${have.map(([n, c]) => n + 'x' + c).join(',')}不重复合成${item}, 多余存箱只留最好一把` }
+  return { allow: true, reason: '升级工具可合成' }
+}
 // 存什么: 指定 item 就存它; 否则存材料类(工具/食物全留, 火把/木板/圆石等只存超出随身保留量的部分)
 function depositPlan (items, args = {}) {
   const agg = aggregateItems(items)
@@ -360,8 +395,9 @@ function depositPlan (items, args = {}) {
     return want > 0 ? [{ name: have.name, type: have.type, count: want }] : []
   }
   // 熟食按总量留16不是单品各留16: 牛10+鸡5+猪3=18多余2要存箱, 单品算永远存不进食物箱(01:51真机)
-  let cookedExcess = Math.max(0, agg.filter(i => COOKED_RE.test(i.name)).reduce((n, i) => n + i.count, 0) - 16)
-  return agg
+  const dupTools = duplicateToolPlan(agg).filter(i => !args.category || chestCategory(i.name) === args.category)
+  let cookedExcess = Math.max(0, agg.filter(i => COOKED_RE.test(i.name)).reduce((n, i) => n + i.count, 0) - 2) // 留2常备>=4存余(DeepSeek 2026-12-19, 此前常备4)
+  const base = agg
     .filter(i => !args.category || chestCategory(i.name) === args.category)
     // 生肉不存箱: 留着烤成熟食储备, 存进食物箱只会躺着不用(收集不用教训); 垃圾上限0的不存, 丢弃处理
     .filter(i => !RAW_MEAT_RE.test(i.name) && !/^(leaf_litter|grass_block|rooted_dirt|poisonous_potato)$/.test(i.name))
@@ -376,6 +412,8 @@ function depositPlan (items, args = {}) {
       return { name: i.name, type: i.type, count: i.count - keepCount(i.name) }
     })
     .filter(i => i.count > 0)
+  for (const d of dupTools) { const ex = base.find(i => i.name === d.name); if (ex) ex.count = Math.max(ex.count, d.count); else base.push(d) }
+  return base
 }
 function itemsText (map, limit = 10) {
   const entries = Object.entries(map || {}).filter(([, c]) => c > 0).sort((x, y) => y[1] - x[1])
@@ -391,6 +429,30 @@ function inventorySummary (items, freeSlots) {
     text: `工具${zones.tool}/食物${zones.food}/随身${zones.essential}/材料${zones.material}, 空位${freeSlots}格: ${itemsText(counts, 12)}` }
 }
 // 把箱子写进记忆对象: chests 数组 + places 一条「临时储物箱」供记忆板块显示; 其他字段不动
+// 箱子汇总排序: 最近的先算(2026-12-20真机: 只取记忆前10个, 新床边箱被截掉审计食物箱少算)
+function chestSummaryOrder (chests = [], pos = null, limit = 30) {
+  return (Array.isArray(chests) ? chests : []).filter(c => c && c.x != null && c.z != null)
+    .map(c => ({ c, d: pos ? Math.hypot(c.x - pos.x, c.z - pos.z) : 0,
+      t: c.updatedAt ? Date.parse(c.updatedAt) || 0 : 0 }))
+    .sort((a, b) => a.d - b.d || b.t - a.t).slice(0, limit).map(x => x.c)
+}
+// 计划层箱汇总与执行层同口径(2026-12-21 03:14真机: 熟羊肉箱在128格外, 计划聚合全部箱
+// 反复派retrieve_material, 执行maxDist128过滤后报没存过, 血6每轮develop break清冷却死循环15分钟):
+// 熟食只算128格内箱(执行取食上限), 材料取物无距离上限仍全算
+function chestItemsForPlan (chests = [], pos = null, bed = null) {
+  const acc = {}
+  for (const c of (Array.isArray(chests) ? chests : [])) {
+    if (!c || c.x == null) continue
+    const anchor = bed || pos
+    const d = anchor ? Math.hypot(c.x - anchor.x, c.z - anchor.z) : 0
+    for (const [n, v] of Object.entries(c.items || {})) {
+      if (!(v > 0)) continue
+      if (d > BEDSIDE_CHEST_RADIUS && /^(cooked_|bread$|baked_potato$)/.test(n)) continue // Q1单一清单床边64
+      acc[n] = (acc[n] || 0) + v
+    }
+  }
+  return acc
+}
 function recordChestInMemory (mem, chestPos, itemsMap, note, category) {
   if (!mem || typeof mem !== 'object') mem = {}
   if (!Array.isArray(mem.chests)) mem.chests = []
@@ -431,12 +493,190 @@ function findChestsForItem (mem, item, fromPos) {
   const chests = (mem && Array.isArray(mem.chests)) ? mem.chests : []
   const cat = chestCategory(item)
   return chests.filter(c => c.items && c.items[item] > 0)
-    .sort((a, b) => ((b.category === cat) - (a.category === cat)) || (() => {
-      if (!fromPos) return 0
-      const da = (a.x - fromPos.x) ** 2 + (a.y - fromPos.y) ** 2 + (a.z - fromPos.z) ** 2
-      const db = (b.x - fromPos.x) ** 2 + (b.y - fromPos.y) ** 2 + (b.z - fromPos.z) ** 2
-      return da - db
-    })())
+    .sort((a, b) => {
+      // 有位置先按距离: 2026-12-20真机食物箱在821格外、木材箱51格有熟羊肉,
+      // 分类优先会舍近求远跨图取食连死; 没位置才分类优先
+      if (fromPos) {
+        const da = (a.x - fromPos.x) ** 2 + (a.y - fromPos.y) ** 2 + (a.z - fromPos.z) ** 2
+        const db = (b.x - fromPos.x) ** 2 + (b.y - fromPos.y) ** 2 + (b.z - fromPos.z) ** 2
+        if (da !== db) return da - db
+      }
+      return (b.category === cat) - (a.category === cat)
+    })
+}
+// 取食顺序按最近存粮箱排, 不按固定食物名顺序(牛肉箱821格外先取=跨图送死, 2026-12-20)
+const BEDSIDE_CHEST_RADIUS = 64 // DeepSeek Q6: 存粮/取食统一只认床边64格内箱, 旧远箱只顺路32
+const RETRIEVE_FOODS = ['bread', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken', 'cooked_rabbit', 'cooked_cod', 'cooked_salmon', 'baked_potato']
+// 取食不锁品种(2026-12-20真机: 记忆锁cooked_mutton, 箱里实际是熟牛肉, 开箱报没有就放弃):
+// 按箱内实有熟食选, 指定品种有就先取它, 没有/不够就取箱里其它熟食补满, 不死等一种
+function retrieveFoodPick (actualItems = {}, wantItem = null, want = 2) {
+  const entries = Object.entries(actualItems || {})
+    .filter(([n, c]) => c > 0 && /^(cooked_|bread$|baked_potato$)/.test(n))
+    .sort((a, b) => {
+      if (a[0] === wantItem) return -1
+      if (b[0] === wantItem) return 1
+      const ia = RETRIEVE_FOODS.indexOf(a[0]), ib = RETRIEVE_FOODS.indexOf(b[0])
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || b[1] - a[1]
+    })
+  const picks = []
+  let left = Math.max(1, want || 2)
+  for (const [name, count] of entries) {
+    if (left <= 0) break
+    const take = Math.min(left, count)
+    picks.push({ item: name, count: take })
+    left -= take
+  }
+  return picks
+}
+function retrieveFoodOrder (mem, fromPos) {
+  const bed = campBedOf(mem); const camp = bed || campPlaceOf(mem)
+  const out = []
+  for (const fn of RETRIEVE_FOODS) for (const c of findChestsForItem(mem, fn, fromPos)) {
+    const dist = fromPos ? Math.hypot(c.x - fromPos.x, c.z - fromPos.z) : 0
+    const campChest = !!(camp && Math.hypot(c.x - camp.x, c.z - camp.z) <= BEDSIDE_CHEST_RADIUS)
+    out.push({ item: fn, dist, camp: campChest })
+  }
+  return out.sort((a, b) => a.dist - b.dist)
+}
+// 取食可达口径统一(DeepSeek Q6+业主迁营拍板): 床边64格内才算可取, 箱距>64先回床边不跨图取;
+// 非床边旧箱只顺路32格。旧256放宽随三点收拢退役, 决策/执行/审计同口径
+function retrieveFoodReachable (f = {}) { return f.camp ? f.dist <= BEDSIDE_CHEST_RADIUS : f.dist <= 32 }
+// 取食走不到箱子(2026-12-20 22:05真机: 箱距约33格, noPath后800ms就烧一级脱困,
+// 三级脱困约3秒全烧完, 寻路器thinkTimeout10秒还没算完/没走上新配置的路就报脱困失败):
+// noPath先给寻路器算路宽限, 宽限内不计脱困; 换过脱困配置后宽限更长
+function noPathEscapeDecision (st = {}) {
+  const graceMs = (st.escapes || 0) > 0 ? 6000 : 4000
+  const age = st.goalAgeMs || 0
+  return { count: age >= graceMs, graceMs,
+    reason: age >= graceMs ? `noPath已持续${Math.round(age / 1000)}秒超宽限${graceMs / 1000}秒, 计一级脱困换路`
+      : `noPath才${Math.round(age / 1000)}秒, 寻路器还在算路宽限${graceMs / 1000}秒内不烧脱困` }
+}
+// 下落收紧口径统一: 掉2格无摔伤, 饥饿低不该把maxDropDown收紧到1(22:05饥饿7时
+// tighten把2收成1, 地面2格台阶全算不出路, 取食/hunt同方向一起noPath); 只有残血才收紧
+function maxDropTightenDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const food = st.food == null ? 20 : st.food
+  const cap = st.escapeActive ? ((hp <= 8 || food <= 6) ? 2 : 3) : (hp <= 8 ? 1 : 2)
+  return { cap, reason: `血${hp}饥饿${food}${st.escapeActive ? '脱困窗口' : ''}下落上限${cap}格(掉2无摔伤, 饥饿低不收紧到1)` }
+}
+// 取食接近箱子计划: 远箱分段XZ走(固定Y+一口气33格易noPath), 段失败垂直绕行换路,
+// 最后箱边多站位(自家分类箱群贴着, 正面站位被箱子卡住就换侧面站位开箱)
+// 被自家床/箱群围死时手动迈出方向: 朝目标优先, 四方向依次试(寻路器起点在床/箱上算不出路)
+// 树冠围困: 脱困寻路只许挖树叶/藤蔓开路, 土石建筑一律禁挖(营地在树冠里canDig关着永远noPath)
+function digLeavesOnlyBlock (name) { return /_leaves$/.test(String(name || '')) || name === 'vine' }
+function manualStepDirs (from = {}, target = null) {
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  if (!target) return dirs
+  const dx = (target.x || 0) - (from.x || 0), dz = (target.z || 0) - (from.z || 0)
+  const len = Math.hypot(dx, dz) || 1
+  return dirs.sort((a, b) => (b[0] * dx + b[1] * dz) / len - (a[0] * dx + a[1] * dz) / len)
+}
+function retrieveApproachPlan (from = {}, chest = {}) {
+  const dx = (chest.x || 0) - (from.x || 0), dz = (chest.z || 0) - (from.z || 0)
+  const dist = Math.hypot(dx, dz)
+  const ux = dist ? dx / dist : 1, uz = dist ? dz / dist : 0
+  const waypoints = []
+  for (let d = 16; d < dist - 4; d += 16)
+    waypoints.push({ x: Math.round((from.x || 0) + ux * d), z: Math.round((from.z || 0) + uz * d) })
+  const mid = { x: (from.x || 0) + ux * dist / 2, z: (from.z || 0) + uz * dist / 2 }
+  const detours = [16, -16].map(off => ({ x: Math.round(mid.x - uz * off), z: Math.round(mid.z + ux * off) }))
+  const offsets = [[2, 0], [-2, 0], [0, 2], [0, -2], [3, 0], [-3, 0], [0, 3], [0, -3], [2, 2], [-2, -2], [2, -2], [-2, 2]]
+    .map(([ox, oz]) => ({ x: (chest.x || 0) + ox, z: (chest.z || 0) + oz }))
+    .sort((a, b) => Math.hypot(a.x - (from.x || 0), a.z - (from.z || 0)) - Math.hypot(b.x - (from.x || 0), b.z - (from.z || 0)))
+  return { dist, waypoints, detours, offsets }
+}
+// 在水里判定(2026-12-21 01:48真机溺水死亡114): 水面游泳时脚格是空气、
+// 脚下是水、氧气满20, 旧判定要求氧气<20才算水里, 漏判后误判柱顶反复
+// descend走不出边缘, 最后氧气耗尽溺水。脚下是水=脚下无实心支撑, 就是在水里,
+// 与氧气满不满无关(站在实心块上时脚下是实心块, 不会误判)。
+function inWaterDecision (feet, head, below) {
+  return feet === 'water' || head === 'water' || below === 'water'
+}
+// 上岸后回水乒乓(2026-12-21隔离业主亲眼: 刚出来又跳下去一直不出来):
+// moveToShore dry=true后develop把原计划sleep记成功, 下一轮又派sleep回
+// 隔水118格营地床, liquidCost=3寻路直穿水面, 水里卡住hopAside/escape乱动。
+// 上岸后5分钟内, 隔水远目标(>32格)不立刻回头下水, 就地躲藏/临时床;
+// 近目标/无水路线/冷却过后正常走, 不把正常过河一律禁掉。
+function waterReentryDecision (st = {}) {
+  const since = st.sinceShoreMs == null ? Infinity : st.sinceShoreMs
+  const dist = st.targetDist == null ? 0 : st.targetDist
+  if (st.inWater) return { act: 'move_shore', reason: '已在水里先上岸干地, 不继续往隔水目标游' }
+  if (since < 300000 && dist > 32 && st.waterOnRoute)
+    return { act: 'local_shelter', reason: `刚上岸${Math.round(since / 1000)}秒, 目标距${Math.round(dist)}格且路线隔水, 不立刻跳回水里, 就地躲藏/临时床天亮再走` }
+  return { act: 'go', reason: '上岸冷却已过或目标近/路线无水, 正常前往' }
+}
+// 水里寻路卡住熔断: 水里hopAside/escapeOnce手动迈步只会乱动耗氧,
+// 卡住/绕圈/noPath直接上岸并熔断本段寻路, 交上层就地躲藏换目标。
+function gotoWaterStuckDecision (st = {}) {
+  if (!st.inWater || st.shoreGoto) return { act: 'continue', reason: '不在水里或上岸寻路本身, 正常脱困' }
+  if (st.noPath || st.circling || (st.stuckMs || 0) > 3000)
+    return { act: 'shore_abort', reason: '水里寻路卡住/绕圈, 不乱跳脱困, 先上岸熔断本段' }
+  if ((st.waterMs || 0) > 45000 && (st.progress || 0) < 8)
+    return { act: 'shore_abort', reason: '水里游45秒进展不足8格, 先上岸熔断本段不耗氧乱动' }
+  return { act: 'continue', reason: '水里寻路仍有进展, 继续游' }
+}
+// 聊天乱码门禁(2026-12-21隔离截图): UTF-8中文被按GBK解码再存成字面量
+// (如观看脚本问候语)发出去全是乱码。识别典型乱码字串直接拦下不发,
+// 正常中文不误伤; 源头文件须以UTF-8重写。
+// 岸边挖洞门禁(2026-12-21隔离截图Z字楼梯): night-hide上岸goto到达容差
+// 1.6格仍在水里, 垫高放土被水拒, burrow就在岸边楼梯下挖3层封顶。
+// 脚下/邻格贴水不挖洞不垫高, 先真上岸干地(脚下实心)再庇护。
+// 上岸认连通陆地不认悬空单块(2026-12-21业主截图: 水里垫悬空泥土站上去当岸):
+// 从候选岸块BFS连通可站立面(四方向高差<=1), 连通面积>=12才算真陆地;
+// 自己垫的悬空泥土/单块岛面积1-4直接排除, 站上去也不算上岸成功。
+function landComponentSize (start, isStandable = () => false, cap = 64) {
+  if (!start || !isStandable(start.x, start.y, start.z)) return 0
+  const seen = new Set([`${start.x},${start.y},${start.z}`]); const queue = [start]
+  while (queue.length && seen.size < cap) {
+    const c = queue.shift()
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]])
+      for (let dy = -1; dy <= 1; dy++) {
+        const x = c.x + dx, y = c.y + dy, z = c.z + dz, k = `${x},${y},${z}`
+        if (seen.has(k) || !isStandable(x, y, z)) continue
+        seen.add(k); queue.push({ x, y, z })
+        if (seen.size >= cap) break
+      }
+  }
+  return seen.size
+}
+function shoreLandDecision (st = {}) {
+  const size = st.landSize || 0
+  if (st.ownScaffold) return { ok: false, reason: '候选是自己垫的悬空临时块, 不是岸' }
+  if (size >= 12) return { ok: true, reason: `连通陆地${size}格, 是真岸` }
+  return { ok: false, reason: `连通面积只有${size}格, 悬空单块/小岛不算岸, 继续找连通陆地` }
+}
+function shoreShelterDecision (st = {}) {
+  if (st.inWater || st.belowWater) return { act: 'move_shore', reason: '庇护点仍在水里/脚下水, 先真上岸干地再垫高挖洞, 不在岸边水里挖Z字楼梯' }
+  if ((st.adjacentWater || 0) > 0) return { act: 'move_inland', reason: '庇护点邻格贴水, 向内陆干地挪几格再垫高挖洞, 防挖穿进水' }
+  return { act: 'shelter', reason: '干地且不贴水, 可垫高/挖洞庇护' }
+}
+function mojibakeChatDecision (text) {
+  const t = String(text || '')
+  const hits = (t.match(/[鏉鐢熷瓨鍩哄湴瑙傝窡鎴戯紝鐪嬫垜鑷繁鍙戣偛]/g) || []).length
+  if (hits >= 3) return { ok: false, reason: '聊天含UTF-8/GBK乱码字面量, 拦下不发, 源文件以UTF-8重写' }
+  return { ok: true, reason: '聊天编码正常' }
+}
+// 零进展熔断换候选(2026-12-20真机: retrieve熔断改砍树, 原木砍到80无限循环吃白天):
+// 熟食<2改打猎补食, 原木已>=16不砍树, 夜里才砍树/躲藏
+function zeroCooldownReplacement (plan = {}, inv = {}, isNight = false, ctx = {}) {
+  const cooked = cookedFoodCount(inv)
+  const logs = Object.entries(inv).filter(([n]) => /(_log|_wood)$/.test(n)).reduce((x, [, c]) => x + c, 0)
+  // 2026-12-21 01:48真机: hunt自己零进展熔断, 换候选又换回hunt, 熔断形同虚设
+  // 在水面反复descend失败直至溺水死亡114。熔断的动作绝不能换回它自己。
+  // 08:28真机饥饿10原木79仍砍树, 让位门槛放宽到饥饿<=12。
+  // 但07:28真机: 原木51+石剑+熟食0+饥饿6, hunt熔断无条件改砍树连派13步
+  // 囤木耗粮、砍不到又零到账连败, 食物闭环被熔断堵死。白天饥饿紧急且
+  // 原木已够、有武器能猎时熔断让位打猎换方向找食; 夜里/没武器/原木不够
+  // 仍改砍树, 不重演01:48。
+  if (plan.action === 'hunt') {
+    const weapon = Object.keys(inv).some(n => /_(sword|axe)$/.test(n) && inv[n] > 0)
+    if (!isNight && cooked < KEEP_COOKED && weapon && ctx.food != null && ctx.food <= 12) // 2026-12-21 10:30真机hunt零收获后砍树耗粮: 原木<16也不砍, hunt内烤肉前置自会补木
+      return { action: 'hunt', reason: `hunt熔断让位饥饿紧急: 原木已${logs}熟食${cooked}饥饿${ctx.food}有武器, 不砍树囤木耗粮, 换方向打猎找食` }
+    return { action: 'collect_log', count: 2, reason: 'hunt熔断冷却, 换砍树补材料换地方, 不换回hunt自己空转' }
+  }
+  if (!isNight && cooked < KEEP_COOKED) return { action: 'hunt', reason: `${plan.action}熔断冷却, 熟食${cooked}<2改打猎补食不砍树空转` }
+  if (logs >= 16 && !isNight) return { action: 'hunt', reason: `${plan.action}熔断冷却, 原木已${logs}改打猎不囤木头` }
+  return { action: 'collect_log', count: 2, reason: `${plan.action}熔断冷却, 换下一候选砍树补材料` }
 }
 
 // 分类箱只放营地(截图教训: 四处放箱子不用): 一类一箱固定槽位, 空箱复用收编, 没营地/回不了营地绝不沿途新建
@@ -449,6 +689,7 @@ function placeYOf (place) {
   return m ? +m[1] : null
 }
 function campPlaceOf (mem = {}) {
+  if (mem.campAbandoned) return null // 2026-12-18业主拍板旧营地废弃: 不回存箱/睡觉/取箱送死, 新营地另选址
   const places = Array.isArray(mem.places) ? mem.places : []
   // 优先级: 生存基地 > 家 > 普通base; 床/重生点也是base类, 不能抢营地坐标(否则分类箱/回营地全偏到床格)
   const place = places.find(x => x && x.x != null && x.z != null && x.category === 'survival_base') ||
@@ -474,18 +715,83 @@ function campColumnFlat (col = {}) {
   const clear = n => !n || /^(air|cave_air|short_grass|tall_grass|fern|snow)$/.test(n) || CAMP_KEEP_RE.test(n)
   return solid(col.below) && clear(col.at) && clear(col.above)
 }
+function campMaterialPick (inv = {}) {
+  const cands = ['cobblestone', 'dirt', 'grass_block'].concat(Object.keys(inv).filter(n => /_planks$/.test(n)))
+  return cands.map(n => ({ name: n, count: inv[n] || 0 })).sort((a, b) => b.count - a.count)[0] || { name: 'cobblestone', count: 0 }
+}
+function campAestheticDecision (st = {}) {
+  const dominant = arr => {
+    const counts = {}; (arr || []).filter(Boolean).forEach(n => { counts[n] = (counts[n] || 0) + 1 })
+    const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]
+    return top ? { name: top[0], ratio: top[1] / Math.max(1, (arr || []).filter(Boolean).length) } : { name: null, ratio: 0 }
+  }
+  const floor = dominant(st.floorNames); const wall = dominant(st.wallNames)
+  const funcs = st.functionalPositions || []
+  const edgeAligned = funcs.length > 0 && funcs.every(p => Math.abs(p.dx) >= 2 || Math.abs(p.dz) >= 2)
+  const torches = st.torchPositions || []
+  const torchSym = torches.length >= 4 && [[-2, -2], [2, -2], [-2, 2], [2, 2]]
+    .every(([dx, dz]) => torches.some(p => p.dx === dx && p.dz === dz))
+  const missing = []
+  if (floor.ratio < 0.8) missing.push(`地面材质不统一(${floor.name || '无'}${Math.round(floor.ratio * 100)}%)`)
+  if (wall.ratio < 0.8) missing.push(`围墙材质不统一(${wall.name || '无'}${Math.round(wall.ratio * 100)}%)`)
+  if (!edgeAligned) missing.push('箱子/工作台/熔炉/床未靠边成排')
+  if (!torchSym) missing.push('火把未四角对称')
+  if ((st.strayPads || 0) > 2) missing.push(`乱垫块${st.strayPads}块未清理`)
+  return { ok: !missing.length, missing, floor, wall,
+    reason: missing.length ? `营地观感未过关:${missing.join('、')}` : '营地观感过关:地面围墙统一材质/功能靠边/火把对称/无乱垫块' }
+}
+
+// 乱搭清理(业主截图:地形上很多乱搭方块): 临时块放下必记账, 用完必拆回收;
+// 只拆自己记账的+营地周边孤柱(垫高柱特征), 绝不拆玩家建筑(不在账上/连成建筑的不碰)
+const SCAFFOLD_MAT_RE = /^(dirt|grass_block|coarse_dirt|cobblestone|cobbled_deepslate|stone|netherrack|gravel|sand|tuff|andesite|diorite|granite)$|_planks$|(_log|_wood)$/
+const PERMANENT_KINDS = new Set(['camp','house','chest','table','furnace','bed','torch','wall','floor','permanent'])
+function scaffoldRecordDecision (st = {}) {
+  if (PERMANENT_KINDS.has(st.kind)) return { record: false, reason: '永久建筑/功能块不记临时账, 不清理' }
+  if (/(chest|barrel|_bed$|crafting_table|furnace|smoker|blast_furnace|torch$|door$)/.test(st.name || '')) return { record: false, reason: '功能块不记临时账' }
+  if (!SCAFFOLD_MAT_RE.test(st.name || '')) return { record: false, reason: '非垫块材质不记账' }
+  return { record: true, reason: `临时块${st.name}(${st.kind || 'temp'})记账, 用完必拆回收` }
+}
+function scaffoldCleanupDecision (entries = [], ctx = {}) {
+  const now = ctx.now || Date.now(); const radius = ctx.radius || 24
+  const list = (entries || []).filter(e => e && e.x != null).filter(e => {
+    if (ctx.center && Math.hypot(e.x - ctx.center.x, e.z - ctx.center.z) > radius) return false
+    if (ctx.botPos && e.x === Math.floor(ctx.botPos.x) && e.z === Math.floor(ctx.botPos.z) && e.y >= Math.floor(ctx.botPos.y) - 1) return false // 脚下/身上支撑不拆
+    const age = now - (e.at || now)
+    return e.done || age > (ctx.maxAgeMs || 10 * 60000) || ctx.force
+  }).sort((a, b) => (b.y - a.y) || ((a.at || 0) - (b.at || 0))) // 先拆高处防悬空
+  return { list: list.slice(0, ctx.limit || 32), total: list.length,
+    reason: list.length ? `清理自己记账临时块${list.length}块(只拆账上, 不碰玩家建筑)` : '账上无待清理临时块' }
+}
+// 旧乱搭孤柱识别(记账前放的): 营地周边单列2-4高垫块材质柱, 顶上无建筑连接, 不在营地墙/地面
+function scaffoldHeuristicDecision (st = {}) {
+  const col = st.column || []
+  if (col.length < 2 || col.length > 4) return { clean: false, reason: '高度不像垫高柱' }
+  if (col.some(n => /(_log|_wood)$/.test(n || ''))) return { clean: false, reason: '原木多半天然树干, 不当孤柱挖(13:55黄昏误挖树耽误回营)' }
+  if (!col.every(n => SCAFFOLD_MAT_RE.test(n || ''))) return { clean: false, reason: '材质不全是垫块, 可能玩家建筑不拆' }
+  if (st.inCampStructure) return { clean: false, reason: '营地墙/地面结构不拆' }
+  if ((st.adjacentStructure || 0) >= 2) return { clean: false, reason: '与建筑相连, 可能玩家建筑不拆' }
+  if (st.hasFunctional) return { clean: false, reason: '带功能块不拆' }
+  return { clean: true, reason: `孤立垫高柱${col.length}高(${col[0]})判定自己乱搭, 清理回收` }
+}
+
 function campBuiltDecision (st = {}) {
   const flat = st.flatColumns || 0; const perimeter = st.perimeter || 0
   const missing = []
-  if (flat < 20) missing.push(`地形平整${flat}/25列`)
-  if (perimeter < 40) missing.push(`围墙${perimeter}/46块`)
+  // 营地先能活: 平整/围墙/观感不挡建成, 床+箱先活下来再慢慢修
   if (!st.chestNear) missing.push('分类箱')
   if (!st.bedOk) missing.push('营地床')
   return { built: !missing.length, missing,
-    reason: missing.length ? `营地未真建成缺:${missing.join('、')}` : '营地地形平整围墙床箱齐全真建成' }
+    reason: missing.length ? `营地未真建成缺:${missing.join('、')}` : '营地平整围墙实床+观感过关真建成' }
 }
 // 营地床坐标结构化记忆: campBed > 家的床 > 营地条目bed字段 > 床/重生点地点(须在营地32格内, 野床不冒充营地床)
 function campBedOf (mem = {}) {
+  // 旧营地废弃只否旧营地来源(home/camp/place); recordCampBed 记录的自有新床是新营地种子, 必须认
+  // (2026-12-20实证: 新床放下睡设重生后审计campBed仍False, 会重复猎羊毛做第二张)
+  if (mem.campAbandoned) {
+    const b = mem.campBed
+    return (b && b.x != null && b.z != null && b.at)
+      ? { x: Math.round(b.x), y: placeYOf(b), z: Math.round(b.z), source: 'campBed' } : null
+  }
   const camp = campPlaceOf(mem)
   const nearCamp = p => !camp || Math.hypot(p.x - camp.x, p.z - camp.z) <= 32
   const norm = (p, source) => (p && p.x != null && p.z != null && nearCamp(p))
@@ -500,8 +806,30 @@ function recordCampBed (mem = {}, pos, name) {
   if (!pos || pos.x == null || pos.z == null) return null
   const bed = { x: Math.round(pos.x), y: pos.y == null ? null : Math.round(pos.y), z: Math.round(pos.z),
     name: name || null, at: new Date().toISOString() }
-  mem.campBed = bed
+  // 迁营: 旧床不拆留备用重生点(Q1), 新床成为campBed, 存粮锚点随之切新床
+  const prevBed = mem.campBed
+  if (prevBed && prevBed.x != null && Math.hypot(prevBed.x - bed.x, prevBed.z - bed.z) > 8) {
+    mem.backupBed = { x: Math.round(prevBed.x), y: prevBed.y == null ? null : Math.round(prevBed.y),
+      z: Math.round(prevBed.z), name: prevBed.name || null, at: prevBed.at || bed.at }
+    if (!Array.isArray(mem.places)) mem.places = []
+    const bp = mem.places.find(x => x && x.category === 'backup_bed')
+    const bpVal = { name: 'backup_bed', category: 'backup_bed', x: mem.backupBed.x, y: mem.backupBed.y,
+      z: mem.backupBed.z, note: '迁营旧床留备用不拆, 旧箱顺路取', at: bed.at }
+    if (bp) Object.assign(bp, bpVal); else mem.places.push(bpVal)
+    const campMove = mem.places.find(x => x && x.category === 'survival_base')
+    if (campMove && Math.hypot(campMove.x - bed.x, campMove.z - bed.z) > 64)
+      Object.assign(campMove, { x: bed.x, y: bed.y, z: bed.z, at: bed.at,
+        note: '迁营新营地: 猎区旁新床立营, 床/安全箱/火把先活, 旧床备用旧箱顺路' })
+  }
+  mem.campBed = bed; mem.anchorMigratedAt = new Date().toISOString()
   if (!Array.isArray(mem.places)) mem.places = []
+  if (mem.campAbandoned) {
+    // 废弃旧营地后放下的自有床=新营地种子: 清废弃标记并立新营地, 旧营地条目不复活
+    mem.campAbandoned = false
+    mem.places = mem.places.filter(x => !(x && (x.category === 'survival_base' || x.category === 'home')))
+    mem.places.push({ name: '生存基地', category: 'survival_base', x: bed.x, y: bed.y, z: bed.z,
+      note: '新营地: 自有床立营, 床/安全箱/火把先活', bed: { x: bed.x, y: bed.y, z: bed.z }, at: bed.at })
+  }
   const note = `y=${bed.y}; 营地床/重生点, 夜里回营地睡这张床`
   const old = mem.places.find(x => x && x.name === '床/重生点')
   if (old) Object.assign(old, { x: bed.x, y: bed.y, z: bed.z, note, category: 'bed', at: bed.at })
@@ -530,9 +858,54 @@ function campChestCandidates (mem = {}, category, camp) {
     .sort((a, b) => a.rank - b.rank || a.d - b.d)
     .map(x => x.c)
 }
-function chestStoreDecision (mem = {}, category) {
-  const camp = campPlaceOf(mem)
-  if (!camp) return { ok: false, action: 'refuse', camp: null, reason: '还没营地/家, 分类箱只放营地, 不四处放箱子; 先建营地再存物' }
+// 存粮锚点收拢(2026-12-20真机: 床边箱51格/锚点漂到156格, 床箱不同址取食跨图连死):
+// 自有床=campBed是新营地种子, 锚点优先向床收拢, 不随机器人位置漂移; 无床才营地/安全箱
+function storeAnchorOf (mem = {}) {
+  const bed = campBedOf(mem)
+  if (bed) return { name: '新营地', category: 'survival_base', x: bed.x, y: bed.y, z: bed.z, bed: { x: bed.x, y: bed.y, z: bed.z }, source: 'campBed' }
+  return campPlaceOf(mem) || (mem.safeChest && mem.safeChest.x != null
+    ? { name: '安全箱', x: Math.round(mem.safeChest.x), y: placeYOf(mem.safeChest), z: Math.round(mem.safeChest.z), source: 'safeChest' } : null)
+}
+// 存箱回床距离(2026-12-20 08:16真机: 猎区离床>128就地建箱存3, 床边审计0,
+// 又造一个沉没箱, 第二轮永远不成立): 白天血够回床边存放宽到512格,
+// 夜里/残血才就地安全箱保命, 不为存粮跨夜怪区
+function storeAnchorChoice (st = {}) {
+  const dist = st.dist == null ? 999 : st.dist
+  if (st.source !== 'campBed') return { useAnchor: dist <= 64, reason: dist <= 64 ? '旧营地64格内回存' : '旧营地>64就地安全箱' }
+  if (dist <= 128) return { useAnchor: true, reason: '床边128格内回床存' }
+  if (!st.isNight && (st.hp == null || st.hp >= 14) && dist <= 512) {
+    return { useAnchor: true, reason: `白天血${Math.round(st.hp == null ? 20 : st.hp)}够, 离床${Math.round(dist)}格也回床边存, 不就地造沉没箱` }
+  }
+  return { useAnchor: false, reason: st.isNight ? '夜里离床远就地安全箱保命, 天亮顺路取' : '残血/超512格就地安全箱, 不跨图送死' }
+}
+// 床边箱位(2026-12-20真机: 床边2格内全被草/地形占, 固定槽位没空位连败):
+// 半径扩到6仍床箱同址, 可替换植物算空位, 优先离固定槽位近
+const CHEST_SPOT_REPLACEABLE = /^(air|cave_air|short_grass|tall_grass|fern|large_fern|snow|dead_bush|poppy|dandelion|azure_bluet|oxeye_daisy|cornflower|lily_of_the_valley|allium|blue_orchid|pink_petals|leaf_litter|moss_carpet|vine|glow_lichen)$|(_flower|_tulip)$/
+function chestSpotCandidateOk (blkName, belowName) {
+  return CHEST_SPOT_REPLACEABLE.test(blkName || '') && !!belowName &&
+    !CHEST_SPOT_REPLACEABLE.test(belowName) && !/^(water|lava|chest|barrel)$/.test(belowName) && !/_bed$/.test(belowName)
+}
+// 床边全被树叶/土占时清一格放箱(2026-12-20 05:34真机熟食6固定槽位没空位连败,
+// 零进展熔断改砍树循环): 只清天然软方块, 人造/床/箱/原木不碰, 清完同址放箱
+function chestSpotClearableOk (blkName, belowName) {
+  return /(_leaves$|^(dirt|grass_block|coarse_dirt|podzol|mycelium|rooted_dirt|mud|clay|moss_block)$)/.test(blkName || '') &&
+    !!belowName && !CHEST_SPOT_REPLACEABLE.test(belowName) &&
+    !/^(water|lava|chest|barrel)$/.test(belowName) && !/_bed$/.test(belowName)
+}
+function campChestOffsets (category, radius = 6) {
+  const [sx, sz] = CAMP_CHEST_SLOTS[category] || [2, -2]
+  const offsets = []
+  for (let dx = -radius; dx <= radius; dx++) for (let dz = -radius; dz <= radius; dz++) {
+    if (dx === 0 && dz === 0) continue
+    offsets.push([dx, dz, Math.hypot(dx - sx, dz - sz)])
+  }
+  return offsets.sort((a, b) => a[2] - b[2] || Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]))
+}
+function chestStoreDecision (mem = {}, category, campOverride) {
+  // 锚点一致(2026-12-20 05:34真机: 离床>128存箱切本地安全箱, 槽位判定却仍用远床,
+  // 未加载区块blockAt为空判定没空位连败熟食清零): 调用方选定锚点就全程用它
+  const camp = campOverride || storeAnchorOf(mem)
+  if (!camp) return { ok: false, action: 'refuse', camp: null, reason: '还没安全箱锚点' }
   const reuse = campChestCandidates(mem, category, camp)[0]
   if (reuse) return { ok: true, action: 'reuse', camp, chest: reuse, reason: `复用营地${CHEST_CATEGORIES[category]}(${reuse.x},${reuse.y},${reuse.z})${chestIsEmpty(reuse) && reuse.category !== category ? '空箱收编改分类' : ''}, 不新建` }
   const [dx, dz] = CAMP_CHEST_SLOTS[category] || [2, -2]
@@ -572,17 +945,319 @@ function countOf (inv, re) {
 }
 const COOKED_RE = /^(cooked_|bread|baked_potato)/
 function cookedFoodCount (inv) { return countOf(inv || {}, COOKED_RE) }
+const KEEP_COOKED = 2 // DeepSeek 2026-12-19: 留2常备(此前常备4), >=4立刻存余, 死亡只掉身上
+const STORE_COOKED_TRIGGER = 4
+// 身上熟食=常备粮(留2就是拿来吃的), 箱里才是储备; 旧储备线16口径已废(2026-12-20 08:35真机血18饥饿17熟食2 eat连败12次)
+// 吃的时机: 饥饿<=12(牛排顶满) 或 受伤且饥饿<18(顶到18+回血); 满血饥饿13-17不浪费, 返回noop不连败空转
+function eatCookedDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp, food = st.food == null ? 20 : st.food, cooked = st.cooked || 0
+  if (cooked <= 0) return { eat: false, noop: false, reason: '身上没熟食' }
+  if (food >= 18) return { eat: false, noop: true, reason: `饥饿${food}>=18够回血, 常备熟食${cooked}留着不浪费` }
+  if (food <= 12) return { eat: true, reason: `饥饿${food}<=12吃常备熟食顶满, 吃完猎/取箱补常备2` }
+  if (hp < 20) return { eat: true, reason: `血${Math.round(hp)}受伤饥饿${food}<18, 吃常备熟食顶到18+回血, 常备就是拿来吃的不是储备线` }
+  return { eat: false, noop: true, reason: `满血饥饿${food}常备熟食${cooked}等饥饿<=12再吃, 不浪费也不连败` }
+}
+// 吃食反射口径与eat执行层一致(2026-12-21 01:06真机: 饥饿12只有生羊肉1,
+ // 反射按FOODS含生肉反复打断develop去eat, eat却拒吃生肉报没吃的,
+ // generation++把挖圆石合熔炉打断, 每5秒一轮 hunt永远烤不了):
+ // 只有现在真能吃下去的才触发反射打断; 生肉留着烤, 饥饿<=6才应急吃生肉
+function eatReflexDecision (st = {}) {
+  const inv = st.inventory || {}
+  const hp = st.hp == null ? 20 : st.hp, food = st.food == null ? 20 : st.food
+  const eatFood = st.eatFood == null ? 12 : st.eatFood
+  if (!(food <= eatFood || (hp < 16 && food < 18)))
+    return { eat: false, reason: `饥饿${food}血${Math.round(hp)}没到吃食反射时机, 不打断发育` }
+  const small = countOf(inv, /^(bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|potato|cookie|pumpkin_pie)$/)
+  const cooked = cookedFoodCount(inv)
+  const raw = countOf(inv, RAW_MEAT_RE)
+  const rotten = inv.rotten_flesh || 0
+  if (small > 0) return { eat: true, reason: `饥饿${food}有现成食物, 本地反射立刻吃不走大模型等待` }
+  if (eatCookedDecision({ hp, food, cooked }).eat)
+    return { eat: true, reason: `饥饿${food}吃常备熟食顶满回血, 本地反射立刻吃` }
+  if (food <= 6 && raw > 0) return { eat: true, reason: `饥饿${food}<=6饿极, 应急吃生肉保命不饿死` }
+  if ((food <= 6 || (hp <= 12 && cooked === 0)) && rotten > 0)
+    return { eat: true, reason: `饥饿${food}血${Math.round(hp)}没别的食物, 腐肉应急保命` }
+  if (raw > 0) return { eat: false, reason: `饥饿${food}只有生肉${raw}块留着烤熟, 不反射打断挖石合熔炉去eat空转` }
+  return { eat: false, reason: `饥饿${food}背包没现在能吃的, 不反射打断找食发育` }
+}
 function foodReserveStatus (inv, chestFood = 0) {
   const cooked = cookedFoodCount(inv)
-  return { cooked, chestFood, carryOk: cooked >= 16, chestOk: chestFood >= 32,
-    ok: cooked >= 16 && chestFood >= 32 }
+  return { cooked, chestFood, carryOk: cooked >= KEEP_COOKED, chestOk: chestFood > 0, ok: cooked >= KEEP_COOKED }
+}
+// 存粮硬规则: 熟食>=4留2存余没箱建箱, 压过普通动作只被flee/eat打断;
+// 我方保留: 怪<8格先flee、夜里怪<12格暂缓(建箱站桩挨打), 其余夜里也存不拖到天亮
+function storeFoodDecision (st = {}) {
+  const cooked = st.cooked || 0
+  const hostileDist = st.hostileDist == null ? 999 : st.hostileDist
+  if (cooked < STORE_COOKED_TRIGGER) return { store: false, keep: KEEP_COOKED, excess: 0, reason: `熟食${cooked}<4不触发存箱` }
+  if (st.packedForTravel) return { store: false, keep: KEEP_COOKED, excess: cooked - KEEP_COOKED, reason: '已打包赶路不沿途放箱' }
+  if (hostileDist < 8) return { store: false, fleeFirst: true, keep: KEEP_COOKED, excess: cooked - KEEP_COOKED, reason: '怪贴脸先flee, 存箱让保命' }
+  if (st.isNight && hostileDist < 12) return { store: false, keep: KEEP_COOKED, excess: cooked - KEEP_COOKED, reason: '夜里怪近暂缓建箱站桩, 怪散立刻存' }
+  if (!st.hasChest && st.woodAvailable != null && st.woodAvailable < 12) return { store: false, needWood: Math.ceil((12 - st.woodAvailable) / 4), keep: KEEP_COOKED, excess: cooked - KEEP_COOKED, reason: `熟食${cooked}要存但没箱木料不够(板当量${st.woodAvailable}/12), 先砍树凑箱子不空转store` }
+  return { store: true, keep: KEEP_COOKED, excess: cooked - KEEP_COOKED,
+    reason: `熟食${cooked}>=4留2常备存${cooked - KEEP_COOKED}进安全箱记清单, 没箱就地建箱, 不全背身上死亡清零` }
+}
+// 床硬规则: 背包有床且无实床记录立刻放+睡+记campBed禁回收, 只被贴脸怪打断
+function bedPlaceDecision (st = {}) {
+  const hostileDist = st.hostileDist == null ? 999 : st.hostileDist
+  if (!st.hasBedItem) return { place: false, reason: '背包没床' }
+  if (st.campBedKnown && !st.relocate) return { place: false, reason: '已有实床记录不重复放' }
+  if (st.y != null && st.y < 55) return { place: false, reason: '地下不放床防重生陷阱, 回地面再放' }
+  if (hostileDist < 8) return { place: false, fleeFirst: true, reason: '怪贴脸先flee再放床' }
+  return { place: true, relocate: !!st.relocate,
+    reason: st.relocate ? '迁营新床已合成立刻在猎区旁放+睡设重生, 旧床留备用不拆, 存粮锚点切新床'
+      : '床已合成立刻就地放+睡设重生+记campBed禁回收, 不带床打猎下矿一起掉' }
+}
+// 重生先远离: 血<15或怪贴脸先走路上做木剑; 血>=15无怪先木剑再走
+function respawnEscapeDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const hostileDist = st.hostileDist == null ? (st.hostileNear ? 8 : 999) : st.hostileDist
+  if (!st.justRespawned && !st.campUnsafe) return { act: 'none', reason: '非重生/不安全区' }
+  if (hp < 15 || hostileDist < 8) return { act: 'flee_then_sword', reason: `重生血${Math.round(hp)}${hostileDist < 8 ? '怪贴脸' : ''}先疾跑远离怪区, 路上顺手砍树做木剑不原地磨` }
+  if (!st.hasWeapon) return { act: 'sword_then_flee', reason: '重生血够无怪先砍树做木剑再远离换区' }
+  return { act: 'flee', reason: '重生有武器血够直接远离不安全区换区发育' }
+}
+
+// 死亡重建先合木剑+木镐再砍(2026-12-20 18:08-18:17真机: 取食挂起说做木剑,
+// 实际连砍11棵攒原木43+木板12+工作台始终没合剑镐, 箱距283->307越砍越远):
+// 木料够就原地分步合成(木板->工作台->木棍->木剑->木镐), 不够只砍差额原木就停,
+// 绝不无上限collect_log囤木头。hasSword含斧等武器口径由调用方传。
+function rebuildWoodToolsDecision (st = {}) {
+  const needSword = !st.hasSword, needPick = !st.hasPickaxe
+  if (!needSword && !needPick) return null
+  const samePlanks = st.samePlanks || 0, logs = st.logs || 0, stick = st.stick || 0
+  const tableNeed = (st.hasTable || st.tableNear) ? 0 : 4
+  const stickNeed = stick >= (needSword ? 1 : 0) + (needPick ? 2 : 0) ? 0 : 2
+  const plankNeed = tableNeed + stickNeed + (needSword ? 2 : 0) + (needPick ? 3 : 0)
+  const logPlanks = st.logPlanksItem || 'oak_planks'
+  if (samePlanks < plankNeed) {
+    if (logs > 0) return { action: 'craft', item: logPlanks, count: 4,
+      reason: `重建缺剑镐原木${logs}同种木板${samePlanks}/${plankNeed}, 先原地合木板再合木剑木镐, 不再砍树囤木头远离箱子` }
+    return { action: 'collect_log', count: Math.ceil((plankNeed - samePlanks) / 4),
+      reason: `重建缺剑镐同种木板${samePlanks}/${plankNeed}无原木, 只砍差额${Math.ceil((plankNeed - samePlanks) / 4)}原木就停合木剑木镐, 不连砍漂移远离箱子` }
+  }
+  if (tableNeed) return { action: 'craft', item: 'crafting_table', reason: '重建木板够先合工作台, 再木棍木剑木镐, 不砍树' }
+  if (stickNeed) return { action: 'craft', item: 'stick', count: 4, reason: '重建木板够先合木棍, 再木剑木镐, 不砍树' }
+  if (needSword) return { action: 'craft', item: 'wooden_sword', reason: '重建材料齐立刻合木剑, 再合木镐, 不砍树囤木头' }
+  return { action: 'craft', item: 'wooden_pickaxe', reason: '重建已有武器材料齐立刻合木镐, 不砍树囤木头' }
+}
+
+// 取食挂起+前置子目标(DeepSeek 2026-12-20 Q1): 门禁不是拒绝, 是排队;
+// 夜里等天亮/无武器先木剑/血<14先近采回血, 条件满足下一轮自然回来取
+function retrieveFoodDecision (st = {}) {
+  const cooked = st.cooked || 0, chestFood = st.chestFood || 0
+  const dist = st.chestFoodDist == null ? 0 : st.chestFoodDist
+  const hp = st.hp == null ? 20 : st.hp, food = st.food == null ? 20 : st.food
+  if (cooked >= KEEP_COOKED || chestFood <= 0) return { action: null, pendingGoal: null, reason: '常备够/箱里没粮不取食' }
+  if (st.hostileNear) return { action: 'flee', pendingGoal: 'retrieve_food', subgoal: 'escape_hostile',
+    reason: '取食目标挂起: 怪近先撤, 怪散回来取箱粮' }
+  if (hp < 14) return { action: st.isNight ? 'hide' : 'hunt', pendingGoal: 'retrieve_food', subgoal: 'heal_to_14',
+    reason: `取食目标挂起: 血${Math.round(hp)}<14先${st.isNight ? '躲藏' : '就近采食'}回血到>=14再去取箱粮, 不残血跨怪区` }
+  if (st.isNight && food > 6 && dist > 16) return { action: 'hide', pendingGoal: 'retrieve_food', subgoal: 'wait_dawn',
+    reason: `取食目标挂起: 夜里箱距${Math.round(dist)}格>16先躲/地洞, 天亮去取, 不是不取` }
+  if ((!st.hasWeapon || st.hasPickaxe === false) && dist > 24) {
+    // 挂起子目标必须真合剑镐: 木料够原地合成, 不够只砍差额, 不连砍漂移远离箱(18:17箱距283->307)
+    const rb = rebuildWoodToolsDecision({ ...st, hasSword: !!st.hasWeapon, hasPickaxe: st.hasPickaxe !== false })
+    if (rb) return { ...rb, pendingGoal: 'retrieve_food', subgoal: 'make_wooden_sword',
+      reason: `取食目标挂起: ${!st.hasWeapon ? '无武器' : '无镐'}箱距${Math.round(dist)}格>24先合齐木剑木镐再回床边取, 不空手跨怪区; ${rb.reason}` }
+  }
+  const maxDist = st.bedsideChest ? BEDSIDE_CHEST_RADIUS : 32 // Q6统一床边64, 旧箱顺路32
+  if (dist > maxDist) return st.bedsideChest
+    ? { action: 'camp', pendingGoal: 'retrieve_food', subgoal: 'return_bedside',
+        reason: `取食目标挂起: 床边箱距${Math.round(dist)}格>64不算可取, 先回床边再取, 不跨图取食` }
+    : { action: null, pendingGoal: 'retrieve_food', subgoal: 'old_chest_sunk',
+        reason: `旧箱粮距${Math.round(dist)}格>32是沉没成本, 不专门跑, 路过顺路取` }
+  return { action: 'retrieve_food', pendingGoal: null, subgoal: null,
+    reason: `身上熟食${cooked}<2常备, 箱距${Math.round(dist)}格(床边64内)白天/安全取食补常备2到账` }
+}
+// 床箱同址口径(Q6): 只认床边64格内箱粮为营地存粮, 旧远箱粮不算验收数;
+// 路过旧箱24格内顺路可取(nearFood), 不专门跑
+function campChestFoodOf (mem = {}, botPos = null) {
+  const bed = campBedOf(mem); const camp = bed || campPlaceOf(mem)
+  let campFood = 0, nearFood = 0, nearestDist = null
+  for (const c of (Array.isArray(mem.chests) ? mem.chests : [])) {
+    if (!c || c.x == null) continue
+    const n = Object.entries(c.items || {}).filter(([k]) => /^(cooked_|bread|baked_potato)/.test(k)).reduce((x, [, v]) => x + v, 0)
+    if (!n) continue
+    const dCamp = camp ? Math.hypot(c.x - camp.x, c.z - camp.z) : 9999
+    const dBot = botPos ? Math.hypot(c.x - botPos.x, c.z - botPos.z) : 9999
+    if (dCamp <= BEDSIDE_CHEST_RADIUS) campFood += n
+    if (dBot <= 24) nearFood += n
+    if (dCamp <= BEDSIDE_CHEST_RADIUS || dBot <= 24) nearestDist = nearestDist == null ? dBot : Math.min(nearestDist, dBot)
+  }
+  return { campFood, nearFood, chestFood: campFood, chestFoodDist: nearestDist, bedKnown: !!bed, bedsideChest: campFood > 0 && campFood >= nearFood }
+}
+// ===== DeepSeek 2026-12-21 五条(业主拍板停真机转隔离服后落实) =====
+// 1 取食双证: 背包熟食净增 + 吃后饥饿实涨, 缺一不算食物闭环到账。
+//    取食本身只认背包差分(饥饿要吃下去才涨), 六步验收在取后吃1合并双证。
+function retrieveFoodProofDecision (st = {}) {
+  const before = st.beforeInv || {}, after = st.afterInv || {}
+  const invGain = Object.entries(after)
+    .filter(([n]) => /^(cooked_|bread$|baked_potato$)/.test(n))
+    .reduce((x, [n, c]) => x + Math.max(0, c - (before[n] || 0)), 0)
+  const foodGain = (st.foodAfter == null || st.foodBefore == null) ? null : st.foodAfter - st.foodBefore
+  const invOk = invGain > 0
+  const foodOk = foodGain != null && foodGain > 0
+  return { ok: invOk && foodOk, invGain, foodGain, invOk, foodOk,
+    reason: invOk && foodOk ? `取食双证齐: 背包熟食+${invGain}, 饥饿实涨+${foodGain}`
+      : `取食双证未齐: 背包熟食${invOk ? '+' + invGain : '无净增'}, 饥饿${foodGain == null ? '未测' : (foodOk ? '+' + foodGain : '未涨')}, 不算闭环到账` }
+}
+// 1b 箱清单单一源: 只认主锚(最新床)64格内箱, 存/取/审计共用这一份, 不维护第二份。
+function bedsideChestList (mem = {}) {
+  const bed = campBedOf(mem); const camp = bed || campPlaceOf(mem)
+  if (!camp) return { anchor: null, chests: [], items: {}, cooked: 0 }
+  const chests = (Array.isArray(mem.chests) ? mem.chests : [])
+    .filter(c => c && c.x != null && Math.hypot(c.x - camp.x, c.z - camp.z) <= BEDSIDE_CHEST_RADIUS)
+  const items = {}
+  for (const c of chests) for (const [n, v] of Object.entries(c.items || {}))
+    if (v > 0) items[n] = (items[n] || 0) + v
+  const cooked = Object.entries(items)
+    .filter(([n]) => /^(cooked_|bread$|baked_potato$)/.test(n)).reduce((x, [, v]) => x + v, 0)
+  return { anchor: camp, chests, items, cooked }
+}
+// 2 保命仲裁器: 威胁统一排序, 一次只输出一个保命动作。
+//    合并: 残血不派flee+掩体看近战(有没有威胁/威胁是什么);
+//    抢占合并: 庇护/hunt内层进行中普通动作不抢占, 除非更高优先级威胁;
+//    水里撤退单独保留(特殊场景)。
+const SAFETY_PRIORITY = { lava: 100, creeper: 95, melee_face: 90, water: 85, ranged: 80,
+  low_hp_hostile: 75, hungry_eat: 60, night_hide: 50 }
+function safetyArbiterDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp, food = st.food == null ? 20 : st.food
+  const threats = []
+  if (st.inLava || st.onFire) threats.push({ kind: 'lava', act: 'flee', priority: SAFETY_PRIORITY.lava, reason: '岩浆/着火立刻撤' })
+  if (st.creeperDist != null && st.creeperDist < 7) threats.push({ kind: 'creeper', act: 'flee', priority: SAFETY_PRIORITY.creeper, reason: `苦力怕${Math.round(st.creeperDist)}格<7先退引爆距离` })
+  if (st.meleeDist != null && st.meleeDist < 4) {
+    const canFight = hp >= 16 && st.hasSword && (st.hostileCount || 1) <= 1 && !st.rangedNear && !st.inWater
+    threats.push({ kind: 'melee_face', act: canFight ? 'fight' : 'flee', priority: SAFETY_PRIORITY.melee_face,
+      reason: canFight ? `近战怪${Math.round(st.meleeDist)}格贴脸血够有剑单个, 打` : `近战怪${Math.round(st.meleeDist)}格贴脸, 掩体挡不住先拉开` })
+  }
+  if (st.inWater && (st.meleeDist != null && st.meleeDist <= 16 || st.rangedNear))
+    threats.push({ kind: 'water', act: 'flee', priority: SAFETY_PRIORITY.water, reason: '水里遇怪先撤上岸再打(单独保留)' })
+  if (st.rangedNear || (st.rangedDist != null && st.rangedDist <= 24 && st.rangedShaded !== false)) {
+    // 掩体判定同时看远程+近战: 近战<6不躲掩体; 残血才躲, 血够撤换区
+    const cover = coverHideDecision({ hp, food, nearestMeleeDist: st.meleeDist })
+    threats.push({ kind: 'ranged', act: cover.hide ? 'hide' : 'flee', priority: SAFETY_PRIORITY.ranged,
+      reason: `远程怪在场: ${cover.reason}` })
+  }
+  if (hp <= 8 && (st.meleeDist != null && st.meleeDist <= 16 || st.rangedNear))
+    threats.push({ kind: 'low_hp_hostile', act: 'flee', priority: SAFETY_PRIORITY.low_hp_hostile, reason: `残血${Math.round(hp)}怪近先撤, 无怪不派flee站桩` })
+  if (food <= 6 && st.hasEdible) threats.push({ kind: 'hungry_eat', act: 'eat', priority: SAFETY_PRIORITY.hungry_eat, reason: `饥饿${food}有现成食物立刻吃` })
+  // 饥饿<=2离天亮还远时hide等天亮必饿到掉血(2026-12-21 12:08真机饥饿0血20->5),
+  // 不再派hide, 交develop紧急夜猎搏一把; 天亮临近(tod>=21500)才躲完最后一段
+  if (st.isNight && food <= 6 && (food >= 3 || (st.timeOfDay != null && st.timeOfDay >= 21500)) && !st.hasEdible && !st.preyNear)
+    threats.push({ kind: 'night_hide', act: 'hide', priority: SAFETY_PRIORITY.night_hide, reason: '夜里饿没食没猎物先庇护天亮找食' })
+  threats.sort((a, b) => b.priority - a.priority)
+  const top = threats[0] || null
+  // 抢占合并规则: 保命/庇护/hunt内层进行中, 只有更高优先级威胁能抢占
+  const current = st.currentAction || null
+  const currentPriority = st.currentPriority == null
+    ? (['hide', 'respawn_safe'].includes(current) ? SAFETY_PRIORITY.night_hide
+      : current === 'hunt' ? 40 : ['flee', 'fight', 'eat'].includes(current) ? 70 : 0)
+    : st.currentPriority
+  if (!top) return { act: null, priority: 0, threats, preempt: false, reason: '无威胁, 不派保命动作(残血无怪不flee站桩)' }
+  const preempt = !current || top.priority > currentPriority
+  return { act: top.act, kind: top.kind, priority: top.priority, threats, preempt,
+    reason: preempt ? `保命仲裁: ${top.reason} -> 唯一动作${top.act}(优先级${top.priority})`
+      : `保命仲裁: ${top.reason}, 但当前${current}(优先级${currentPriority})不被低优先级抢占, 先做完` }
+}
+// 3 主锚唯一: 主锚永远最新床, 旧床只备用不派回营; 迁锚三齐+30分钟冷却防乒乓。
+function mainAnchorDecision (mem = {}, st = {}) {
+  const main = campBedOf(mem)
+  const backup = (mem.backupBed && mem.backupBed.x != null) ? mem.backupBed : null
+  const now = st.now == null ? Date.now() : st.now
+  const lastMigrate = mem.anchorMigratedAt ? Date.parse(mem.anchorMigratedAt) : null
+  const cooldownOk = lastMigrate == null || now - lastMigrate >= 1800000
+  const chestFood = st.chestFood64 == null ? bedsideChestList(mem).cooked : st.chestFood64
+  const dist = st.distFromMain == null ? null : st.distFromMain
+  const migrate = !!main && chestFood === 0 && dist != null && dist > 128 && !!st.preyEvidence && cooldownOk
+  return { main, backup, migrate, cooldownOk, chestFood64: chestFood,
+    reason: !main ? '无主锚床, 先立床'
+      : migrate ? `迁锚: 主锚64格箱粮0+离主锚${Math.round(dist)}格>128+新点有猎物证据+冷却已过, 新床成唯一主锚旧床降备用`
+      : `主锚唯一(最新床), 旧床只备用不派回营; 迁锚未齐(箱粮${chestFood}/离主锚${dist == null ? '未知' : Math.round(dist) + '格'}/猎物证据${!!st.preyEvidence}/冷却${cooldownOk ? '已过' : '未过'})` }
+}
+// 4 拴绳256: hunt搜索拴绳统一256格一夜验证(零收获主因拴绳截断96格),
+//    夜里/残血仍收紧保命, 不无条件放宽送死。
+const HUNT_LEASH = 256
+function huntLeashDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp, food = st.food == null ? 20 : st.food
+  if (st.isNight) return { leash: 96, reason: '夜里拴绳收紧96保命, 不扩圈夜猎' }
+  if (hp <= 8) return { leash: 96, reason: `残血${Math.round(hp)}拴绳收紧96, 先保命回血` }
+  if (food <= 6 && !st.preyEvidence) return { leash: 128, reason: `饥饿${food}无猎物证据拴绳128, 不远搜耗粮饿死` }
+  return { leash: HUNT_LEASH, reason: `白天血${Math.round(hp)}饥饿${food}拴绳256, 搜索不被96格截断在无猎区` }
+}
+// 5 flying日志: 踢出时记踢出前最后技能+同步扫描类型, 用日志证伪不猜。
+function flyingKickLogDecision (st = {}) {
+  const reasonText = String(st.reason || '')
+  const flying = /flying|飞行/i.test(reasonText)
+  return { flying,
+    line: `[flying-kick] flying=${flying} lastSkill=${st.lastSkill || '无'} lastPlan=${st.lastPlanAction || '无'} syncScan=${st.syncScan || '无'} reason=${reasonText.slice(0, 120)}`,
+    reason: flying ? 'flying踢出已记最后技能与同步扫描, 跑一夜看关联' : '非flying踢出, 同样记最后技能备查' }
+}
+// 技能执行层零进展熔断(Q3): 同技能+args连续ok=false且detail无实质变化、
+// 背包/血/饥饿/位置没变, 连续3次熔断换下一候选, 不靠派发层纸面判断
+function zeroProgressKey (plan = {}) { return `${plan.action || ''}:${plan.item || plan.ore || ''}` }
+function zeroProgressDecision (prev, curr) {
+  if (!curr || curr.gain === true || (curr.ok && curr.gain !== false)) return { streak: 0, circuitOpen: false, reason: '有进展清零' }
+  const norm = d => String(d || '').replace(/-?\d+(\.\d+)?/g, '#').slice(0, 80)
+  // 2026-12-21 07:10真机: collect_log砍不到树改wander, 到达报ok=true但原木零到账,
+  // 位置/饥饿每轮都变使旧same判定永远第1次, 反复翻崖耗粮14->11。目标物零到账
+  // (gain=false)只认同key连计, 位移/掉饥饿/到达文案都不冒充进展; 到账才清零。
+  const same = prev && prev.key === curr.key && (curr.gain === false && prev.gain === false ||
+    (norm(prev.detail) === norm(curr.detail) &&
+    prev.invTotal === curr.invTotal && prev.hp === curr.hp && prev.food === curr.food &&
+    Math.hypot((prev.x || 0) - (curr.x || 0), (prev.z || 0) - (curr.z || 0)) < 2))
+  const streak = same ? (prev.streak || 1) + 1 : 1
+  return { streak, circuitOpen: streak >= 3,
+    reason: streak >= 3 ? `${curr.key}连续${streak}次零进展熔断, 换下一候选不空转` : `${curr.key}零进展第${streak}次` }
+}
+// 目标物到账才算进展(2026-12-20真机: collect_stone挖土/丢垃圾/补墙吃圆石使背包总量变化,
+// 被误判有进展清熔断, 圆石零到账连败循环): 只认与动作相关的物品净增
+function zeroProgressGain (plan = {}, before = {}, after = {}, move = {}) {
+  // DeepSeek Q7: hunt追猎位移算进展, 不把正在追猎误判空转熔断; 普通位移不冒充
+  if ((plan.action || '') === 'hunt' && move.chasing && (move.dist || 0) >= 4) return true
+  const gainOf = re => Object.entries(after).filter(([n]) => re.test(n))
+    .reduce((x, [n, c]) => x + Math.max(0, c - (before[n] || 0)), 0)
+  const a = plan.action || ''
+  if (a === 'collect_log') return gainOf(/(_log|_wood|_stem|_hyphae)$/) > 0
+  if (a === 'collect_stone') return gainOf(/^(cobblestone|cobbled_deepslate|stone|blackstone)$/) > 0
+  if (a === 'smelt') return gainOf(/^(cooked_|baked_potato|charcoal|iron_ingot|gold_ingot|copper_ingot|glass|stone$)/) > 0
+  if (a === 'hunt') return gainOf(/^(beef|porkchop|chicken|mutton|rabbit|cod|salmon|cooked_|white_wool|.*_wool|leather|feather|egg)$/) > 0
+  if (a === 'craft' && plan.item) return (after[plan.item] || 0) > (before[plan.item] || 0)
+  if (/^mine/.test(a)) return gainOf(/(_ore|raw_iron|raw_gold|raw_copper|coal|diamond|emerald|lapis_lazuli|redstone|iron_ingot|cobblestone|cobbled_deepslate)$/) > 0
+  if (a === 'retrieve_food' || a === 'eat') return gainOf(/^(cooked_|bread|baked_potato)/) > 0 || a === 'eat'
+  // 通用: 非垃圾净增才算(泥土/草方块/树叶/花草不算进展)
+  return gainOf(/^(?!dirt$|grass_block$|.*_leaves$|short_grass$|.*wildflowers$|leaf_litter$).+/) > 0
+}
+// 楼梯挖石失败点记忆(2026-12-20: 同一点楼梯漏补两次中止后原地重试连败):
+// 10分钟内距失败点<12格先换位24格(方向轮换)再下探, 不在洞穴上方土层死磕
+function stoneStairRelocateDecision (prev, pos = {}, now = Date.now()) {
+  if (!prev || prev.x == null || now - (prev.at || 0) > 600000) return { relocate: false, reason: '无近期楼梯失败点, 就地下探' }
+  const d = Math.hypot((pos.x || 0) - prev.x, (pos.z || 0) - prev.z)
+  if (d >= 12) return { relocate: false, reason: `已离开楼梯失败点${Math.round(d)}格, 就地下探` }
+  const dirs = [[24, 0], [0, 24], [-24, 0], [0, -24], [17, 17], [-17, 17]]
+  const [dx, dz] = dirs[(prev.count || 1) % dirs.length]
+  return { relocate: true, dx, dz, reason: `距楼梯失败点仅${Math.round(d)}格(洞穴上方土层漏补中止), 换位${dx},${dz}再下探不原地连败` }
+}
+// 猎物拉黑跨轮次(2026-12-20真机): combat熔断放弃的猎物此前没拉黑,
+// 下一轮hunt立刻重选同一只反复熔断; 拉黑表挂globalThis跨hunt轮次, 3分钟过期
+const PREY_BLACKLIST_TTL_MS = 180000
+function preyBlacklistPrune (list, now = Date.now()) {
+  return (Array.isArray(list) ? list : []).filter(e => e && e.id != null && now - (e.at || 0) < PREY_BLACKLIST_TTL_MS)
+}
+function preyBlacklisted (list, id, now = Date.now()) {
+  return preyBlacklistPrune(list, now).some(e => e.id === id)
+}
+function preyBlacklistAdd (list, id, now = Date.now()) {
+  const kept = preyBlacklistPrune(list, now).filter(e => e.id !== id)
+  kept.push({ id, at: now })
+  return kept.slice(-32)
 }
 // 硬规则: 食物储备没补起来(身上熟食>=16)不许赶路远行
 function travelGate (inv) {
   const cooked = cookedFoodCount(inv)
-  return cooked >= 16
-    ? { ok: true, cooked, reason: `身上熟食${cooked}>=16, 可以赶路` }
-    : { ok: false, cooked, reason: `身上熟食${cooked}/16储备不足, 禁止赶路远行, 先在附近采食烤熟储备` }
+  return cooked >= KEEP_COOKED
+    ? { ok: true, cooked, reason: `身上常备熟食${cooked}(留2), 可以赶路` }
+    : { ok: false, cooked, reason: `身上熟食${cooked}太少, 先查箱取食/近猎烤熟带身上再赶路` }
 }
 
 
@@ -605,6 +1280,29 @@ function mineMethod (st = {}) {
   if (st.strip) return { method: 'strip', reason: '条形挖矿横向推进找矿脉' }
   return { method: 'branch', reason: '目标层鱼骨矿道' }
 }
+
+// 矿道规整+真下探(业主纠正:矿内乱挖/没往下挖同层冒充): 主道2高1宽直道, 分支间距3双侧对称,
+// 火把每6格成排, 死胡同回填封口, 露头矿全挖后回填墙面; 没到目标层不许鱼骨冒充挖矿
+function mineDepthDecision (st = {}) {
+  const y = st.y == null ? 64 : st.y; const targetY = st.targetY == null ? 16 : st.targetY
+  if (y > targetY + 2) return { act: 'staircase', ok: false, reason: `当前y=${Math.round(y)}目标层y=${targetY}, 必须楼梯逐层下挖${Math.round(y - targetY)}层, 同层乱挖不算挖矿` }
+  return { act: 'fishbone', ok: true, reason: `已到目标层y=${Math.round(y)}(目标${targetY}), 开鱼骨主道2高1宽` }
+}
+function mineRegularDecision (st = {}) {
+  const missing = []
+  if (st.branchSpacing !== 3) missing.push(`分支间距${st.branchSpacing}≠3`)
+  if (st.torchSpacing !== 6) missing.push(`火把间距${st.torchSpacing}≠6`)
+  if (st.mainHeight !== 2 || st.mainWidth !== 1) missing.push('主道非2高1宽')
+  if (!st.deadEndBackfilled) missing.push('死胡同未回填')
+  if (!st.oreWallBackfilled) missing.push('挖矿墙洞未回填')
+  return { ok: !missing.length, missing, reason: missing.length ? `矿道不规整:${missing.join('、')}` : '矿道规整:主道2高1宽/分支间距3双侧/火把每6格/死胡同与墙洞回填' }
+}
+function veinDigDecision (st = {}) {
+  if (!orePickable(st.ore, st.pickTier || 0)) return { dig: false, reason: `镐等级不够挖${st.ore}, 不空挖` }
+  if (!st.exposed && !st.adjacentToVein) return { dig: false, reason: '非露头非矿脉相邻不隔墙乱挖' }
+  return { dig: true, backfill: true, reason: `露头矿${st.ore}全挖(矿脉相邻跟挖), 挖完回填墙面不留乱洞` }
+}
+
 // 家园意识: 家/营地/基地/农场/刷怪塔周边32格保护区, 不乱挖不破坏家园(修缮自己放错的除外)
 const HOME_PROTECTED_CATEGORIES = ['home','survival_base','base','survival','tech_base','redstone','farm','mob_farm','mobfarm']
 function protectedSpots (mem = {}) {
@@ -651,19 +1349,62 @@ function mineSupplyGate (inv = {}, opts = {}) {
   const cooked = cookedFoodCount(inv); const torch = inv.torch || 0
   const freeSlots = opts.freeSlots == null ? 36 : opts.freeSlots
   const pickPct = opts.pickDurabilityPct == null ? 100 : opts.pickDurabilityPct
+  // 盾用浅层铁(count<=2)熟食门禁=常备2, 不查旧储备8: 常备留2+熟食>=4存箱规则下身上永远凑不到8,
+  // develop按常备2+床边箱>=4派mine却被下井门禁熟食2/8拒(2026-12-20 11:33真机), 两口径冲突删旧门禁
+  const cookedNeed = (opts.shieldShallow || opts.shallowSurface) ? 2 : 8
+  const torchNeed = opts.shallowSurface ? 8 : 16
   const missing = []
-  if (cooked < 8) missing.push(`熟食${cooked}/8`)
-  if (torch < 16) missing.push(`火把${torch}/16`)
+  if (cooked < cookedNeed) missing.push(`熟食${cooked}/${cookedNeed}`)
+  if (torch < torchNeed) missing.push(`火把${torch}/${torchNeed}`)
   if (pickPct <= 30) missing.push(`镐耐久${Math.round(pickPct)}%<=30%`)
   if (freeSlots < 8) missing.push(`背包空位${freeSlots}/8`)
-  return { ok: !missing.length, cooked, torch, freeSlots, pickDurabilityPct: pickPct, missing,
+  return { ok: !missing.length, cooked, cookedNeed, torch, torchNeed, freeSlots, pickDurabilityPct: pickPct, missing,
     reason: missing.length ? `下井补给不够(${missing.join(',')}), 先回家补给再来` : '补给达标下井' }
 }
+// 火把步骤(DeepSeek二轮火把死锁): 煤<4且无露头煤不派mine挖煤(被补给门禁拦鸡生蛋),
+// 砍树烧木炭做火把; 有露头煤走地面collect不查火把门槛
+function torchPlanDecision (inv = {}, st = {}) {
+  if ((inv.torch || 0) >= 16) return null
+  const coal = (inv.coal || 0) + (inv.charcoal || 0)
+  // 有煤没木棍合不了火把(2026-12-20真机craft torch连败): 先补木棍前置, 不空转
+  const stickNeed = Math.ceil((16 - (inv.torch || 0)) / 4)
+  if (coal >= 1 && (inv.stick || 0) < stickNeed) {
+    const planks0 = Object.entries(inv).filter(([n]) => /_planks$/.test(n))
+    const plankTotal = planks0.reduce((x, [, c]) => x + c, 0)
+    if (plankTotal >= 2) return { action: 'craft', item: 'stick', count: stickNeed * 4, reason: `有煤${coal}没木棍合不了火把, 先合木棍${stickNeed}根再做火把` }
+    const log0 = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n) && inv[n] > 0)
+    if (log0) return { action: 'craft', item: log0.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 4, reason: '有煤没木棍没木板, 先合木板再合木棍做火把' }
+    return { action: 'collect_log', count: 1, reason: '有煤没木棍没原木, 砍1原木合木板木棍再做火把' }
+  }
+  // 差几根按缺口合: 火把15/16有煤1就能合4根补齐, 不必凑4煤合16更不去挖煤被门禁拒(2026-12-20 11:38真机循环)
+  const torchDeficit = 16 - (inv.torch || 0)
+  if (coal >= Math.ceil(torchDeficit / 4)) return { action: 'craft', item: 'torch', count: Math.ceil(torchDeficit / 4) * 4, reason: `煤/木炭${coal}够补火把缺口${torchDeficit}, 合火把凑16下矿照明` }
+  if (st.coalNear) return { action: 'mine', ore: 'coal_ore', count: 12, reason: '附近有露头煤, 地面挖煤做火把(露头矿不查火把门槛)' }
+  const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n) && inv[n] > 0)
+  const logs = logName ? inv[logName] : 0
+  const planks = Object.entries(inv).filter(([n]) => /_planks$/.test(n)).reduce((x, [, c]) => x + c, 0)
+  // 凑够16火把量再烧: 4木炭需4原木+燃料(4原木或3木板), 只砍2根下一轮又回挖煤分支(DeepSeek二轮)
+  if (logs >= 8 || (logs >= 4 && planks >= 3)) return { action: 'smelt', item: logName, count: 4, reason: '煤<4无露头煤, 烧4原木做木炭凑16火把, 不挖煤死锁' }
+  return { action: 'collect_log', count: Math.max(1, 8 - logs), reason: `煤<4无露头煤原木${logs}/8, 砍够8原木烧木炭凑16火把` }
+}
 function mineEntrancePlan (mem = {}, cur = {}) {
-  if (mem.mine && mem.mine.entrance && mem.mine.entrance.x != null)
+  // 旧入口远离新营地床/当前位置>256=旧营地沉没入口, 不长途跑去被打断(2026-12-20 11:27-11:33真机
+  // 去固定入口被新技能打断4次): 床边20格新开入口, 旧入口顺路再说, 与旧箱粮沉没口径一致
+  const bed = campBedOf(mem)
+  const anchor = bed || (cur && cur.x != null ? cur : null)
+  const farOld = ent => !!(anchor && ent && ent.x != null && Math.hypot(ent.x - anchor.x, ent.z - anchor.z) > 256)
+  const establishNear = why => bed
+    ? { action: 'establish', entrance: { x: Math.round(bed.x) + 20, y: bed.y, z: Math.round(bed.z), dimension: 'overworld' }, reason: why + ', 新营地床20格外新开矿井入口' }
+    : { action: 'establish', entrance: { x: Math.round(cur.x || 0), y: cur.y, z: Math.round(cur.z || 0), dimension: 'overworld' }, reason: why + ', 当前位置新开矿井入口' }
+  if (mem.mine && mem.mine.entrance && mem.mine.entrance.x != null) {
+    if (farOld(mem.mine.entrance)) return establishNear('旧矿井入口离新营地>256格沉没不长途跑')
     return { action: 'goto_entrance', entrance: mem.mine.entrance, reason: '去固定矿井入口' }
+  }
   const shaft = (mem.places || []).find(pl => pl && pl.category === 'mine' && /人工矿井|矿井/.test(pl.name || '') && pl.x != null)
-  if (shaft) return { action: 'goto_entrance', entrance: { x: shaft.x, y: shaft.y, z: shaft.z, dimension: shaft.dimension || 'overworld' }, reason: '去已标记人工矿井入口' }
+  if (shaft) {
+    if (farOld(shaft)) return establishNear('已标记旧矿井入口离新营地>256格沉没不长途跑')
+    return { action: 'goto_entrance', entrance: { x: shaft.x, y: shaft.y, z: shaft.z, dimension: shaft.dimension || 'overworld' }, reason: '去已标记人工矿井入口' }
+  }
   const home = (mem.home && mem.home.x != null) ? mem.home : (mem.places || []).find(pl => pl && PROTECTED_PLACE_CATEGORIES.includes(pl.category) && pl.x != null)
   if (home) return { action: 'establish', entrance: { x: Math.round(home.x) + 20, y: home.y, z: Math.round(home.z), dimension: 'overworld' },
     reason: '在家20格外(避开家门口16格)新开固定矿井入口, 先聊天告知玩家' }
@@ -701,8 +1442,8 @@ function mineLayerPlan (st = {}) {
   layers.push({ y: targetY, final: true })
   return layers
 }
-// 补块材料: 只用便宜块(圆石优先), 不浪费贵重材料(矿石/铁块/羊毛床等绝不拿来堵)
-const MINE_PATCH_MATERIALS = ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'deepslate', 'granite', 'diorite', 'andesite', 'tuff', 'netherrack', 'sandstone']
+// 补块材料: 只用便宜块(泥土优先保圆石合熔炉/工具, 2026-12-20 collect_stone补墙吃圆石连败), 不浪费贵重材料(矿石/铁块/羊毛床等绝不拿来堵)
+const MINE_PATCH_MATERIALS = ['dirt', 'grass_block', 'cobblestone', 'cobbled_deepslate', 'stone', 'deepslate', 'granite', 'diorite', 'andesite', 'tuff', 'netherrack', 'sandstone']
 function patchMaterial (inv = {}) {
   for (const m of MINE_PATCH_MATERIALS) if ((inv[m] || 0) > 0) return m
   const plank = Object.keys(inv).find(k => /_planks$/.test(k) && inv[k] > 0)
@@ -745,6 +1486,14 @@ function furnaceDue (mem = {}, now = Date.now(), pos = null) {
     .filter(x => x.dist <= furnaceMaxDist(x.f.count || 1))
     .sort((a, b) => a.dist - b.dist)
   return ranked.length ? ranked[0].f : null
+}
+// 熔炉忙碌(2026-12-20 09:02真机: 炉里mutton没烧完, smelt chicken硬塞destination full连败7次):
+// 输入格有别的物品先等/取炉, 不硬塞不连败; 输出格有成品先取
+function furnaceBusyDecision (inputItem, outputItem, wantItem) {
+  if (outputItem && outputItem.count > 0) return { busy: true, takeOutput: true, reason: `熔炉输出格有${outputItem.name}x${outputItem.count}先取成品` }
+  if (inputItem && inputItem.count > 0 && inputItem.name !== wantItem)
+    return { busy: true, takeOutput: false, reason: `熔炉正烧${inputItem.name}x${inputItem.count}, ${wantItem}等取炉后再烤, 不硬塞` }
+  return { busy: false, takeOutput: false, reason: '熔炉空闲可开炉' }
 }
 // 燃料按真实燃烧件数算: 煤/木炭8件, 木板/原木1.5件, 木棍0.5件; 按煤算木板会烧一半熄火忘取
 function fuelCountFor (fuelName, count) {
@@ -795,7 +1544,7 @@ function furnaceInterruptDecision (mem = {}, now = Date.now(), pos = {}, hp = 20
 function cookBatchDecision (st = {}) {
   const raw = st.raw || 0, cooked = st.cooked || 0, target = st.target || 18
   if (!raw) return { cook: false, reason: '无生肉' }
-  if (st.force || raw >= 6 || cooked + raw >= target || (st.msLeft != null && st.msLeft < 90000) || st.hungry)
+  if (st.force || raw >= 1 && cooked < 8 || raw >= 6 || cooked + raw >= target || (st.msLeft != null && st.msLeft < 90000) || st.hungry) // 业主: 4块生肉没烤, 熟食<8生肉立刻烤不攒批量
     return { cook: true, reason: `批量烤肉生肉${raw}熟食${cooked}/${target}` }
   return { cook: false, reason: `生肉${raw}<6先继续打猎攒批量, 不打一只烤一只` }
 }
@@ -809,9 +1558,67 @@ function leafForageDecision (st = {}) {
   if ((st.cooked || 0) > 0 || (st.raw || 0) > 0) return { ok: false, limit: 0, reason: '有肉先烤肉吃, 不采树叶' }
   if (st.msSinceLeaf != null && st.msSinceLeaf < 1800000) return { ok: false, limit: 0, reason: '树叶30分钟冷却内不重复采' }
   if (st.nearestLeafDist != null && st.nearestLeafDist > 10) return { ok: false, limit: 0, reason: `树叶在${Math.round(st.nearestLeafDist)}格外不追, 专心打猎回营地` }
-  const emergency = st.food != null && st.food <= 6 && !st.hasEdible
+  const emergency = st.food != null && !st.hasEdible && (st.food <= 6 || ((st.huntZeroStreak||0) >= 3 && st.food <= 9 && (st.hp==null || st.hp <= 12))) // 10:51真机hunt多轮零收获饥饿8血11仍拒采苹果空猎耗粮
   if (!emergency) return { ok: false, limit: 0, reason: '不紧急不采树叶, 打猎/作物/回营地优先' }
   return { ok: true, limit, reason: `饥饿${st.food}紧急没吃的且树叶在手边, 限量采${limit}片碰苹果` }
+}
+
+
+// 核心技能失败阶梯表(DeepSeek审查缺口): 连败>=2自动换法, 不靠弱模型自己想
+const SKILL_FALLBACK = {
+  collect_stone: { action: 'hunt', args: {}, reason: '挖石连败换找食打猎, 不挖石死循环饿死' },
+  craft: { action: 'collect_log', args: { count: 2 }, reason: '合成连败多半缺木板/工作台落点, 先砍原木补材料换台点' },
+  mine: { action: 'collect_stone', args: { count: 4 }, reason: '挖矿连败换就地挖露头石/换矿井入口, 不原地卡矿道' },
+  smelt: { action: 'collect_log', args: { count: 2 }, reason: '冶炼连败多半没燃料/炉点不对, 先砍原木当燃料再开炉' },
+  camp: { action: 'hide', args: {}, reason: '营地连败先垫高庇护保命并冷却营地闭环, 不反复寻路送死' }
+}
+function skillFallbackDecision (action, streak = 0, detail = '') {
+  if (streak < 2) return null
+  const d = String(detail || '')
+  // craft/smelt按失败原因分类换法(DeepSeek二轮): 一刀切砍原木会换错方向
+  if (action === 'craft' && /材料不够/.test(d))
+    return { action: 'collect_log', args: { count: 2 }, from: action, streak, reason: '合成失败是材料不够(混色木板/缺工作台料), 先砍原木补同种木板, 不换地方反复合(00:12合床118次教训)' }
+  if (action === 'craft' && /放不下|落点|安全地点/.test(d))
+    return { action: 'wander', args: {}, from: action, streak, reason: '合成失败是工作台放点问题, 换地方再合, 不砍原木' }
+  if (action === 'smelt' && /背包里没有|没有.*可冶炼|没生肉|没肉/.test(d))
+    return { action: 'hunt', args: {}, from: action, streak, reason: '冶炼失败是没生肉, 转打猎, 砍原木只会越砍越饿' }
+  if (action === 'smelt' && /放不下|安全地点/.test(d))
+    return { action: 'wander', args: {}, from: action, streak, reason: '冶炼失败是熔炉放点问题, 换地方再烧' }
+  const f = SKILL_FALLBACK[action]
+  return f ? { ...f, from: action, streak } : null
+}
+// 危险区记忆(DeepSeek审查缺口: 知羊不知骷髅反复送): 骷髅/持械怪/苦力怕触发反射时
+// 记危险点到本机memory.json(坐标是业主个人数据, 不进仓库不对外), hunt/探索选点排除48格内
+// 90分钟内的危险点; 怪会走会刷, 过期自动失效不永久封路
+const DANGER_TTL_MS = 1800000 // 业主: 危险区30分钟
+function dangerArmedDecision (st = {}) {
+  // 2026-12-21 05:04真机: 持械判定没滤敌对怪, 自己(或玩家)拿石剑每60秒记一个player危险点,
+  // 撤到哪记到哪, dangerNear永远真, 残血leave_danger连走8轮耗粮后回营路上被打死(死亡135)。
+  // 持械危险只认敌对怪; 玩家重打走playerHit反射, 不记危险区封路
+  return HOSTILES.has(st.name) && armedHeldItem(st.heldItemName) && (st.dist == null || st.dist <= 24)
+}
+function dangerSpotRecord (spots = [], spot = {}, now = Date.now()) {
+  // 掠夺者=前哨固定据点不会走, 永久危险区不吃90分钟过期(全天日志: 取材料被掠夺者射死8次)
+  const permanent = false // 业主: 危险区不永久封路, 24格30分钟
+  const fresh = (spots || []).filter(d => d && d.kind !== 'player' && (d.permanent || now - (d.at || 0) < DANGER_TTL_MS)) // 已污染的player危险点一并清掉
+  if (spot.kind === 'player') return fresh.slice(-12)
+  const old = fresh.find(d => Math.hypot(d.x - spot.x, d.z - spot.z) < 32)
+  if (old) { old.x = Math.round(spot.x); old.z = Math.round(spot.z); old.kind = spot.kind || old.kind; old.count = (old.count || 1) + 1; old.at = now; if (permanent) old.permanent = true }
+  else fresh.push({ x: Math.round(spot.x), z: Math.round(spot.z), kind: spot.kind || 'hostile', count: 1, at: now, ...(permanent ? { permanent: true } : {}) })
+  return fresh.slice(-12)
+}
+function dangerActiveDecision (st = {}) {
+  // 危险区分时段+树荫修正(2026-12-18 10:04真机: 白天树荫骷髅没烧死打死血3猎人):
+  // 白天开阔地骷髅烧死不拦猎区, 但远程怪在场(树荫/洞口)一律拦, 不假设白天无骷髅
+  if (st.hostileNear || st.rangedNear) return true
+  if ((st.huntZeroStreak || 0) >= 2) return true // 05:04守猎区循环: 零收获>=2白天也排除危险区旁目击点, 树荫骷髅白天不烧死
+  const t = st.timeOfDay
+  if (t == null) return !!st.isNight
+  return t >= 11000 && t < 23000 // 黄昏11000起怪开始刷, 夜里到23000
+}
+function dangerSpotNear (spots = [], x = 0, z = 0, radius = 24, now = Date.now(), active = true) {
+  if (!active) return false
+  return (spots || []).some(d => d && d.kind !== 'player' && (d.permanent || now - (d.at || 0) < DANGER_TTL_MS) && Math.hypot(d.x - x, d.z - z) < radius)
 }
 // hunt搜索: 候选点绕当前位置生成, 已搜区域(20分钟内)排除, 选离当前位置最近的未搜点,
 // 不按固定圈顺序在锚点两侧来回跳(2026-12-17实证: 饥饿5->2走遍搜索圈0猎物饿死被怪打死)
@@ -827,13 +1634,23 @@ function huntSearchCandidates (center = {}, radii = [24, 48, 72, 96]) {
 }
 function huntSearchPick (candidates = [], pos = {}, visited = [], now = Date.now(), opts = {}) {
   const fresh = (visited || []).filter(v => v && now - (v.at || 0) < 1200000)
-  const open = candidates.filter(c => !fresh.some(v => Math.hypot(c.x - v.x, c.z - v.z) < 24))
+  const open = candidates.filter(c => !(c.waterRatio > 0.5)) // DeepSeek Q4: 9x9采样水面>50%排除该方向, 避水停段/上岸兜底保留
+    .filter(c => !fresh.some(v => Math.hypot(c.x - v.x, c.z - v.z) < 24))
     // 营地/锚点拴绳: 候选点本身超距不选(不只拦猎物), 防搜索段把人带越走越远
     .filter(c => !(opts.camp && opts.maxCampDist != null &&
       Math.hypot(c.x - opts.camp.x, c.z - opts.camp.z) > opts.maxCampDist))
     .filter(c => !(opts.anchor && opts.maxAnchorDist != null &&
       Math.hypot(c.x - opts.anchor.x, c.z - opts.anchor.z) > opts.maxAnchorDist))
+    .filter(c => !dangerSpotNear(opts.dangerSpots || [], c.x, c.z, (opts.huntZeroStreak || 0) >= 2 ? 48 : 24, now, opts.dangerActive !== false || (opts.huntZeroStreak || 0) >= 2)) // 零收获>=2白天也排除危险区48格强制换方向
   if (!open.length) return null
+  // 地形卡换大方向(2026-12-20 05:15真机悬崖水边搜索段连卡/猪够不着, 只标目标点
+  // 下一段仍选同片地形): 地形失败>=2时候选须离失败点>=64格, 无此候选才退回最近
+  if ((opts.terrainFails || 0) >= 2 && (opts.avoid || []).length) {
+    const far = open.filter(c => opts.avoid.every(a => Math.hypot(c.x - a.x, c.z - a.z) >= 64))
+    if (far.length) return far.sort((a, b) =>
+      Math.min(...opts.avoid.map(v => Math.hypot(b.x - v.x, b.z - v.z))) - Math.min(...opts.avoid.map(v => Math.hypot(a.x - v.x, a.z - v.z))) ||
+      Math.hypot(a.x - pos.x, a.z - pos.z) - Math.hypot(b.x - pos.x, b.z - pos.z))[0]
+  }
   // 探索模式: 向外圈选未搜点, 不选最近点在出生点/营地周围神游打转(2026-12-17用户实证)
   if (opts.explore && opts.camp) {
     const reach = open.filter(c => Math.hypot(c.x - pos.x, c.z - pos.z) <= 192)
@@ -851,12 +1668,118 @@ function huntExploreDecision (st = {}) {
   const daytime = !st.isNight && (st.timeOfDay == null || st.timeOfDay <= 8000)
   // 已知猎区也扩圈(2026-12-18 06:24真机: 西206格打到鸡烤熟1, huntZero清零后拴绳128
   // 把人拉回无猎营地): 白天血饥饿够就在猎区继续打, 不来回跑耗粮
-  const explore = ((st.huntZeroStreak || 0) >= 2 || !!st.knownPreySpot) && !!st.hasCoreKit && food >= 14 && hp >= 16 && daytime
+  // 守猎区打转破局(2026-12-20 04:44真机: 零收获4轮血14.5饥饿9, 远程怪守已知猎区,
+  // 换区门禁饥饿>10与守猎区flee血<=12都不触发, 在守猎区周边打转): 零收获>=3且远程怪
+  // 24格内守猎区时, 白天血>12饥饿>=7也定向换区256格(不放512), 夜里仍不扩圈保命
+  // 2026-12-21 10:30真机自然猎零收获: 一般换区food>10与守营换区food>=7两套门禁冲突,
+  // 饥饿9无远程怪永不换区且越饿越不换, 只在近圈4段+回营乒乓耗粮。统一一套:
+  // 零收获>=2+有武器+白天早段+血>12+饥饿>=7就换区256(22:35是黄昏扩圈死, daytime<=8000仍拦黄昏/夜里);
+  // 已知猎区保留food>10血>8。512远迁仍须血>15饥饿>10。
+  const guardedRelocate = ((st.huntZeroStreak || 0) >= 2 && (!!st.ranged24 || !!st.dangerGuarded)) && (st.hasWeapon || st.hasCoreKit) && food >= 7 && hp > 12 && daytime
+  const explore = ((st.huntZeroStreak || 0) >= 2 && (st.hasWeapon || st.hasCoreKit) && food >= 7 && hp > 12 && daytime) ||
+    (!!st.knownPreySpot && (st.hasWeapon || st.hasCoreKit) && food > 10 && hp > 8 && daytime)
+  const far = explore && !guardedRelocate && hp > 15 && food > 10 // DeepSeek: 白天血>15饥饿>10放宽512远迁找草原三信号
+  const radius = far ? 512 : 256
   return explore
-    ? { explore: true, radius: 256, maxSegments: 12, radii: [64, 128, 192, 256],
-        reason: `${st.knownPreySpot ? '已知猎区有猎物' : `近圈hunt零收获${st.huntZeroStreak}轮`}, 白天石核心件齐血${Math.round(hp)}饥饿${food}, 探索半径扩到营地256格在猎区继续打猎烤肉` }
-    : { explore: false, radius: food <= 12 ? 96 : 128, maxSegments: food <= 12 ? 4 : 8, radii: [24, 48, 72, 96],
+    ? { explore: true, radius, maxSegments: far ? 20 : 12, radii: far ? [64, 128, 256, 384, 512] : [64, 128, 192, 256],
+        reason: `${st.knownPreySpot ? '已知猎区有猎物' : `近圈hunt零收获${st.huntZeroStreak}轮`}, 白天血${Math.round(hp)}饥饿${food}, 换区探索半径<=${radius}格边走边猎, 三信号(草原/猎物/平坦)齐就地设新营地` }
+    : { explore: false, radius: food <= 12 ? 96 : 128, maxSegments: food <= 12 ? 4 : 8, radii: [24, 48, 96, 192, 256],
         reason: '未满足扩圈条件(零收获<2/没石核心件/夜里黄昏/血饥饿低), 营地拴绳内搜索保命' }
+}
+// DeepSeek四答: 换区三信号设营 / 残血限量采 / 持械贴脸
+function campSignalDecision (st = {}) {
+  const sig = st.signals || {}
+  const n = [sig.prey, sig.flat, sig.safe].filter(Boolean).length
+  const radius = (!st.isNight && (st.hp == null || st.hp > 15) && (st.food == null || st.food > 10)) ? 512 : 256
+  const relocate = (st.huntZeroStreak || 0) >= 2 && !st.isNight && (st.distFromStart == null || st.distFromStart <= radius)
+  return { relocate, setCamp: relocate && n >= 3, signals: n, radius,
+    reason: relocate ? (n >= 3 ? `零收获2轮白天换区<=${radius}三信号齐(猎物/平坦/安全)就地设新营地床箱火把` : `零收获2轮白天换区<=${radius}边走边猎, 三信号${n}/3未齐不设营`) : `未满零收获2轮或夜里/超${radius}, 不换区设营` }
+}
+// DeepSeek Q1迁营(业主2026-12-20拍板猎区旁立新床): 三信号齐(开阔草原+被动生物+平坦)
+// 且距猎区<=64才立新床; 旧床距猎区已<=64不迁; 旧床不拆留备用, 旧箱顺路取
+function relocateCampDecision (st = {}) {
+  const sig = st.signals || {}
+  const n = [sig.open, sig.prey, sig.flat].filter(Boolean).length
+  if (!st.oldBedKnown) return { relocate: false, signals: n, reason: '无旧床走正常立床, 不算迁营' }
+  if (st.oldBedDistToHunt != null && st.oldBedDistToHunt <= 64)
+    return { relocate: false, signals: n, reason: `旧床距猎区${Math.round(st.oldBedDistToHunt)}格<=64已收拢, 不迁营` }
+  if (st.huntDist == null || st.huntDist > 64)
+    return { relocate: false, signals: n, reason: `距猎区${st.huntDist == null ? '未知' : Math.round(st.huntDist) + '格'}>64, 先到猎区旁继续找三信号点` }
+  if (n < 3) return { relocate: false, signals: n, reason: `猎区旁三信号${n}/3未齐(开阔${!!sig.open}/被动生物${!!sig.prey}/平坦${!!sig.flat}), 继续找不立床` }
+  if (st.isNight) return { relocate: false, signals: n, reason: '夜里不迁营立新床, 天亮再迁' }
+  if (st.hostileDist != null && st.hostileDist < 8) return { relocate: false, signals: n, reason: '怪贴脸先撤, 不原地迁营' }
+  return { relocate: true, signals: n,
+    reason: `迁营: 三信号齐且距猎区${Math.round(st.huntDist)}格<=64, 猎区旁立新床+新床边箱, 旧床留备用不拆旧箱顺路取` }
+}
+// DeepSeek Q2白天窗口: 天亮前3分钟存箱/取食/烤肉排hunt前; flee/eat保命永远插队(派发层排序非硬封锁)
+function dawnWindowDecision (st = {}) {
+  const t = st.timeOfDay
+  const active = t != null && !st.isNight && (t < 3600 || t >= 23500)
+  return { active, priority: ['store_food', 'retrieve_food', 'smelt'],
+    reason: active ? '天亮前3分钟窗口: 存箱/取食/烤肉优先于hunt搜索, 保命flee/eat永远插队' : '非天亮窗口, 正常派发' }
+}
+// DeepSeek Q3铁盾门槛: 常备2+床边箱2+白天+血>=14+露头铁(不深挖)
+function ironShieldGateDecision (st = {}) {
+  const missing = []
+  if ((st.cooked || 0) < KEEP_COOKED) missing.push(`常备熟食${st.cooked || 0}/2`)
+  if ((st.chestFood || 0) < 2) missing.push(`床边箱粮${st.chestFood || 0}/2`)
+  if (st.isNight) missing.push('夜里')
+  if ((st.hp == null ? 20 : st.hp) < 14) missing.push(`血${Math.round(st.hp == null ? 20 : st.hp)}<14`)
+  if (st.surfaceIronNear === false) missing.push('无露头铁不深挖')
+  return { ok: !missing.length, missing,
+    reason: missing.length ? `铁盾门槛未齐(${missing.join('、')}), 先补食物底座/等白天露头铁` : '铁盾门槛齐(常备2+床边箱2+白天+血>=14+露头铁), 挖露头铁合盾' }
+}
+// DeepSeek Q5六核心路径catch计数节流: 同类10秒只报一次, 连续>=3报警; 其余路径保持静默
+const CORE_CATCH_PATHS = ['reflex', 'flee', 'eat', 'smelt', 'store_food', 'retrieve_food']
+function coreCatchDecision (prev, path, err, now = Date.now()) {
+  if (!CORE_CATCH_PATHS.includes(path)) return { log: false, alarm: false, count: 0, state: prev || null, reason: '非核心路径保持静默' }
+  const sig = String((err && err.message) || err || '').replace(/-?\d+(\.\d+)?/g, '#').slice(0, 80)
+  const same = prev && prev.path === path && prev.sig === sig && now - (prev.at || 0) < 60000
+  const streak = same ? (prev.streak || 1) + 1 : 1
+  const count = (prev && prev.path === path ? (prev.count || 0) : 0) + 1
+  const alarm = streak >= 3
+  const log = !prev || prev.path !== path || prev.sig !== sig || now - (prev.lastLogAt || 0) >= 10000
+  return { log, alarm, count, streak,
+    state: { path, sig, streak, count, at: now, lastLogAt: log ? now : (prev && prev.lastLogAt) || now },
+    reason: alarm ? `${path}连续异常${streak}次报警` : `${path}异常第${count}次${log ? '' : '(10秒节流不刷屏)'}` }
+}
+function lowHpGatherDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  if (hp > 8) return { act: 'normal', radius: null, reason: '血>8正常发育' }
+  if (st.hostileNear) return { act: 'flee', radius: 0, reason: `残血${Math.round(hp)}怪近先撤安全点, 不采食不还手` }
+  return { act: 'hunt', radius: 10, limit: true, reason: `残血${Math.round(hp)}已撤安全点, 只在10格内限量采浆果苹果近猎, 不远搜耗粮` }
+}
+// 残血无食无武器双排除死锁(2026-12-20 16:28死亡91): hunt因无武器/零收获拒,
+// collect_stone因残血/无镐拒, develop两边互踢原地耗到死。 tie-break写死:
+// 猎物手边先近猎采食 > 原地合木剑(木板/棍/台分步) > 白天砍2原木合剑 > 夜里躲藏。
+// 绝不派注定被门禁拒的hunt/collect_stone, 每分支都有真实进展出口。
+function lowHpNoFoodDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  if (hp > 12 || st.hasWeapon || st.edibleNow || (st.y != null && st.y < 55)) return null // 地下先escape_up回地面
+  if (st.hostileNear || st.ranged24) return { action: 'flee', reason: `残血${Math.round(hp)}无食无武器怪近, 先撤安全点再合木剑近猎, 不双排除原地耗死` }
+  if (st.preyNear && !(st.isNight && st.hostile16)) return { action: 'hunt', reason: `残血${Math.round(hp)}无食无武器猎物手边, 近猎采食补血, hunt门禁不得以无武器/零收获双排除` }
+  const samePlanks = st.samePlanks || 0; const logs = st.logs || 0; const stick = st.stick || 0
+  const logPlanks = st.logPlanksItem || 'oak_planks'
+  if (samePlanks >= 2 && stick >= 1 && (st.hasTable || st.tableNear)) return { action: 'craft', item: 'wooden_sword', reason: '残血无食无武器材料齐, 原地合木剑再近猎, 不挖石不空猎双排除' }
+  if (logs >= 1 && samePlanks < 6) return { action: 'craft', item: logPlanks, count: 4, reason: '残血无食无武器有原木, 先合木板凑木剑材料, 不双排除' }
+  if (samePlanks >= 4 && !st.hasTable && !st.tableNear) return { action: 'craft', item: 'crafting_table', reason: '残血无食无武器木板够, 先合工作台做木剑, 不双排除' }
+  if (samePlanks >= 2 && stick < 1) return { action: 'craft', item: 'stick', count: 4, reason: '残血无食无武器木板够, 先合木棍做木剑, 不双排除' }
+  if (hp <= 2) return { action: 'hide', reason: '血<=2极残猎物不在手边且合不出木剑, 先躲藏不外出砍树送死' }
+  if (hp <= 4 && (st.food == null ? 20 : st.food) >= 18) return { action: 'hide', reason: '极残饥饿够自然回血, 先躲藏回血不外出砍树' }
+  if (!st.isNight) return { action: 'collect_log', count: 2, reason: '残血无食无武器白天无怪, 砍2原木合木剑再近猎采食, 不派被拒的挖石/打猎双排除耗死' }
+  return { action: 'hide', reason: '残血无食无武器夜里猎物不在手边, 垫高躲藏等天亮合木剑, 不夜猎不挖石送死' }
+}
+// 持械怪判定: 铲/镐/锄也是武器(铁铲一刀9.8血, 2026-12-21 04:32僵尸持铁铲两刀血20->1,
+// 旧正则只认剑/斧/弓按普通怪只拉12格被追死), 全处共用这一口径
+function armedHeldItem (name) {
+  return /(_sword|_axe|_shovel|_pickaxe|_hoe|bow|crossbow|trident)$/.test(name || '')
+}
+function armedFaceDecision (st = {}) {
+  const d = st.armedDist == null ? 999 : st.armedDist
+  if (d <= 3) return { act: 'flee', jump: true, sprint: true, safeDist: 20, fight: false, pillar: false,
+    reason: `持械怪贴脸${d.toFixed(1)}格跳开疾跑拉20格, 不还手不垫高` }
+  if (d < 24) return { act: 'flee', jump: false, sprint: true, safeDist: 20, fight: false, pillar: false, reason: '持械怪24格内疾跑拉20格不还手' }
+  return { act: 'none', jump: false, sprint: false, safeDist: 20, fight: false, pillar: false, reason: '无持械怪近身' }
 }
 // 猎物目击点优先: 营地周边山地没猎物时回已知平原猎区, 不在无猎区链式漂移搜索
 function huntPreySpotPick (spots = [], pos = {}, camp = null, visited = [], now = Date.now(), opts = {}) {
@@ -869,7 +1792,8 @@ function huntPreySpotPick (spots = [], pos = {}, camp = null, visited = [], now 
     .filter(s => !camp || Math.hypot(s.x - camp.x, s.z - camp.z) <= (opts.maxCampDist || 192))
     // 饥饿低不远征已知猎区(21:41饥饿10往170格外猎区走, 途中耗粮夜里送死): 调用方按饥饿给上限
     .filter(s => opts.maxSpotDist == null || Math.hypot(s.x - pos.x, s.z - pos.z) <= opts.maxSpotDist)
-    .filter(s => !freshVisited.some(v => Math.hypot(s.x - v.x, s.z - v.z) < 24))
+    .filter(s => !freshVisited.some(v => Math.hypot(s.x - v.x, s.z - v.z) < 40)) // 04:57真机: 标记在脚下目击点24格外没排除, flee完又回守猎区循环
+    .filter(s => !dangerSpotNear(opts.dangerSpots || [], s.x, s.z, (opts.huntZeroStreak || 0) >= 2 ? 48 : 24, now, opts.dangerActive !== false || (opts.huntZeroStreak || 0) >= 2)) // 零收获>=2白天也排除危险区48格内目击点
     .sort((a, b) => score(b) - score(a) ||
       Math.hypot(a.x - pos.x, a.z - pos.z) - Math.hypot(b.x - pos.x, b.z - pos.z))[0] || null
 }
@@ -899,28 +1823,75 @@ function huntPreyAllowed (pos = {}, prey = {}, camp = null, maxDist = 128) {
 function huntGateDecision (st = {}) {
   const food = st.food == null ? 20 : st.food
   const hp = st.hp == null ? 20 : st.hp
+  const hasWeapon = !!(st.hasWeapon || st.hasCoreKit) // 业主: 有武器(剑/斧等)就能猎, 不等石套
+  const rg = huntRangedGateDecision(st)
+  if (rg.abort) return { allow: false, flee: true, reason: rg.reason }
+  // 残血不回危险区打猎(2026-12-18 11:08真机: 血9饥饿7两次进骷髅区hunt被射死):
+  // 危险点附近且血<14先撤换区域采苹果/钓鱼/地洞, 不原地反复hunt送死
+  if (st.dangerNear && hp < 14 && !st.preyNear)
+    return { allow: false, flee: true, reason: `血${Math.round(hp)}且在危险区附近, 不回骷髅区打猎, 先撤换区域找食` }
   // 夜猎门禁(2026-12-17 13:56真机: 饥饿9没石剑夜里远搜打猎, 被骷髅/蜘蛛连环追死):
   // 夜里没石核心件且猎物不在24格内, 不远搜; 先躲藏/回营地, 天亮再打猎烤肉凑羊毛。
   // 饥饿<=6紧急或猎物就在手边才例外, 石核心件齐夜里照常干活不怂。
-  if (st.isNight && food > 6 && !st.hasCoreKit && !st.preyNear)
-    return { allow: false, reason: `夜里没石核心件且猎物不在手边, 不远搜打猎送死, 先躲藏保命天亮再猎(饥饿${food})` }
+  if (st.isNight && food > 6 && !st.preyNear)
+    return { allow: false, reason: `夜里猎物不在手边整体禁扩圈打猎(血满有石剑也不行, 13:42夜猎扩圈清零), 只burrow/浆果/回营地取箱, 天亮再猎(饥饿${food})` }
+  // 夜里近猎例外也要查16格无怪(DeepSeek汇总复核): 猎物手边但怪在16格内, 近猎=送死
+  if (st.isNight && st.preyNear && st.hostile16)
+    return { allow: false, flee: true, reason: '夜里猎物手边但16格内有怪, 近猎例外取消, 先撤/躲藏保命' }
   // hunt零收获换方法(2026-12-17 22:00真机外部生存循环连派hunt四轮打猎0只饥饿10->9):
   // 这片没猎物就先develop挖石做石核心件, 不空猎耗粮; 猎物手边/饥饿<=6/强制仍猎
-  if ((st.huntZeroStreak || 0) >= 1 && !st.hasCoreKit && food > 6 && !st.preyNear && !st.force)
+  if (hp <= 12 && st.preyNear && !st.hostile16) return { allow: true, reason: '残血无武器猎物手边近猎采食, 不与挖石门禁双排除耗死(16:28死亡91)' }
+  if ((st.huntZeroStreak || 0) >= 1 && !hasWeapon && food > 6 && !st.preyNear && !st.force)
     return { allow: false, reason: `hunt已零收获${st.huntZeroStreak}轮且没石核心件, 先develop挖石合成石镐石剑再猎, 不空猎耗粮(饥饿${food})` }
   // 石套材料已齐不许外部hunt截胡(2026-12-18 05:54真机: 圆石15原木4够石斧石锹,
   // 生存循环直派hunt零收获): 先develop几秒合完石套再猎; 猎物手边/饥饿紧急/develop内派的例外
-  if (st.stoneKitCraftable && food > 6 && !st.preyNear && !st.fromDevelop)
+  if (st.stoneKitCraftable && !hasWeapon && food > 6 && !st.preyNear && !st.fromDevelop)
     return { allow: false, reason: `石斧石锹材料已齐, 先develop合完石套再打猎, 不被hunt截胡零收获耗粮(饥饿${food})` }
   if (st.isNight && st.nightHidePreserve && food > 6 && !st.preyNear && !st.fromDevelop)
     return { allow: false, reason: `夜里零收获熟食0没床, 先develop垫高躲到天亮保石套, 不夜猎送死(饥饿${food})` }
-  if (st.hasCoreKit || st.force) return { allow: true, reason: '核心件齐/强制, 允许打猎' }
+  if (hasWeapon || st.force) return { allow: true, reason: '有武器/强制, 允许打猎不等石套' }
   if (food <= 6 || hp <= 8) return { allow: true, reason: `饥饿${food}/血${Math.round(hp)}紧急, 没石套也立刻采食保命` }
   if (food <= 14 && st.hasWoodKit) return { allow: true, reason: `饥饿${food}<=14没食物且有木工具, 食物优先打猎采食不等石套(饿死死循环教训)` }
   return { allow: false, reason: `饥饿${food}且${st.hasWoodKit ? '储备打猎等石核心件' : '没木工具先砍树做工具'}, 改develop补核心件` }
 }
+// 白天猎区远程怪门禁(2026-12-18 10:04真机: 白天hunt扩圈血3被树荫骷髅打死清零):
+// 白天也要扫24格远程怪(树荫/洞口不烧死), 血低先撤不猎; 满血单只远处不打断主线靠反射
+function huntRangedGateDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const d = st.rangedDist
+  if (d == null || d > 24) return { abort: false, reason: '24格内无远程怪, 可猎' }
+  // 零容忍(DeepSeek复核+10:04日志: 血15第一箭未撤, 2秒后血9才flee, 掩体2.2格未到就被第二箭打到3死亡):
+  // hunt全程24格内有远程怪立刻停猎找掩体撤, 不等掉血/血低, 白天树荫洞口不烧死
+  return { abort: true, action: 'flee', reason: `远程怪${Math.round(d)}格血${Math.round(hp)}, hunt零容忍立刻停猎找掩体撤换场(白天树荫/洞口骷髅不烧死)` }
+}
 // 营地凑床门禁(2026-12-17 21:00真机: 黄昏没镐没石套熟食0饥饿14, camp打羊远搜
 // 饥饿14->11打羊0只): 主线石套/食物没过关不为床远搜, 先做镐挖石打猎烤肉, 羊毛后补。
+// hunt近战怪门禁(2026-12-18 10:24真机: 天亮hunt扩圈搜索段45秒不查怪, 僵尸连打20->0死亡清零):
+// 搜索/追猎途中怪进12格立刻停段, 满血有剑打单个, 残血/多怪撤, 不带怪继续搜
+function huntHostileGateDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const d = st.hostileDist
+  // 2026-12-21 05:52真机: flee拉开苦力怕15.6格报成功, 立刻回头hunt步行段被它追上,
+  // 门禁不认怪名把苦力怕当普通近战怪, 满血有剑派fight贴脸爆炸18血死亡140。
+  // 苦力怕16格内一律停猎撤退, 满血有剑也不打(打=引爆), 拉开到16格外再猎。
+  if (st.hostileName === 'creeper' && d != null && d <= 16)
+    return { abort: true, action: 'flee', reason: `苦力怕${Math.round(d)}格<=16, 停猎撤退拉开引爆距离, 满血有剑也不贴身打` }
+  if (d == null || d > 12) return { abort: false, reason: '12格内无近战怪, 可猎' }
+  if (d < 8 && (hp < 16 || st.rangedPresent)) return { abort: true, action: 'flee', reason: `近战怪${Math.round(d)}格贴脸且${st.rangedPresent ? '场上有远程怪' : '血<16'}, 直接撤退不打(13:45僵尸+骷髅连环死)` }
+  if (hp >= 16 && st.hasWeapon && (st.hostileCount || 1) <= 1 && !st.rangedPresent) return { abort: true, action: 'fight', reason: `近战怪${Math.round(d)}格血${Math.round(hp)}有武器, 停猎先打单个怪` }
+  return { abort: true, action: 'flee', reason: `近战怪${Math.round(d)}格血${Math.round(hp)}, 停猎撤退不带怪搜` }
+}
+// 追猎放弃门禁: 残血猎物已贴身(<=8)且怪还在12格外(非远程/苦力怕)先打完猎物回血,
+// 不被24格外围怪吓退零猎获(07:20天亮羊在手边蜘蛛19-23格连环放弃); 怪进12/远程24/苦力怕照撤
+function huntChaseAbortDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const hd = st.hostileDist == null ? 999 : st.hostileDist
+  const pd = st.preyDist == null ? 999 : st.preyDist
+  if (st.rangedPresent || st.creeperNear) return { abort: true, reason: '远程怪/苦力怕在场, 放弃追猎撤退' }
+  if (hd <= 12) return { abort: true, reason: `怪${Math.round(hd)}格贴近, 放弃追猎撤退` }
+  if (hp <= 14 && hd <= 24 && pd > 8) return { abort: true, reason: `血${Math.round(hp)}怪${Math.round(hd)}格猎物还远, 放弃追猎撤退` }
+  return { abort: false, reason: pd <= 8 ? '猎物贴身怪还远, 打完近猎回血' : '怪距允许追猎' }
+}
 function campWoolHuntDecision (st = {}) {
   const food = st.food == null ? 20 : st.food
   const hp = st.hp == null ? 20 : st.hp
@@ -956,6 +1927,8 @@ function fleeLegPlan (st = {}) {
   const nd = st.nearestDist == null ? 999 : st.nearestDist
   const hp = st.hp == null ? 20 : st.hp
   const urgent = nd < 8 || hp <= 10 || st.creeperNear || st.armedNear
+  // 远程怪射程远: 2026-12-20 08:04 flee到最近怪20.3格判安全后原地合石斧, 骷髅追上连打9+9死亡73
+  if (st.rangedNear) return { legDist: 32, safeDist: 24, urgent: true, reason: '附近有远程怪, 跑32格拉开24格(与hunt/feasible门禁同线)才算安全, 不在射程内原地合成' } // 2026-12-21 10:40真机安全线28与门禁24不一致, 拉开25仍判失败连派flee卡4分钟
   // 持械怪(僵尸捡石剑一刀10.5血, 2026-12-17连杀): 安全线拉到20格, 不按普通怪12格验收
   if (st.armedNear) return { legDist: 24, safeDist: 20, urgent: true, reason: '附近有持械怪一刀重伤, 跑24格拉开20格才算安全' }
   return { legDist: urgent ? 20 : 12, safeDist: 12, urgent,
@@ -971,29 +1944,91 @@ function fleeStuckDecision (st = {}) {
     return { stuck: true, cooldownMs: 45000, reason: `flee移动${moved.toFixed(1)}格卡住且最近怪${nd.toFixed(1)}格不贴脸, 冷却45秒潜行躲藏不反复hopAside` }
   return { stuck: false, cooldownMs: 0, reason: 'flee有进展或怪贴脸/残血, 继续逃' }
 }
+// flee无进展熔断(2026-12-21 10:40-10:44真机: 血20未掉饥饿9->8, flee/camp同一动作卡>=4分钟;
+// feasible排除camp/hunt只剩flee, flee移动/掉饥饿使零进展计数每轮重置永不熔断):
+// 连败>=2且血>12近战不贴脸无苦力怕贴脸 -> 加长撤离段64格脱离判定+营地冷却换区找食,
+// 不再朝被守营地反复flee; 残血/贴脸仍保命继续逃(加长段), 不熔断放行送死。
+function fleeNoProgressDecision (st = {}) {
+  const streak = st.streak || 0
+  const hp = st.hp == null ? 20 : st.hp
+  const meleeDist = st.meleeDist == null ? 999 : st.meleeDist
+  if (streak < 2) return { act: 'continue', legDist: 32, suppressCamp: false, reason: `flee连败${streak}次未到熔断, 正常撤离` }
+  if (hp > 12 && meleeDist >= 6 && !st.creeperClose)
+    return { act: 'relocate', legDist: 64, suppressCamp: true, reason: `flee连败${streak}次血${Math.round(hp)}近战不贴脸, 熔断加长撤离64格脱离判定, 营地被守冷却换区找食不回营乒乓` }
+  return { act: 'continue', legDist: 48, suppressCamp: false, reason: `flee连败${streak}次但血${Math.round(hp)}/近战${meleeDist === 999 ? '无' : Math.round(meleeDist) + '格'}, 保命优先加长段继续逃不熔断放行` }
+}
+// 远离空箱旧营就地迁搜(2026-12-21 06:44-06:49真机: 扩圈搜到离营258格零收获,
+// 段数到上限走回空箱旧营(箱粮0), develop立刻再派hunt外出80格再走回, 饥饿10->8
+// 乒乓耗粮; 旧营地已废弃): 白天血>12饥饿>=7箱粮明确为0且离营>96, 不回空箱,
+// 以当前位置为新锚继续搜/猎; 夜里残血低饥饿或箱里有粮照旧回营保命取食。
+function huntRelocateDecision (st = {}) {
+  const campDist = st.campDist != null ? st.campDist
+    : (st.camp && st.camp.x != null && st.pos) ? Math.hypot(st.pos.x - st.camp.x, st.pos.z - st.camp.z) : null
+  const hp = st.hp == null ? 20 : st.hp
+  const food = st.food == null ? 20 : st.food
+  const relocate = st.chestFood === 0 && campDist != null && campDist > 96 && !st.isNight && hp > 12 && food >= 7
+  return { relocate, campDist,
+    reason: relocate ? `离空箱旧营${Math.round(campDist)}格箱粮0, 白天血${Math.round(hp)}饥饿${food}, 就地迁搜不走回空箱乒乓耗粮`
+      : '未满足就地迁搜(箱里有粮/离营近/夜里/残血低饥饿), 按拴绳回营' }
+}
+// 紧急hunt回营优先只在营地箱真有粮时成立(2026-12-21 07:48真机: 箱粮0旧营已废弃,
+// 第1段外搜、第2段回空营arrived交develop、立刻再派hunt, 永远搜不出去饥饿5->3):
+// 箱粮明确为0就继续外搜段(拴绳段数/营地距离上限仍在plan里兜底), 不回空箱乒乓。
+function huntReturnCampFirstDecision (st = {}) {
+  const go = !!st.emergency && st.campDist != null && st.campDist > 24 &&
+    (st.returnStuck || 0) < 3 && (st.campFood || 0) > 0
+  return { returnFirst: go,
+    reason: go ? `营地箱有粮${st.campFood}, 紧急先朝营地搜/取箱`
+      : (st.campFood || 0) <= 0 ? '营地箱粮0, 不回空箱乒乓, 继续外搜找食' : '未满足回营优先, 按搜索段走' }
+}
+// 作物负结果缓存(2026-12-21 08:08真机: 每轮hunt同步findBlocks扫6种作物96格,
+// 每种卡约1秒共约7秒, 既耗找食时间又堵事件循环保活, 与flying踢出同型风险):
+// 同区域(移动<48格)5分钟内已确认96格无浆果/作物就不再重扫, 只查12格树叶苹果;
+// 走出48格或超时才重扫, 不漏新区域食物。
+function forageScanDecision (st = {}) {
+  const now = st.now == null ? Date.now() : st.now
+  const neg = st.neg || null
+  if (!neg || neg.at == null || !st.pos) return { scanCrops: true, reason: '无作物负结果缓存, 正常扫描' }
+  const moved = Math.hypot(st.pos.x - neg.x, st.pos.z - neg.z)
+  if (now - neg.at < 300000 && moved < 48)
+    return { scanCrops: false, moved, reason: `同区域${Math.round(moved)}格内5分钟前已确认96格无浆果/作物, 不重扫堵保活, 只查近处树叶` }
+  return { scanCrops: true, moved, reason: '已走出旧区域或缓存超时, 重扫作物' }
+}
+// hunt内采食已试集合换区重置(2026-12-21 13:08真机残血hunt零收获): forageTried一轮hunt
+// 只查一次, 步行换区后浆果/作物/树叶永不重查, 负结果缓存"走出48格重扫"被它挡死。
+// 移动>=12格清已试(作物重扫仍受负结果缓存节流, 不堵保活); 树叶30分钟真冷却内保留。
+function forageTriedAfterMove (tried = [], moved = 0, leafCooldown = false) {
+  const list = [...tried]
+  if (moved < 12) return list
+  return leafCooldown && list.includes('oak_leaves') ? ['oak_leaves'] : []
+}
 function huntEmergencyPlan (st = {}) {
   const food = st.food == null ? 20 : st.food
   const emergency = food <= 12 || (st.hp != null && st.hp <= 12) // 饥饿<=12或血<=12搜索拴绳收紧(00:32血8饥饿13八段扩圈漂离营地125格零收获)
   const explore = huntExploreDecision(st)
   const maxSegments = explore.explore ? explore.maxSegments : emergency ? 4 : 8
   const knownSpot = st.knownPreySpot && (st.hp == null || st.hp >= 14) && !st.isNight // 残血不因已知猎区放宽拴绳(00:45血8离营地136格仍外搜到238)
-  const maxCampDist = explore.explore ? explore.radius : knownSpot ? 192 : emergency ? 96 : 128
-  const maxAnchorDist = explore.explore ? explore.radius : knownSpot ? 192 : emergency ? 96 : 128
+  const leash = huntLeashDecision(st).leash
+  const maxCampDist = explore.explore ? explore.radius : leash
+  const maxAnchorDist = explore.explore ? explore.radius : leash
   const seg = st.searchIdx || 0
   const campDist = (st.camp && st.camp.x != null && st.pos)
     ? Math.hypot(st.pos.x - st.camp.x, st.pos.z - st.camp.z) : null
   const anchorDist = (st.anchor && st.anchor.x != null && st.pos)
     ? Math.hypot(st.pos.x - st.anchor.x, st.pos.z - st.anchor.z) : null
+  const relocate = huntRelocateDecision({ ...st, campDist }).relocate
   if (seg >= maxSegments)
-    return { action: st.camp ? 'return_camp' : 'stop_search', emergency, explore, maxSegments, maxCampDist,
-      reason: `${emergency ? '饥饿紧急' : ''}搜索已${seg}/${maxSegments}段到上限, ${st.camp ? '回营地找食/取箱' : '停搜索交主线决策'}, 不越走越远` }
-  if (campDist != null && campDist > maxCampDist)
-    return { action: 'return_camp', emergency, explore, maxSegments, maxCampDist,
+    return { action: relocate ? 'stop_search' : st.camp ? 'return_camp' : 'stop_search', emergency, explore, relocate, maxSegments, maxCampDist,
+      reason: relocate ? `搜索已${seg}/${maxSegments}段到上限, 离空箱旧营${Math.round(campDist)}格箱粮0, 就地交主线以当前位置为新锚继续搜, 不走回空箱`
+        : `${emergency ? '饥饿紧急' : ''}搜索已${seg}/${maxSegments}段到上限, ${st.camp ? '回营地找食/取箱' : '停搜索交主线决策'}, 不越走越远` }
+  if (campDist != null && campDist > maxCampDist && !relocate)
+    return { action: 'return_camp', emergency, explore, relocate, maxSegments, maxCampDist,
       reason: `离营地${Math.round(campDist)}格>${maxCampDist}格拴绳上限, 边找食边回营地, 不再往外搜` }
   if (anchorDist != null && anchorDist > maxAnchorDist)
-    return { action: st.camp ? 'return_camp' : 'stop_search', emergency, explore, maxSegments, maxCampDist,
-      reason: `离出发点${Math.round(anchorDist)}格>${maxAnchorDist}格, ${st.camp ? '回营地' : '停搜索'}, 不连环换区域耗饥饿` }
-  return { action: 'search', emergency, explore, maxSegments, maxCampDist,
+    return { action: relocate ? 'stop_search' : st.camp ? 'return_camp' : 'stop_search', emergency, explore, relocate, maxSegments, maxCampDist,
+      reason: relocate ? `离出发点${Math.round(anchorDist)}格>${maxAnchorDist}格且旧营空箱, 就地交主线换新锚, 不走回空箱`
+        : `离出发点${Math.round(anchorDist)}格>${maxAnchorDist}格, ${st.camp ? '回营地' : '停搜索'}, 不连环换区域耗饥饿` }
+  return { action: 'search', emergency, explore, relocate, maxSegments, maxCampDist,
     reason: explore.explore ? `${explore.reason} 第${seg + 1}/${maxSegments}段` : `搜索第${seg + 1}/${maxSegments}段(营地拴绳${maxCampDist}格内)` }
 }
 // 垃圾上限(2026-12-17实证 leaf_litter涨到46/dirt17乱捡乱挖): 无用途不囤,
@@ -1062,16 +2097,45 @@ function creeperReflexDecision (st = {}) {
 // 远程怪反射(2026-12-18 00:59真机: 血8骷髅12格外两箭4.5+3.5一秒打死, 反射只扫10格
 // 且掉血阈值5没触发, 石套全掉评分32.8->15): 残血<=12时远程怪20格内就撤找掩体,
 // 4秒掉血>=3.5立刻撤; 白天满血远处僵尸不打断主线(只认远程怪)
+// 阳光直射才安全: 白天skyLight>=12才算晒到太阳会烧, <12=树荫/洞口/屋檐遮蔽骷髅不烧死
+function shadeDecision (st = {}) {
+  const t = st.timeOfDay
+  const daytime = t == null ? !st.isNight : (t < 11000 || t >= 23000)
+  if (!daytime) return { shaded: true, reason: '夜里/黄昏无阳光, 远程怪不烧死' }
+  if (st.skyLight == null) return { shaded: true, reason: 'skyLight未知按遮蔽处理, 不假设白天安全' }
+  return st.skyLight < 12
+    ? { shaded: true, reason: `skyLight${st.skyLight}<12树荫/洞口遮蔽, 骷髅不烧死` }
+    : { shaded: false, reason: `skyLight${st.skyLight}>=12阳光直射, 骷髅会烧死` }
+}
+// hpDrop窗口: 4秒内最高血-当前血, 样本队列真滑动(旧版单点hpTrack超4秒才重置, 第一箭6血可能漏检)
+function hpDropWindow (samples = [], now = Date.now(), hp = 20) {
+  const fresh = (samples || []).filter(x => x && now - x.at <= 4000)
+  const peak = fresh.length ? Math.max(...fresh.map(x => x.hp)) : hp
+  return Math.max(0, peak - hp)
+}
 function rangedReflexDecision (st = {}) {
   const hp = st.hp == null ? 20 : st.hp
   if ((st.hpDrop || 0) >= 3.5) return { act: 'flee', reason: `4秒掉血${st.hpDrop}, 立刻撤退找掩体不站着挨打` }
   if (/^(skeleton|stray|pillager|blaze|witch)$/.test(st.name || '') && st.dist != null && st.dist <= 24 &&
-      (hp <= 14 || ((st.count || 1) >= 2 && hp < 18) || (st.hpDrop || 0) >= 0.5))
+      (st.shaded || hp <= 14 || ((st.count || 1) >= 2 && hp < 18) || (st.hpDrop || 0) >= 0.5))
     return { act: 'flee', reason: `远程怪${st.name}x${st.count || 1} ${Math.round(st.dist)}格血${Math.round(hp)}, 撤退找掩体不吃箭(24格内/被射中一次就撤换场)` }
   return { act: null, reason: '远程怪不在反射范围' }
 }
 // 掩体选点(纯逻辑): 只认视线真被方块挡住的候选, 悬崖/危害/高差>2不选;
 // 离自己近优先(少吃箭), 离远程怪远加分。没掩体返回null走之字撤退, 不假装躲好了。
+// 掩体躲藏判定(纯逻辑): 只有残血(<=12)才躲掩体喘气; 血够时夜里也不原地躲——
+// 2026-12-20 04:27真机血15饥饿10骷髅21格, 夜里掩体每6秒返回partial重派flee零进展循环,
+// 血够应继续之字撤换区域(拉开>24格后hunt/采食), 不躲到天亮饿着。
+function coverHideDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  const food = st.food == null ? 20 : st.food
+  // 掩体只挡远程视线, 挡不住近战贴脸: 2026-12-21 02:01真机骷髅18格+zombie1.2格,
+  // flee报躲掩体ok, zombie连打3下血11->0死亡。近战<6格绝不躲掩体, 先拉开距离。
+  if (st.nearestMeleeDist != null && st.nearestMeleeDist < 6)
+    return { hide: false, reason: `近战怪${Number(st.nearestMeleeDist).toFixed(1)}格贴脸, 掩体挡不住先拉开不原地挨打` }
+  if (hp > 4 && food > 9 && hp <= 12) return { hide: true, reason: `残血${Math.round(hp)}躲掩体喘气` }
+  return { hide: false, reason: `血${Math.round(hp)}饥饿${food}不原地躲掩体循环, 继续撤换区域` }
+}
 function coverSpotPick (cands = []) {
   let best = null
   for (const c of cands) {
@@ -1084,11 +2148,19 @@ function coverSpotPick (cands = []) {
   return best
 }
 // 战斗判断: 先数数量种类; 苦力怕不贴身(弓箭/拉开), 多怪撤退, 单怪血够有剑才打
+// 战斗武器口径与hunt门禁统一: 有剑/斧(含木剑)就能打单个怪, 业主"有武器就能猎";
+// 旧版hunt认木剑派fight、fight只认石剑以上改flee, 怪11格反复触发flee/hunt乒乓烧段数
+function combatWeaponReady (names = []) {
+  return (names || []).some(n => /_(sword|axe)$/.test(n || ''))
+}
 function combatDecision (st = {}) {
   const hs = (st.hostiles || []).filter(h => h && (h.dist == null || h.dist <= 16))
   const kinds = [...new Set(hs.map(h => h.name))]
   const hp = st.hp == null ? 20 : st.hp
   if (!hs.length) return { act: 'none', count: 0, kinds, reason: '附近没怪' }
+  // 2026-12-21 05:37真机: 水里跟溺尸硬打, 垫高放水里失败0/3站着挨打4.5x4死亡138。
+  // 水里没跳劈没垫高、游速慢拉不开, 正常玩家先上岸再打, 水里一律撤。
+  if (st.inWater) return { act: 'flee', count: hs.length, kinds, reason: `在水里不跟${kinds.join('/')}硬打, 先撤上岸干地再说` }
   const creeper = hs.find(h => h.name === 'creeper')
   if (creeper) return st.hasBow
     ? { act: 'bow', count: hs.length, kinds, reason: `有苦力怕(${hs.length}只怪), 不贴身打, 拉开距离弓箭射` }
@@ -1105,6 +2177,41 @@ function combatDecision (st = {}) {
   return { act: 'flee', count: 1, kinds, reason: `单个${only.name}但血${Math.round(hp)}${st.hasSword ? '' : '没剑'}不够, 先撤退回血` }
 }
 
+// 近战垫高战斗(业主技巧): 近战怪贴身垫高3格居高打, 防苦力怕爆炸; 远程怪禁止垫高当靶子
+const RANGED_HOSTILES = /^(skeleton|stray|pillager|blaze|witch|ghast)$/
+const MELEE_HOSTILES = /^(zombie|husk|drowned|spider|cave_spider|zombie_villager|piglin|zombified_piglin|vindicator|evoker|vex|silverfish|endermite|slime|magma_cube|hoglin|zoglin|creeper)$/
+function combatPillarDecision (st = {}) {
+  if (st.inWater) return { act: 'flee', reason: '在水里垫块放不下去, 不垫高站着挨打, 先撤上岸' }
+  const hs = (st.hostiles || []).filter(h => h && h.dist != null && h.dist <= 24)
+  const ranged = hs.find(h => RANGED_HOSTILES.test(h.name))
+  if (ranged) return { act: 'no_pillar', reason: `远程怪${ranged.name}在场禁止垫高当靶子, 掩体/之字/盾` }
+  const melee = hs.filter(h => MELEE_HOSTILES.test(h.name) && h.dist <= 5).sort((a,b)=>a.dist-b.dist)[0]
+  if (!melee) return { act: null, reason: '无近战怪贴身, 不垫高' }
+  if (melee.name === 'creeper' && melee.dist < 3) return { act: 'flee', reason: '苦力怕贴脸<3格先退, 垫高来不及防爆' }
+  if ((st.pads || 0) < 3) return { act: 'flee', reason: `近战怪${melee.name}贴身但垫块${st.pads||0}<3, 先撤不站着挨打` }
+  if (!st.hasSword && melee.name !== 'creeper') return { act: 'flee', reason: '没剑垫高也打不死, 先撤' }
+  return { act: 'pillar_fight', height: 3, target: melee.name,
+    reason: melee.name === 'creeper' ? '苦力怕近身垫高3格拉开爆炸距离居高打' : `近战怪${melee.name}贴身垫高3格居高打, 它够不着` }
+}
+// 地洞四红线(DeepSeek复核): 有肉能烧才下挖, 饥饿<=6回地面找食, 铁合盾等常备2(旧食物16已废)
+function burrowGateDecision (st = {}) {
+  if (st.food != null && st.food <= 6) return { ok: false, act: 'surface_food', reason: `饥饿${st.food}<=6不下地洞空转, 回地面找食/采苹果吊命` }
+  if (!st.emergencyShelter && !(st.raw > 0) && !(st.cooked > 0))
+    return { ok: false, act: 'hunt', reason: '没生肉可烧没熟食, 不下地洞发育空转, 先打猎' }
+  return { ok: true, act: 'burrow', reason: '有肉能烧/紧急庇护, 可下临时地洞' }
+}
+function burrowShieldDecision (st = {}) {
+  if ((st.cooked || 0) < KEEP_COOKED && !(st.chestFood > 0)) return { craft: false, reason: `常备熟食${st.cooked||0}<2且箱里没粮, 先补常备再合盾` }
+  if ((st.ironIngot || 0) >= 1 && !st.hasShield && (st.planks || 0) >= 6)
+    return { craft: true, reason: '常备熟食达标且铁锭木板够, 合盾防骷髅' }
+  return { craft: false, reason: '材料不够合盾' }
+}
+// 天然洞穴判定: 前方大面积空气/洞穴空气=挖到天然洞, 封口回地面不深入
+function naturalCaveDecision (st = {}) {
+  if ((st.caveAirCount || 0) >= 6 || (st.airVolume || 0) >= 12)
+    return { act: 'seal_return', reason: '挖到天然洞穴, 封口回地面不深入送死' }
+  return { act: 'continue', reason: '未见天然洞穴, 继续临时地洞' }
+}
 // 出手选招: 跳劈暴击(求伤害) vs 疾跑击退(拉开距离/保命) vs 等冷却 vs 撤退。
 // 暴击条件(Java版): 下落vy<0且离地、充能>=84.8%、非疾跑(疾跑出手变击退攻击无暴击)、
 // 不在水/梯子藤蔓/蛛网、不骑乘、无缓降/失明/漂浮。充能没到不许乱砍(伤害打折, 红线)。
@@ -1120,6 +2227,12 @@ function attackCharge (weapon, elapsedMs) {
   const delayTicks = 20 / weaponAttackSpeed(weapon)
   const scale = ((Math.max(0, elapsedMs || 0) / 50) + 0.5) / delayTicks
   return Math.max(0, Math.min(1, scale))
+}
+// 换武器充能记账: 换武器重置刻度只记一次, 记账后武器名必须更新,
+ // 否则currentCharge永远按未记账换武器算0充能(真机贴羊充能4%空转不出手)
+function chargeSwitchDecision (st = {}, weapon, now = 0) {
+  if (st.weapon && weapon !== st.weapon) return { at: now, weapon, switched: true }
+  return { at: st.at || 0, weapon: st.weapon || weapon, switched: false }
 }
 function attackChargeWaitMs (weapon, elapsedMs, targetCharge = 0.9) {
   // 还要等多久充能才到 targetCharge (已到返回0)
@@ -1149,7 +2262,9 @@ function attackMoveDecision (st = {}) {
   const charge = st.charge == null ? 1 : st.charge
   const canSprint = (st.food == null ? 20 : st.food) > 6 // 饥饿<=6原版不能疾跑
   const charged = charge >= CRIT_CHARGE_MIN
-  if (hp <= 8) return { move: 'retreat', reason: `血${Math.round(hp)}<=8撤退保命, 不出手` }
+  const passivePrey = ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(st.targetName)
+  // 残血不出手只针对敌怪: 被动猎物不还手, 残血近猎正是回血来源(07:09羊贴脸1-2格被熔断连环拉黑零猎获)
+  if (hp <= 8 && !passivePrey) return { move: 'retreat', reason: `血${Math.round(hp)}<=8撤退保命, 不出手` }
   if (st.targetName === 'creeper') {
     // 苦力怕不贴身原则: 已被贴脸(<2.5格)且充能好就疾跑击退推开再撤, 否则直接撤, 绝不跳劈贴身
     if (dist < 2.5 && charged && canSprint) return { move: 'sprint_knockback', reason: '苦力怕贴脸, 疾跑击退推开后立刻撤退, 不贴身跳劈' }
@@ -1166,6 +2281,12 @@ function attackMoveDecision (st = {}) {
     return { move: 'retreat', reason: `${critBlocked}不能暴击且饥饿不能疾跑, 先撤出再打` }
   }
   return { move: 'crit', reason: '单怪血够求伤害, 停疾跑跳劈下落暴击' }
+}
+// combat空转熔断: 不出手(retreat/条件不满足)连续>=3次熔断交上层撤退/换目标,
+ // 每次不出手至少节流600ms, 禁fight/hunt同毫秒循环刷屏烧CPU断线(03:15真机combat刷屏timeout)
+function combatThrottleDecision (st = {}) {
+  const n = st.consecutiveNoAttack || 0
+  return { waitMs: 600, circuitOpen: n >= 3, consecutiveNoAttack: n }
 }
 // 受伤记攻击者 source: entityHurt 本身不带攻击者, 靠挥手(entitySwingArm)时机+距离+击退方向+
 // 伤害量与手持物是否对得上+环境状态(岩浆/溺水/摔落/饥饿/窒息)打分推断; 证据不够标 unknown 不瞎猜冤枉玩家
@@ -1226,9 +2347,11 @@ function classifyHitSource (input = {}) {
       const recent = (input.recentHits || []).filter(h => h && h.key === key && now - h.at <= 10000)
       const hits = recent.length + 1
       const windowDamage = recent.reduce((s, h) => s + (h.damage || 0), 0) + (damage || 0)
+      const dangerCtx = !!((input.env && input.env.isNight && input.env.hostileNear24) ||
+        (input.hpAfter != null && input.hpAfter <= 14) || windowDamage >= 3)
       const heavy = heldKind === 'weapon' || heldKind === 'ranged' ||
         (heldKind === 'tool' && (damage == null || damage >= 3)) ||
-        (damage != null && damage >= 4) || hits >= 3 || windowDamage >= 6
+        (damage != null && damage >= 4) || hits >= 3 || windowDamage >= 6 || dangerCtx
       severity = heavy ? 'heavy' : 'light'
       reaction = heavy ? 'retreat_ask' : 'tease_reply'
       return { ...base, type: 'player', name: c.name || 'player', username: key,
@@ -1240,9 +2363,19 @@ function classifyHitSource (input = {}) {
       heldKind, dist: c.dist, confidence: best.score >= 65 ? 'high' : 'medium', severity: null,
       reaction: 'combat_or_flee', reason: `怪${c.name}打的(${best.why.join('/') || '距离近'})` }
   }
+  const unknownFlee = damage != null && damage >= 2 && (input.hostileNear24 || (best && best.c.kind === 'mob' && best.c.dist <= 24))
   return { ...base, type: 'unknown', name: null, username: null, heldItem: null, heldKind: null,
-    dist: best ? best.c.dist : null, confidence: 'low', severity: null, reaction: 'watch',
-    reason: best ? `证据不够(最近${best.c.username || best.c.name}${best.c.dist == null ? '' : Math.round(best.c.dist) + '格'}分${best.score}), 不瞎猜` : '附近没够得着的攻击者, 不瞎猜' }
+    dist: best ? best.c.dist : null, confidence: 'low', severity: null, reaction: unknownFlee ? 'flee_unknown' : 'watch',
+    reason: unknownFlee ? `不明伤害${damage}且24格内有敌怪, 不瞎猜是谁先逃保命` : best ? `证据不够(最近${best.c.username || best.c.name}${best.c.dist == null ? '' : Math.round(best.c.dist) + '格'}分${best.score}), 不瞎猜` : '附近没够得着的攻击者, 不瞎猜' }
+}
+// 玩家攻击保命(DeepSeek互查+业主保命第一): 不还手≠站桩挨打。重打/累计>=4/血<12真跑开>=12格;
+// 血<8无论来源一律flee不调情; 轻拍且血够才tease_reply
+function playerFleeDecision (st = {}) {
+  const hp = st.hp == null ? 20 : st.hp
+  if (hp < 8) return { act: 'flee', reason: `血${Math.round(hp)}<8被玩家打, 一律跑开不调情不原地` }
+  if (st.severity === 'heavy' || (st.windowDamage || 0) >= 4 || hp < 12)
+    return { act: 'flee', reason: `玩家重打(累计${st.windowDamage || 0}血${Math.round(hp)}), 真跑开12格外不还手` }
+  return { act: 'tease', reason: '玩家轻拍且血够, 调皮回应不跑' }
 }
 function attackerText (a) {
   if (!a) return '无'
@@ -1329,12 +2462,12 @@ function deathThresholds (lessons) {
     // 溺死过: 氧气更早触发上浮(剩1/3提前到近半)
     oxygenTrigger: Math.min(10, 7 + drown),
     // 岩浆死过: 液体路径代价更高, 更绕开水/岩浆边
-    liquidCost: Math.min(8, 3 + lava * 2),
+    liquidCost: Math.min(16, 10 + drown * 2 + lava * 2), // 溺水/岩浆死过更绕水: 基础10宁可绕岸不直穿水面卡住
     counts: { starve, mob, fall, drown, lava, tap, unknown }
   }
 }
 // 挖掘目标门禁: 必须有明确目标(挖石/挖矿/砍树/脱困/修缮/农场/收集), 无目标禁止乱挖
-const DIG_PURPOSES = new Set(['collect_stone','mine','collect_log','collect','escape','repair','farm','reclaim_chest','camp_flatten'])
+const DIG_PURPOSES = new Set(['collect_stone','mine','collect_log','collect','escape','repair','farm','reclaim_chest','camp_flatten','burrow'])
 function digGate (purpose) {
   return DIG_PURPOSES.has(purpose)
     ? { ok: true, purpose }
@@ -1407,7 +2540,7 @@ function digCheck (st = {}) {
   if (needTier > 0 && tier === 0) return { ok: false, code: 'no_pick', action: 'stop', reason: `没镐禁止挖 ${name}, 先合成木镐` }
   if (needTier > tier) return { ok: false, code: 'tool_tier', action: 'blacklist', reason: `镐等级${tier}不够挖 ${name}(需${needTier}), 挖了不掉落换目标` }
   // 石头/矿石只挖露头面: 仅收集类; mine巷道/escape脱困挖的是自己开的面(邻格即巷道空气), 不在此拦
-  if ((purpose === 'collect' || purpose === 'collect_stone') && DIG_STONE_LIKE_RE.test(name) && st.exposed === false)
+  if ((purpose === 'collect' || purpose === 'collect_stone' || purpose === 'burrow') && DIG_STONE_LIKE_RE.test(name) && st.exposed === false)
     return { ok: false, code: 'not_exposed', action: 'blacklist', reason: `${name}没露头(邻格无空气/贴水), 不隔层挖换目标` }
   if (st.distance != null && st.distance > 5.1) return { ok: false, code: 'too_far', action: 'detour', reason: `距目标${st.distance.toFixed(1)}格够不着, 先走近` }
   if (st.visible === false) return { ok: false, code: 'blocked', action: 'detour', reason: `隔着方块不挖 ${name}, 先绕到能看见目标的位置` }
@@ -1467,6 +2600,47 @@ function craftTablePlan (inv = {}, item = '') {
   if (log) return { action: 'craft_planks', log, planks }
   return { action: 'collect_log', planks }
 }
+// 合床材料统一口径(2026-12-20 00:12真机118次失败): 床要3同色羊毛+3同种木板,
+// 没工作台还要4同种木板做台(可与床不同种)。决策层此前只看木板总量, 混色凑够也合不了,
+// 失败退避又反复派同一craft耗掉白天最终死亡清包。模拟加工: 先合哪种原木/还差几原木一并算清
+function bedCraftPlan (inv = {}, opts = {}) {
+  const wool = Object.keys(inv).find(n => /_wool$/.test(n) && inv[n] >= 3)
+  if (!wool) return { action: 'none', reason: '同色羊毛<3' }
+  const bed = wool.replace(/_wool$/, '_bed')
+  const planks = {}
+  for (const [n, c] of Object.entries(inv)) if (/_planks$/.test(n) && c > 0) planks[n] = c
+  const logs = {}
+  for (const [n, c] of Object.entries(inv)) if (/(_log|_wood|_stem|_hyphae)$/.test(n) && c > 0) logs[n] = c
+  const tableReady = (inv.crafting_table || 0) > 0 || !!opts.tableNear
+  const canBed = (pk) => {
+    const vals = Object.values(pk).sort((a, b) => b - a)
+    if (tableReady) return (vals[0] || 0) >= 3
+    // 台4同种 + 床3同种(可不同种): 最大堆>=7, 或最大>=4且第二>=3
+    return (vals[0] || 0) >= 7 || ((vals[0] || 0) >= 4 && (vals[1] || 0) >= 3)
+  }
+  if (canBed(planks)) return { action: 'craft_bed', item: bed, wool, reason: `同色羊毛+同种木板${tableReady ? '' : '+工作台料'}够, 立刻合床设重生` }
+  // 模拟把原木逐个加工(优先与现有最大木板堆同种), 看第一步该合哪种/还差几原木
+  const pk = { ...planks }; const lg = { ...logs }; let firstLog = null; let needLogs = 0
+  for (let i = 0; i < 8 && !canBed(pk); i++) {
+    const logNames = Object.keys(lg).filter(n => lg[n] > 0)
+    let pick = null
+    if (logNames.length) {
+      const topPlank = Object.entries(pk).sort((a, b) => b[1] - a[1])[0]
+      pick = logNames.find(n => topPlank && n.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks') === topPlank[0]) ||
+        logNames.sort((a, b) => lg[b] - lg[a])[0]
+      lg[pick]--
+    } else { needLogs++; pick = '__new_log' }
+    if (!firstLog) firstLog = pick
+    const pkName = pick === '__new_log' ? '__new_planks' : pick.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks')
+    pk[pkName] = (pk[pkName] || 0) + 4
+  }
+  const sameMax = Math.max(0, ...Object.values(planks))
+  if (needLogs > 0 && firstLog === '__new_log') return { action: 'collect_log', item: bed, wool, count: needLogs,
+    reason: `羊毛够但同种木板最多${sameMax}块${tableReady ? '(床需3同种)' : '(床3+工作台4同种)'}, 先砍${needLogs}原木补同种木板再合床, 不反复craft床失败` }
+  return { action: 'craft_planks', item: bed, wool, log: firstLog,
+    planksItem: firstLog.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'),
+    reason: `羊毛够但同种木板最多${sameMax}块${tableReady ? '(床需3同种)' : '(床3+工作台4同种)'}, 先把原木合木板再合床, 不反复craft床失败` }
+}
 const TABLE_REPLACEABLE = new Set(['air', 'cave_air', 'void_air', 'water', 'short_grass', 'tall_grass', 'fern', 'large_fern', 'snow', 'leaf_litter', 'bush', 'wildflowers', 'pink_petals', 'seagrass', 'tall_seagrass'])
 function tableSpotPick (cells = []) {
   // 工作台不需要头顶空着(那是箱盖的要求): 黑森林树冠+落叶层下 safeSpotNear 全拒,
@@ -1484,6 +2658,57 @@ function woolForBed (inv) {
   const [name, count] = wools[0]
   return { name, count, need: Math.max(0, 3 - count), ok: count >= 3 }
 }
+// 聊天全中文: 怪物/动物/物品英文id换中文名(zombie=僵尸), AI回复与直发都过这里不夹英文
+const ZH_CHAT_NAMES = {
+  phantom:'幻翼', zombie:'僵尸', skeleton:'骷髅', creeper:'苦力怕', spider:'蜘蛛', cave_spider:'洞穴蜘蛛',
+  enderman:'末影人', witch:'女巫', slime:'史莱姆', drowned:'溺尸', husk:'尸壳', stray:'流浪者',
+  pillager:'掠夺者', vindicator:'卫道士', evoker:'唤魔者', ravager:'劫掠兽', warden:'监守者',
+  blaze:'烈焰人', ghast:'恶魂', magma_cube:'岩浆怪', wither_skeleton:'凋灵骷髅', piglin:'猪灵',
+  piglin_brute:'猪灵蛮兵', hoglin:'疣猪兽', zoglin:'僵尸疣猪兽', endermite:'末影螨', silverfish:'蠹虫',
+  guardian:'守卫者', elder_guardian:'远古守卫者', shulker:'潜影贝', vex:'恼鬼', zombie_villager:'僵尸村民',
+  sheep:'羊', pig:'猪', cow:'牛', chicken:'鸡', rabbit:'兔子', horse:'马', donkey:'驴', mule:'骡子',
+  wolf:'狼', cat:'猫', ocelot:'豹猫', fox:'狐狸', bee:'蜜蜂', villager:'村民', iron_golem:'铁傀儡',
+  snow_golem:'雪傀儡', squid:'鱿鱼', glow_squid:'发光鱿鱼', cod:'鳕鱼', salmon:'鲑鱼', tropical_fish:'热带鱼',
+  pufferfish:'河豚', turtle:'海龟', dolphin:'海豚', axolotl:'美西螈', goat:'山羊', llama:'羊驼',
+  trader_llama:'行商羊驼', wandering_trader:'流浪商人', bat:'蝙蝠', frog:'青蛙', camel:'骆驼', sniffer:'嗅探兽',
+  cooked_beef:'熟牛肉', cooked_porkchop:'熟猪排', cooked_chicken:'熟鸡肉', cooked_mutton:'熟羊肉',
+  cooked_rabbit:'熟兔肉', cooked_cod:'熟鳕鱼', cooked_salmon:'熟鲑鱼', beef:'生牛肉', porkchop:'生猪排',
+  chicken:'生鸡肉', mutton:'生羊肉', rabbit:'生兔肉', bread:'面包', baked_potato:'烤土豆', potato:'土豆',
+  carrot:'胡萝卜', apple:'苹果', golden_apple:'金苹果', sweet_berries:'甜浆果', melon_slice:'西瓜片',
+  cookie:'曲奇', pumpkin_pie:'南瓜派', mushroom_stew:'蘑菇煲', dried_kelp:'干海带',
+  diamond:'钻石', iron_ingot:'铁锭', raw_iron:'粗铁', gold_ingot:'金锭', raw_gold:'粗金', copper_ingot:'铜锭',
+  coal:'煤炭', charcoal:'木炭', redstone:'红石', lapis_lazuli:'青金石', emerald:'绿宝石', quartz:'下界石英',
+  netherite_ingot:'下界合金锭', obsidian:'黑曜石', cobblestone:'圆石', stone:'石头', dirt:'泥土',
+  grass_block:'草方块', sand:'沙子', gravel:'沙砾', glass:'玻璃', torch:'火把', crafting_table:'工作台',
+  furnace:'熔炉', blast_furnace:'高炉', smoker:'烟熏炉', chest:'箱子', ender_chest:'末影箱', barrel:'木桶',
+  anvil:'铁砧', enchanting_table:'附魔台', brewing_stand:'酿造台', shield:'盾牌', bow:'弓', crossbow:'弩',
+  arrow:'箭', stick:'木棍', string:'线', bone:'骨头', gunpowder:'火药', ender_pearl:'末影珍珠',
+  blaze_rod:'烈焰棒', nether_wart:'地狱疣', wheat:'小麦', wheat_seeds:'小麦种子', egg:'鸡蛋', milk_bucket:'牛奶桶',
+  water_bucket:'水桶', lava_bucket:'岩浆桶', bucket:'铁桶', saddle:'鞍', lead:'拴绳', name_tag:'命名牌',
+  white_wool:'白羊毛', black_wool:'黑羊毛', white_bed:'白床', black_bed:'黑床', bed:'床',
+  oak_log:'橡木原木', birch_log:'白桦原木', spruce_log:'云杉原木', dark_oak_log:'深色橡木原木',
+  jungle_log:'丛林原木', acacia_log:'金合欢原木', cherry_log:'樱花原木', mangrove_log:'红树原木',
+  oak_planks:'橡木木板', birch_planks:'白桦木板', spruce_planks:'云杉木板', dark_oak_planks:'深色橡木木板',
+  jungle_planks:'丛林木板', acacia_planks:'金合欢木板', cherry_planks:'樱花木板', mangrove_planks:'红树木板',
+  wooden_pickaxe:'木镐', stone_pickaxe:'石镐', iron_pickaxe:'铁镐', diamond_pickaxe:'钻石镐', netherite_pickaxe:'下界合金镐',
+  wooden_axe:'木斧', stone_axe:'石斧', iron_axe:'铁斧', diamond_axe:'钻石斧',
+  wooden_sword:'木剑', stone_sword:'石剑', iron_sword:'铁剑', diamond_sword:'钻石剑',
+  wooden_shovel:'木锹', stone_shovel:'石锹', iron_shovel:'铁锹', diamond_shovel:'钻石锹',
+  iron_helmet:'铁头盔', iron_chestplate:'铁胸甲', iron_leggings:'铁护腿', iron_boots:'铁靴子',
+  diamond_helmet:'钻石头盔', diamond_chestplate:'钻石胸甲', diamond_leggings:'钻石护腿', diamond_boots:'钻石靴子',
+  coal_ore:'煤矿', iron_ore:'铁矿', gold_ore:'金矿', diamond_ore:'钻石矿', deepslate_diamond_ore:'深层钻石矿',
+  deepslate_iron_ore:'深层铁矿', deepslate_coal_ore:'深层煤矿', copper_ore:'铜矿', redstone_ore:'红石矿',
+  lapis_ore:'青金石矿', emerald_ore:'绿宝石矿', nether_gold_ore:'下界金矿', ancient_debris:'远古残骸',
+  breeze:'旋风人', bogged:'沼骸', zombie_horse:'僵尸马', skeleton_horse:'骷髅马', wither:'凋灵', ender_dragon:'末影龙', elder:'远古守卫者',
+}
+function zhChatText (text) {
+  let out = String(text || '')
+  for (const [en, zh] of Object.entries(ZH_CHAT_NAMES).sort((a, b) => b[0].length - a[0].length)) {
+    out = out.replace(new RegExp('\\b' + en + '\\b', 'gi'), zh)
+    out = out.replace(new RegExp('\\b' + en.replace(/_/g, ' ') + '\\b', 'gi'), zh)
+  }
+  return out
+}
 function cleanChatText (text) {
   // 聊天绝不漏 json/代码: 模型输出 {"say":"...","skill":...} 只取 say 人话, 截断处带出的 ", "skill 一并砍掉
   let s = String(text || '').replace(/```(?:json)?/gi, '').trim()
@@ -1492,13 +2717,16 @@ function cleanChatText (text) {
   s = s.split(/"\s*,\s*"(?:skill|args|action)"?/)[0]
     .replace(/[{}\[\]`]/g, '').replace(/"?(?:skill|args)"?\s*:.*$/i, '')
     .replace(/^"+|"+$/g, '').replace(/\s+/g, ' ').trim()
-  return s.slice(0, 180)
+  if (!mojibakeChatDecision(s).ok) return '' // 乱码字面量不发出去丢人, 源头UTF-8重写
+  return zhChatText(s).slice(0, 180)
 }
 // 说话触发源治理: 同类需求10分钟只说一次, 没人时的尝试也记冷却且静默(不刷日志)。
 // 玩家提问的回复不走这里, 不会被改哑。
 function chatCategory (text) {
   const t = String(text || '')
-  if (/被挡住|不能挖|帮我开一下/.test(t)) return 'blocked'
+  if (/被挡住|不能挖|帮我开|开个门|卡住|卡死|墙堵|过不去|走不通/.test(t)) return 'stuck_help'
+  if (/拍我|偷袭我|别拍|别闹|手速挺快/.test(t)) return 'player_tap'
+  if (/我操|我靠|牛逼克拉斯|牛逼|他妈的|666|神了|寄了|血亏|血赚|发财了/.test(t)) return 'slang'
   if (/羊毛/.test(t)) return 'wool'
   if (/饿|找吃|食物|吃的/.test(t)) return 'food'
   if (/天黑|睡觉|睡一觉|跳夜|放床/.test(t)) return 'sleep'
@@ -1514,6 +2742,74 @@ function chatGate (sentAt, text, opts = {}) {
   keys.forEach(k => sentAt.set(k, now)) // 先记账: 没人/被拦的尝试同样进冷却, 不反复生成
   return !!opts.hasPlayers
 }
+
+// 口语语料(业主要求:多学网络用语人类口头禅): 惊讶/死亡/被打/发现好东西自然带一句;
+// 日常只自嘲/吐槽怪和处境; 玩家先骂才允许回骂对骂(见playerInsultDecision), 玩家没骂绝不主动骂;
+// 保命/认真事不玩梗; 同类走chatGate冷却不刷屏
+const SLANG_LINES = {
+  surprise: ['我操, 这也行?', '我靠, 吓我一跳', '牛逼啊这', '666, 神了', '好家伙, 这野人魔了', '他妈的吓死我了'],
+  death: ['我操我死了, 这波血亏', '靠, 又寄了, 我真服了', '他妈的怪不讲武德啊', '寄, 东西全掉那了, 心态崩了'],
+  hit: ['我靠疼疼疼, 别打了哥', '他妈的下手真狠啊', '哎哟我操, 偷袭是吧', '救命, 这怪魔了追着我打'],
+  good_find: ['牛逼! 挖到好东西了', '666 发财了发财了', '我操神了, 这都能让我挖到', '好家伙, 这波血赚', '牛逼克拉斯! 这都能让我挖到'],
+  praise: ['666 你这操作牛逼', '神了, 你咋做到的', '我靠你也太强了吧', '牛逼克拉斯啊你这操作']
+}
+function slangLine (event, seed, ctx = {}) {
+  if (ctx.serious || (ctx.hp != null && ctx.hp <= 6)) return null // 保命认真事不玩梗
+  const lines = SLANG_LINES[event]; if (!lines) return null
+  const i = Math.abs(Math.floor(seed == null ? Math.random() * 997 : seed)) % lines.length
+  return lines[i]
+}
+// 玩家先骂才回骂(业主2026-12-20拍板): 检测指向机器人的辱骂才允许对骂,
+// 玩家没骂/只是吐槽怪(他妈的这怪)绝不主动骂玩家; 保命(hp<=6/serious)不回骂; 每玩家6秒冷却防刷屏, 冷却/保命/死亡时记下待补回骂, 重生后补回不装没听见
+// 词库含傻子/蠢货/废物/垃圾变体谐音(沙比/傻B/sb/草泥马); 沙子是方块名不收, 垃圾只收指向人说法防吐槽装备误判
+const PLAYER_INSULT_RE = /(你他妈|他妈的你|操你|草你|肏你|日你|干你娘|你妈的|尼玛|草泥马|超你妈|操你妈|草你妈|肏你妈|二瘤子|瘤子|二流子|二愣子|愣子|憨批|瓜娃子|龟儿子|狗日的|妈卖批|扑街|你大爷的|傻子|二傻子|傻瓜|傻蛋|傻帽|傻缺|傻叉|傻逼|傻比|傻币|傻屄|沙比|煞笔|傻b|(?<![a-z])sb(?![a-z])|蠢货|蠢猪|蠢驴|蠢蛋|蠢材|蠢逼|蠢b|笨蛋|笨猪|你真笨|你好笨|废物|废柴|废人|饭桶|窝囊废|没用的东西|没用玩意|狗东西|狗玩意|猪狗不如|畜生|牲口|王八蛋|混蛋|混账|白痴|智障|脑残|弱智|低能儿|没脑子|没长脑子|脑子有病|脑子进水|猪脑子|滚蛋|滚犊子|去死|找死|不要脸|贱人|贱货|贱逼|婊子|人渣|败类|你个垃圾|垃圾玩意|垃圾东西|垃圾人|臭垃圾|你真垃圾|你好垃圾)/i
+function insultTextOf (msg) { return String(msg || '').toLowerCase().replace(/[\s\-_·.。!！?？,，~～*]/g,'').replace(/废物利用|垃圾桶|垃圾分类|傻瓜式/g,'') }
+function isPlayerInsult (msg) { const t = insultTextOf(msg); if (!/你/.test(t) && /我(是|真|好|太|就是|真的是)*(个)?(傻子|傻逼|蠢货|废物|垃圾|笨蛋)/.test(t)) return false; return PLAYER_INSULT_RE.test(t) }
+const INSULT_REPLY_LINES = ['你他妈才傻逼, 有本事比挖矿', '我靠你骂我? 你个废物先管好自己', '他妈的你先骂的啊, 那我也不客气了, 傻逼', '滚蛋, 你骂一句我回一句, 谁怕谁']
+function playerInsultDecision (msg, ctx = {}) {
+  const t = String(msg || '')
+  if (!isPlayerInsult(t)) return { insult: false, reply: null, reason: '玩家没骂, 绝不主动骂玩家' }
+  if (ctx.serious || (ctx.hp != null && ctx.hp <= 6)) return { insult: true, reply: null, reason: '保命不玩梗不回骂' }
+  const now = ctx.now != null ? ctx.now : Date.now()
+  if (ctx.lastReplyAt && now - ctx.lastReplyAt < 6000) return { insult: true, reply: null, reason: '回骂冷却6秒防刷屏, 记下冷却后补回' }
+  const i = Math.abs(Math.floor(ctx.seed == null ? Math.random() * 997 : ctx.seed)) % INSULT_REPLY_LINES.length
+  return { insult: true, reply: INSULT_REPLY_LINES[i], reason: '玩家先骂, 允许回骂对骂' }
+}
+// 骂+问合并一句(2026-12-20截图: 玩家骂完问在干嘛, 回骂/状态坐标/回骂连发三句牛头不对马嘴):
+// 先答问题再带回骂, 只发一句; 冷却内/保命只答问题不回骂; 状态只报血/饥饿/在干嘛, 绝不报坐标/听过谁。
+// 骂+其他问题: 不单独回骂抢答, 让聊天通道答问题时合并(见bot.js reply包装), 防连发。
+const INSULT_TAILS = ['你他妈先骂的, 有本事比挖矿', '我靠你骂我干嘛, 你个废物先管好自己', '他妈的你先骂的啊, 谁怕谁']
+function activityTextOf (action) {
+  return { hunt: '打猎找吃的', collect: '砍树收集木头', collect_log: '砍树收集木头', collect_stone: '挖圆石',
+    craft: '合成东西', smelt: '烤肉烧东西', mine: '挖矿', mine_system: '挖矿', flee: '躲怪保命', fight: '打怪',
+    eat: '吃东西回血', sleep: '睡觉设重生点', hide: '躲起来保命', store_food: '存粮进箱子', store: '存东西进箱子',
+    retrieve_food: '取存粮', retrieve: '取东西', camp: '回营地', go_home: '回营地', travel: '赶路',
+    develop: '自己生存发育', follow: '跟着玩家', come: '去找玩家', build: '建东西', fish: '钓鱼', farm: '种地',
+    organize: '整理背包', inspect_chest: '看箱子', escape_up: '脱困往上爬', respawn_safe: '重生后先保命',
+    leave_danger: '离开危险区', place_bed: '放床', collect_furnace: '收熔炉' }[action] || '自己生存发育'
+}
+function mergedInsultAnswerDecision (msg, ctx = {}) {
+  const t = String(msg || '')
+  if (!isPlayerInsult(t)) return { insult: false, question: null, reply: null, insultIncluded: false, reason: '玩家没骂' }
+  const question = /在干嘛|干什么|做什么|忙什么/.test(t) ? 'activity'
+    : /状态怎么样|你状态|血量|饥饿|还活着吗|怎么样了/.test(t) ? 'status' : null
+  if (!question) {
+    if (/[?？]|吗|怎么|为什么|什么|哪|谁|能不能|可以吗/.test(t)) {
+      return { insult: true, question: 'other', reply: null, insultIncluded: false, suppress: true, reason: '骂+其他问题不单独回骂, 答问题时合并一句防连发' }
+    }
+    const d = playerInsultDecision(t, ctx)
+    return { insult: true, question: null, reply: d.reply, insultIncluded: !!d.reply, reason: d.reason }
+  }
+  const act = ctx.activity || activityTextOf(ctx.action)
+  const answer = question === 'activity' ? `我在${act}`
+    : `我血量${ctx.hp == null ? '?' : Math.round(ctx.hp)}饥饿${ctx.food == null ? '?' : Math.round(ctx.food)}, 正在${act}`
+  const now = ctx.now != null ? ctx.now : Date.now()
+  const canInsult = !ctx.serious && !(ctx.hp != null && ctx.hp <= 6) && !(ctx.lastReplyAt && now - ctx.lastReplyAt < 6000)
+  if (!canInsult) return { insult: true, question, reply: answer, insultIncluded: false, reason: '先答问题, 回骂冷却/保命只答不骂, 不连发' }
+  const i = Math.abs(Math.floor(ctx.seed == null ? Math.random() * 997 : ctx.seed)) % INSULT_TAILS.length
+  return { insult: true, question, reply: `${answer}, ${INSULT_TAILS[i]}`, insultIncluded: true, reason: '先答问题再回骂合并一句, 不报坐标' }
+}
+
 // 营地闭环: 已有营地不是摆设, 黄昏/夜里在可达范围先回营地存箱睡觉, 不在野外打猎漂移/野床覆盖重生点
 function campClosureDecision (st = {}) {
   // 05:09真机: 树冠悬崖边距营地43格寻路算不出路, camp连败11次develop全空转不做木镐;
@@ -1552,6 +2848,192 @@ function deathDropValueDecision (items = []) {
   if (allCheap && total < 32) return { worth: false, reason: `掉落只有${total}件木板/原木等廉价物, 放弃不冒连杀回去捡` }
   return { worth: true, reason: '掉落量大或含其他材料, 值得回去捡' }
 }
+// 死亡掉落回收门禁(2026-12-18 11:08真机: 空背包跑119格回骷髅区捡石套被连杀):
+// 距>64放弃重做比送死划算; 空背包没武器距>48放弃; 掉落点在危险区且血<16不回
+function deathDropRecoverDecision (st = {}) {
+  const dist = st.dist == null ? 0 : st.dist
+  if (dist > 64) return { recover: false, abandon: true, reason: `掉落距${Math.round(dist)}格太远, 放弃重新发育不冲回怪区连杀` }
+  if (!st.hasWeapon && dist > 48) return { recover: false, abandon: true, reason: `空背包没武器掉落距${Math.round(dist)}格, 放弃先砍树做工具重建石套` }
+  if (st.isNight && (st.hostileNearDrop || st.rangedNearDrop)) return { recover: false, abandon: false, reason: '夜里掉落点24格内有怪, 不回死亡点连杀, 躲到天亮/怪散再捡' }
+  if (st.dangerNearDrop && (st.hp == null || st.hp < 16)) return { recover: false, abandon: false, reason: '掉落点在危险区且血不够, 等怪散/先发育再说' }
+  return { recover: true, reason: '掉落近且安全, 回去捡' }
+}
+// 夜里庇护决策(2026-12-18 09:21真机: 石套齐夜里hide, 背包垫块0站地面被僵尸打死清零):
+// 没床夜里必须垫高3格, 垫块<3先就地挖土/圆石凑3再垫, 怪贴脸(<6)先flee不站着挖土
+function nightShelterDecision (st = {}) {
+  const pads = st.pads || 0
+  if (st.hostileDist != null && st.hostileDist < 6) return { act: 'flee', reason: '怪贴脸先逃不站着垫高' }
+  // 2026-12-20 06:35真机: 夜里在水里hide垫高, 头反复没水氧气保命每几秒打断develop再恢复hide空转
+  if (st.inWater || st.headInWater) return { act: 'move_shore', reason: '夜里躲藏点在水里先游上岸到干地再垫高, 不在水里垫高被氧气保命反复打断' }
+  // 柱顶守卫区分(2026-12-18真机y132反复垫高): 已在高处(侧落差>=4或高于营地>=6)不再垫, 夜里需垫高才垫
+  if (st.alreadyHigh || (Array.isArray(st.drops) && pillarTopDecision(st.drops).pillar))
+    return { act: 'stay_high', reason: '四侧悬空真柱顶(与descend同一判定), 不再反复垫高, 原地躲藏等天亮受控下降' }
+  // 垫高后营地内轻活(DeepSeek二轮+业主晚上也干活): 血>12饥饿>9在营地内整理/烤肉, 不整夜挂机
+  if (st.sheltered && (st.hp == null || st.hp > 12) && (st.food == null || st.food > 9) &&
+      ((st.campDist != null && st.campDist <= 32) || st.burrowSheltered) && (st.hostileDist == null || st.hostileDist >= 10))
+    return { act: 'light_work', reason: '已庇护且血饥饿够, 整理/烤肉轻活, 不整夜发呆挂机' }
+  if (pads >= 3) return { act: 'pillar', height: 3, reason: '垫块够垫高3格防僵尸' }
+  return { act: 'collect_pads', need: 3 - pads, reason: `垫块只有${pads}不够垫高, 先就地挖土/圆石凑3再垫, 不站地面等僵尸` }
+}
+// hunt步行段避水(2026-12-20 06:44真机: 白天hunt步行段反复进水, 氧气0-18循环猎获零血磨到4.3;
+// 上岸只是兜底): 进段前沿段方向采样水面, 前方有水就停段换向不下水; 已在水里先上岸。
+// 饥饿紧急且血>14才允许趟浅水找食, 残血绝不下水。
+function huntWaterSegmentDecision (st = {}) {
+  if (st.inWater || st.headInWater) return { act: 'move_shore', stopSegment: true, reason: '已在水里先上岸干地, 不继续hunt步行段溺水循环' }
+  const d = st.waterAheadDist
+  if (d == null) return { act: 'walk', stopSegment: false, reason: '段前方无水面, 正常步行搜索' }
+  if ((st.food != null && st.food <= 6) && (st.hp == null || st.hp > 14))
+    return { act: 'walk', stopSegment: false, reason: `饥饿紧急血${Math.round(st.hp)}够, 允许趟水${Math.round(d)}格外水面找食` }
+  return { act: 'stop_segment', stopSegment: true, reason: `段前方${Math.round(d)}格有水面血${st.hp == null ? '?' : Math.round(st.hp)}, 停段标记已搜换方向, 不下水氧气循环磨血` }
+}
+// hunt回营熔断(2026-12-20 19:08-19:29真机: 搜索12/12到上限回营, 段前2格水面停段
+// interrupted=true, campFails只在非interrupted时计数永远到不了2, 无sleep紧循环
+// 11915行[hunt]堵保活disconnect.timeout连退4次): 回营以"离营距离真变近"验收,
+// 水面/远程怪停段、走不到、绕行横移都算无进展; 第1次无进展换方向绕行避水,
+// 连续3次无进展熔断本轮hunt交develop回营取食/换任务, 不原地刷循环。
+function huntReturnDetourTarget (pos = {}, camp = {}, side = 1) {
+  const dx = (camp.x || 0) - (pos.x || 0); const dz = (camp.z || 0) - (pos.z || 0)
+  const len = Math.hypot(dx, dz) || 1
+  // 斜绕: 横移16避水/障碍 + 朝营16, 纯横移只会离营更远(2026-12-21 04:18离营40->43->46熔断)
+  return { x: (pos.x || 0) + (-dz / len) * 16 * side + (dx / len) * 16,
+    z: (pos.z || 0) + (dx / len) * 16 * side + (dz / len) * 16 }
+}
+function huntReturnCampDecision (st = {}) {
+  const campDist = st.campDist == null ? 999 : st.campDist
+  // 首步必须拿出发距离当基线: best未记时旧版拿走完距离自比, 真走近也必判无进展
+  const seeds = [st.bestCampDist, st.startCampDist].filter(v => v != null)
+  const best = seeds.length ? Math.min(...seeds) : campDist
+  const streak = st.stuckStreak || 0
+  if (campDist <= 24) return { act: 'arrived', stuckStreak: 0, bestCampDist: campDist,
+    reason: `已到营地${Math.round(campDist)}格内, 交develop取箱找食` }
+  if (campDist < best - 4) return { act: 'continue', stuckStreak: 0, bestCampDist: campDist,
+    reason: `回营真进展离营${Math.round(best)}->${Math.round(campDist)}格, 继续回营取食` }
+  const next = streak + 1
+  if (next >= 3) return { act: 'circuit_break', stuckStreak: next, bestCampDist: Math.min(best, campDist),
+    reason: `回营连续${next}次无进展(水面停段/走不到, 离营仍${Math.round(campDist)}格), 熔断本轮hunt交develop回营取食/换方向, 不紧循环刷日志堵保活断线` }
+  return { act: 'detour', stuckStreak: next, bestCampDist: Math.min(best, campDist),
+    reason: `回营第${next}次无进展(离营${Math.round(campDist)}格未变近), 换方向绕行避水面再回营取食` }
+}
+// 熔炉前置(2026-12-21 00:17真机: 猎鸡后合熔炉连败3次材料不够/没工作台):
+// smelt前先验圆石8+工作台(台/附近台/木板4/原木1), 缺哪样先补哪样,
+// 补完仍缺不派smelt空转连败, 带冷却交develop换任务
+function furnacePrereqDecision (st = {}) {
+  const inv = st.inventory || {}
+  const cobble = inv.cobblestone || 0
+  const planks = Object.entries(inv).filter(([n]) => /_planks$/.test(n)).reduce((x, [, c]) => x + c, 0)
+  const logs = Object.entries(inv).filter(([n]) => /(_log|_wood|_stem|_hyphae)$/.test(n)).reduce((x, [, c]) => x + c, 0)
+  const hasPick = Object.keys(inv).some(n => /_pickaxe$/.test(n) && inv[n] > 0)
+  if ((inv.furnace || 0) > 0 || st.furnaceNear) return { action: 'smelt', ready: true, reason: '已有熔炉/附近有炉, 直接烤' }
+  if (cobble < 8) {
+    if (!hasPick && planks + logs * 4 < 3) return { action: 'collect_log', count: 2, ready: false, missing: 'wood',
+      reason: `没熔炉圆石${cobble}/8且没镐没木, 先砍原木做木镐再挖石合炉, 不派smelt连败` }
+    return { action: 'collect_stone', count: 8 - cobble, ready: false, missing: 'cobblestone',
+      reason: `没熔炉圆石${cobble}/8, 先挖${8 - cobble}圆石合熔炉再烤, 不派smelt连败` }
+  }
+  if (!(inv.crafting_table > 0) && !st.tableNear && planks < 4 && logs < 1)
+    return { action: 'collect_log', count: 1, ready: false, missing: 'table_wood',
+      reason: '圆石够合熔炉但没工作台也没木板/原木做台, 先砍1原木做台再合炉, 不派smelt连败' }
+  return { action: 'smelt', ready: true, reason: '圆石8+工作台前置齐, 合熔炉烤肉' }
+}
+// 回营熔断后迁营(业主2026-12-20拍板猎区旁立新床): 回营3次无进展且离营>64,
+// 白天不再反复回旧营/猎旧区, 强制迁营判定立新床(旧床备用), 夜里先躲天亮迁
+function campUnreachableRelocateDecision (st = {}) {
+  if (!st.campUnreachable) return { relocate: false, reason: '回营未熔断, 正常回营/三信号迁营' }
+  if (st.campDist == null || st.campDist <= 64) return { relocate: false, reason: '离营<=64, 回营熔断只冷却不迁营' }
+  if (st.isNight) return { relocate: false, reason: '夜里回营熔断先躲藏, 天亮迁营立新床' }
+  if (st.hostileDist != null && st.hostileDist < 8) return { relocate: false, reason: '怪贴脸先撤, 不原地迁营' }
+  return { relocate: true, reason: `回营熔断且离营${Math.round(st.campDist)}格>64, 白天猎区旁迁营立新床旧床备用, 不反复回旧营熔断` }
+}
+// 床口径统一(2026-12-21 00:28 sleep报没床审计却床仍在): 已知campBed按床本身距离走,
+// 不按营地中心距离/扫营地中心; 到床边扫不到实块才判记忆过期清记录, 远了如实报床远不报没床
+function knownBedSleepDecision (st = {}) {
+  if (!st.campBedKnown) return { act: 'no_known_bed', reason: '无已知营地床, 按附近床/背包床/凑羊毛处理' }
+  const d = st.bedDist == null ? 999 : st.bedDist
+  if (d <= 256) return { act: 'go_known_bed', reason: `已知营地床距${Math.round(d)}格<=256, 直奔床边验实块睡设重生, 不报没床` }
+  return { act: 'known_bed_far', reason: `已知营地床距${Math.round(d)}格>256太远夜里不跨图, 如实报床远就地躲藏/临时床, 不报没床` }
+}
+// 极残取箱食距离门(2026-12-21 00:45血4夜里取记忆箱熟羊肉跨怪区死亡110):
+// 箱食审计0但记忆旧箱有粮时不跨图送死, 夜里只取24格内/白天128格内, 远了先躲藏
+function lowHpChestFoodDecision (st = {}) {
+  const d = st.chestFoodDist == null ? (st.campDist == null ? 999 : st.campDist) : st.chestFoodDist
+  const limit = st.isNight ? 24 : 128
+  if (d <= limit) return { retrieve: true, limit, reason: `极残箱食距${Math.round(d)}格<=${limit}, 取箱食吃回血` }
+  return { retrieve: false, limit, reason: `极残箱食距${d >= 999 ? '未知' : Math.round(d) + '格'}>${limit}${st.isNight ? '夜里' : ''}不跨怪区取远箱送死, 先躲藏保命天亮近猎` }
+}
+// 柱顶判定(2026-12-18 13:47真机: 山坡一侧落差>=4被误判高柱, develop反复descend循环不发育):
+// 真柱顶四侧都悬空(min>=3); 山坡至少一侧有地面(min<3)不是柱, 正常发育寻路走
+function pillarTopDecision (drops = []) {
+  const ds = drops.filter(d => d != null)
+  if (ds.length < 4) return { pillar: false, reason: '侧落差数据不全不判柱顶' }
+  const min = Math.min(...ds)
+  return min >= 3
+    ? { pillar: true, min, reason: `四侧落差最小${min}格真柱顶, 受控下降` }
+    : { pillar: false, min, reason: `一侧落差只有${min}格是山坡不是柱, 正常发育不循环下降` }
+}
+// 挖洞庇护(业主建议): 不只垫高3层, 也可往下挖3层封顶地下挖矿。垫高失败3次换挖洞不原地重试
+function burrowShelterDecision (st = {}) {
+  if (st.hostileDist != null && st.hostileDist < 6) return { act: 'flee', reason: '怪贴脸先逃不站着挖洞' }
+  const ground = st.groundName || ''
+  if (/water|lava/.test(ground)) return { act: 'move', reason: '脚下水/岩浆不挖洞, 换安全地面' }
+  if (/^(sand|gravel|red_sand|suspicious_sand|suspicious_gravel)$/.test(ground)) return { act: 'move', reason: '脚下沙砾会塌不挖洞, 换安全地面' }
+  // 2026-12-21 02:25真机: 夜里血10垫高只放1/3格失败, 等满3次失败才挖洞=地面露天等60秒,
+  // 苦力怕摸到13格后flee卡水边脱困挖方块被炸死116。垫高失败1次立刻挖洞封顶, 不露天等。
+  if ((st.pillarFailStreak || 0) >= 1) return { act: 'burrow', depth: 3, reason: '垫高失败1次立刻挖洞庇护: 楼梯下挖3层封顶, 不地面露天等怪摸近' }
+  if (st.preferBurrow) return { act: 'burrow', depth: 3, reason: '挖洞庇护: 楼梯下挖3层封顶留火把地下挖石煤铁' }
+  return { act: 'pillar', height: 3, reason: '垫高优先, 失败1次立刻挖洞' }
+}
+// 紧急挖洞结果口径(2026-12-21 05:17真机: 下3层封顶被拒仍ok=true报庇护成功,
+// 监测等待时骷髅10格射进来, 再挖暴露血20->2): 紧急庇护没封顶=没庇护, 报失败交垫高/flee;
+// 非紧急地下发育未封顶仍算发育完成, 不误杀白天挖矿烧制。
+function burrowResultDecision (st = {}) {
+  if ((st.depth || 0) < 2) return { ok: false, reason: `挖洞只下${st.depth || 0}层未封顶, 不报庇护成功` }
+  if (st.emergency && !st.sealed) return { ok: false, reason: '紧急挖洞封顶未成, 洞口敞着怪能射进来, 不报庇护成功交垫高/逃跑' }
+  return { ok: true, reason: st.sealed ? '已封顶庇护成立' : '地下发育完成' }
+}
+// 已庇护判定(2026-12-21 06:04真机: 垫高失败挖洞封顶庇护成立报ok, 下一轮hide因
+// lastShelter标记10分钟内不重复垫高/挖洞, sheltered却重置false, 地洞里每60秒报
+// hide失败连败触发wander阶梯, 要把人从封顶地洞拽出去): 柱顶或封顶地洞(头顶2格实心)
+// 且庇护标记新鲜就近, 算已庇护原地等天亮报成功; 标记在但头顶敞开又不在柱顶=已掉下/出洞,
+// 不算庇护照常重新垫高挖洞, 不拿旧标记假装安全。
+function hideShelteredDecision (st = {}) {
+  if (st.belowSolid) return { sheltered: true, reason: '四侧悬空柱顶已庇护, 原地等天亮' }
+  const markFresh = st.markAgeMs != null && st.markAgeMs < 600000
+  const markNear = st.markDist != null && st.markDist < 12
+  if (markFresh && markNear && (st.headAboveSolid || st.sealedAbove))
+    return { sheltered: true, reason: '封顶地洞庇护标记新鲜就近(封顶在头顶2-4格), 已庇护不重复垫高挖洞, 洞里轻活等天亮' }
+  return { sheltered: false, reason: '未在柱顶/封顶地洞, 需垫高或挖洞庇护' }
+}
+// 重生夜里庇护(2026-12-20 05:27真机: 空背包重生没垫块, respawn_safe站着睡8秒重复报ok,
+// 僵尸走近打死死亡60->62): 没垫块不许露天站等, 先挖洞封顶; 已庇护才监测等待, 怪近立刻打断
+function respawnShelterDecision (st = {}) {
+  if (!st.isNight) return { act: 'monitored_wait', reason: '非夜里监测等待' }
+  if ((st.pads || 0) >= 3 && !st.alreadyPillared) return { act: 'pillar', reason: '有垫块垫高3格防僵尸' }
+  if (!st.alreadyPillared && !st.alreadyBurrowed) return { act: 'burrow', reason: '夜里没垫块不露天站等, 挖洞封顶庇护' }
+  return { act: 'monitored_wait', reason: '已垫高/挖洞, 监测等待天亮怪散' }
+}
+// 垫高放块阈值(DeepSeek复核): 0.55高延迟下身体位置滞后放块被拒, 重试降级楼梯垫高
+function pillarPlaceDecision (st = {}) {
+  const attempt = st.attempt || 0
+  if (attempt >= 2 || (st.latencyMs != null && st.latencyMs > 300)) return { mode: 'stairs', threshold: 0.35, reason: '高延迟/重试降级楼梯垫高, 阈值0.35不硬等0.55' }
+  return { mode: 'pillar', threshold: 0.55, reason: '正常垫高阈值0.55' }
+}
+// 反射入口5秒冷却豁免(13:45躲骷髅3秒后僵尸贴脸被冷却吞, 4连击打死):
+// 躲远程怪≠近战安全, 掉血/贴脸/未知/玩家重打无视冷却, 冷却只拦同类预警重复
+function reflexCooldownDecision (st = {}) {
+  if ((st.sinceMs == null ? 99999 : st.sinceMs) >= 5000) return { blocked: false, reason: '冷却已过' }
+  if ((st.hpDrop || 0) >= 2) return { blocked: false, reason: `4秒掉血${st.hpDrop}无视反射冷却` }
+  if (st.hostileDist != null && st.hostileDist < 3) return { blocked: false, reason: `贴脸怪${st.hostileDist.toFixed ? st.hostileDist.toFixed(1) : st.hostileDist}格无视反射冷却` }
+  if (st.unknownHit || st.playerHit) return { blocked: false, reason: '未知/玩家重打无视反射冷却' }
+  return { blocked: true, reason: '5秒冷却内同类预警不重复触发' }
+}
+// 重生前旧伤害不触发反射(2026-12-21 02:27真机: 苦力怕炸死伤害9.7记在lastAttacker,
+// 重生满血无怪, 4秒窗内反射两次打断respawn_safe报零进展): 伤害时刻必须在最近死亡之后才算新伤害。
+function reflexHitFreshDecision (st = {}) {
+  if (st.hitAt == null) return { fresh: false, reason: '无伤害记录' }
+  if (st.lastDeathAt && st.hitAt <= st.lastDeathAt) return { fresh: false, reason: '伤害在重生前, 旧账不打断重生保命' }
+  if ((st.now || 0) - st.hitAt >= 4000) return { fresh: false, reason: '伤害已过4秒窗' }
+  return { fresh: true, reason: '新伤害4秒窗内反射保命' }
+}
 // 地下逃生不被反射打断: flee在洞里寻路穿墙必失败, 还重置escape; 血>8让escape继续上挖就是保命
 function reflexInterruptDecision (st = {}) {
   if (st.inLava) return { interrupt: true, reason: '岩浆必须反射' }
@@ -1566,7 +3048,51 @@ function reflexInterruptDecision (st = {}) {
       (st.hostileDist == null || st.hostileDist >= 6) && (st.hpDrop || 0) < 5) {
     return { interrupt: false, reason: '回营地/睡觉进行中且怪未贴脸血够, 回营地本身就是保命, 不打断改逃跑远离营地' }
   }
+  if (st.currentName === 'develop' && ['respawn_safe','hide'].includes(st.currentPlanAction)) {
+    const arb = safetyArbiterDecision({ hp: st.hp, meleeDist: st.hostileDist, creeperDist: st.creeperDist, rangedDist: st.rangedDist, rangedNear: st.rangedDist != null && st.rangedDist <= 24, inLava: st.inLava, currentAction: st.currentPlanAction })
+    if (!arb.preempt || arb.act == null) return { interrupt: false, reason: '保命仲裁: ' + arb.reason }
+    if (st.hostileDist != null && st.hostileDist >= 4 && !(st.creeperDist != null && st.creeperDist < 7) && !st.unknownHit && !st.playerHit)
+      return { interrupt: false, reason: '庇护进行中怪未贴脸, 先封顶/垫完不被flee抢占' }
+  }
   return { interrupt: true, reason: '正常保命反射' }
+}
+// 庇护进行中不被flee抢占(2026-12-21 02:40-02:44真机连死3次116->119: respawn_safe/hide挖洞垫高
+// 刚开始就被flee反射+主线flee双路打断, 挖洞只下0-1层未封顶反复重启, 僵尸摸到贴脸连打血15->4;
+// 垫高3/3成功后flee又把人从柱顶拽下来)。怪未贴脸(>=4格)且苦力怕未进7格时, 把洞封顶/柱垫完
+// 本身就是保命; 贴脸/苦力怕/未知/玩家重打仍立刻逃。
+function shelterFleeGateDecision (st = {}) {
+  if (st.currentName !== 'develop' || !['respawn_safe', 'hide'].includes(st.currentPlanAction)) {
+    return { block: false, reason: '非庇护计划, flee正常抢占' }
+  }
+  if (st.inLava || st.unknownHit || st.playerHit) return { block: false, reason: '岩浆/未知/玩家重打, 立刻逃不庇护' }
+  if (st.creeperDist != null && st.creeperDist < 7) return { block: false, reason: `苦力怕${st.creeperDist.toFixed ? st.creeperDist.toFixed(1) : st.creeperDist}格<7, 先退引爆距离不站着挖洞` }
+  if (st.hostileDist != null && st.hostileDist < 4) return { block: false, reason: `怪贴脸${st.hostileDist.toFixed ? st.hostileDist.toFixed(1) : st.hostileDist}格<4, 挖洞来不及先逃` }
+  return { block: true, reason: '庇护挖洞/垫高进行中且怪未贴脸, flee抢占只会让洞永远封不了顶, 先把庇护做完' }
+}
+// hunt零收获记账(2026-12-21 03:08真机: 打猎2只生羊肉2+生牛肉1, 只因熔炉差1圆石熟食0,
+// detail含"熟食0/4"被旧正则误记零收获第21轮, 计数与事实相反还驱动换区/挖石误判):
+// 猎到猎物=这片有猎物, 清零; 只有真打猎0只才记一轮。
+function huntZeroIncrementDecision (detail = '') {
+  const d = String(detail || '')
+  const m = d.match(/打猎(\d+)只/)
+  const kills = m ? Number(m[1]) : null
+  if (kills != null && kills > 0) return { increment: false, clear: true, kills, reason: `打猎${kills}只已有收获, 熟食未烤成是熔炉前置问题不记零收获` }
+  if (/未实际搜猎|未搜猎/.test(d)) return { increment: false, clear: false, kills, reason: '拴绳/段数上限秒停未实际搜猎, 不是这片没猎物证据不记零收获(2026-12-21 15:38真机有羊huntZero2->49)' }
+  if (/残血撤退|被新技能打断|被打断|远程怪撤退|进猎区前扫到远程怪/.test(d)) return { increment: false, clear: false, kills, reason: '撤退/打断不算零收获证据' }
+  if (kills === 0) return { increment: true, clear: false, kills, reason: '真打猎0只记零收获一轮' }
+  return { increment: false, clear: false, kills, reason: '无零收获证据不记账' }
+}
+// 露头矿劫持门禁(2026-12-21 03:09真机: 生羊肉2待烤、圆石7/8、木板1做不了工作台,
+// 计划砍树补木板被露头煤劫持, 悬崖边绕煤卡住摔血18->14还被骷髅28格射):
+// 煤/铜是低价值储备, 有生肉没熟食时不许抢食物链计划; 铁以上仍可优先。
+function orePreemptDecision (st = {}) {
+  const ore = String(st.ore || '')
+  const lowValue = /coal_ore|copper_ore/.test(ore)
+  if (lowValue && (st.rawFood || 0) > 0 && (st.cooked || 0) === 0) {
+    return { preempt: false, reason: `生肉${st.rawFood}待烤熟食0, ${ore}低价值储备不劫持补木板/合熔炉食物链` }
+  }
+  if (lowValue && st.hp != null && st.hp < 16) return { preempt: false, reason: `血${Math.round(st.hp)}<16, ${ore}不值得悬崖边绕挖掉血` }
+  return { preempt: true, reason: '露头矿可优先挖' }
 }
 // ---------- 氧气管理纯逻辑(2026-12-17 用户要求: 剩1/3上浮, 水下作业不频繁打断) ----------
 // mineflayer bot.oxygenLevel = round(air_supply/15), air_supply 满值300ticks => 刻度0~20(气泡数)。
@@ -1670,9 +3196,9 @@ function mainlineProgress (st = {}) {
     { id: 'wood_pick', name: '木镐', ok: tier('pickaxe') >= 1, accept: `镐等级${tier('pickaxe')}` },
     { id: 'stone_kit', name: '石套', ok: tier('pickaxe') >= 2 && tier('sword') >= 2 && tier('axe') >= 2 && tier('shovel') >= 2,
       accept: `石镐${tier('pickaxe') >= 2 ? 1 : 0}石剑${tier('sword') >= 2 ? 1 : 0}石斧${tier('axe') >= 2 ? 1 : 0}石锹${tier('shovel') >= 2 ? 1 : 0}` },
-    { id: 'food16', name: '食物16', ok: cooked >= 16, accept: `熟食${cooked}/16` },
+    { id: 'food_carry', name: '常备熟食', ok: cooked >= 2, accept: `常备熟食${cooked}/2` },
     { id: 'camp', name: '营地', ok: !!st.hasCamp, accept: st.hasCamp ? '营地已建成标记' : '营地未建成' },
-    { id: 'chest32', name: '储备箱32', ok: (st.chestFood || 0) >= 32, accept: `食物箱${st.chestFood || 0}/32` },
+    { id: 'chest_food', name: '床边存粮', ok: (st.chestFood || 0) >= 2, accept: `床边箱粮${st.chestFood || 0}` },
     { id: 'iron', name: '铁套', ok: tier('pickaxe') >= 3 && tier('sword') >= 3, accept: `铁镐${tier('pickaxe') >= 3 ? 1 : 0}铁剑${tier('sword') >= 3 ? 1 : 0}铁锭${inv.iron_ingot || 0}` },
     { id: 'diamond', name: '钻石', ok: tier('pickaxe') >= 4, accept: `钻石${inv.diamond || 0}钻镐${tier('pickaxe') >= 4 ? 1 : 0}` }
   ]
@@ -1681,44 +3207,44 @@ function mainlineProgress (st = {}) {
     currentName: cur === -1 ? '主线完成持续发育' : steps[cur].name,
     text: steps.map((s, i) => `${i + 1}${s.name}${s.ok ? '✓' : i === cur ? '←当前(' + s.accept + ')' : ''}`).join(' ') }
 }
-// 评分闭环(2026-12-17用户: 评分标准+半小时没进步反思): 只认背包/箱子/营地床实数, 不认自评。
-// 石套30(镐10剑8斧6锹6) + 烤肉储备30(熟食16占25, 生肉流水线最多5防假分) +
-// 食物箱20(32满分) + 营地床10(营地5+实床5) + 生存状态10(血5+饥饿5)。
-// 分数涨=真进步; 30分钟不涨触发反思, 纠正动作指向最低分项, 不靠模型聪明。
+// 第一阶段评分(业主2026-12-20定): 全部完成=100分, 四项实数计分只认背包/箱子实数不认自评。
+// 铁甲全套30(头盔/胸甲/护腿/靴子各7.5, 钻石/下界合金算达标) +
+// 铁工具全套30(镐/剑/斧/锹/锄各5 + 盾5) + 食物储备25(身上熟食+床边箱粮共32满分, 生肉不计防假分) +
+// 垫脚方块15(泥土/圆石/石头等64个满分)。分数涨=真进步; 30分钟不涨触发反思。
+const SCAFFOLD_RE = /^(dirt|coarse_dirt|cobblestone|stone|grass_block|deepslate|cobbled_deepslate|netherrack|granite|diorite|andesite|tuff|sand|red_sand|gravel)$/
+function scaffoldCountOf (inv = {}) { return countOf(inv, SCAFFOLD_RE) }
 function progressScore (st = {}) {
   const inv = st.inventory || {}
   const has = n => (inv[n] || 0) > 0
   const tier = n => has('diamond_' + n) || has('netherite_' + n) ? 4 : has('iron_' + n) ? 3 : has('stone_' + n) ? 2 : has('wooden_' + n) ? 1 : 0
+  const armorTier = p => has('diamond_' + p) || has('netherite_' + p) ? 4 : has('iron_' + p) ? 3 : 0
   const cooked = st.cooked != null ? st.cooked : cookedFoodCount(inv)
   const raw = st.raw != null ? st.raw : countOf(inv, RAW_MEAT_RE)
   const chestFood = st.chestFood || 0
-  const hp = st.hp == null ? 20 : st.hp
-  const food = st.food == null ? 20 : st.food
+  const foodReserve = cooked + chestFood
+  const scaffold = st.scaffold != null ? st.scaffold : scaffoldCountOf(inv)
+  const armorPieces = ['helmet', 'chestplate', 'leggings', 'boots']
+  const toolPieces = ['pickaxe', 'sword', 'axe', 'shovel', 'hoe']
   const parts = {
-    stoneKit: (tier('pickaxe') >= 2 ? 10 : 0) + (tier('sword') >= 2 ? 8 : 0) +
-      (tier('axe') >= 2 ? 6 : 0) + (tier('shovel') >= 2 ? 6 : 0),
-    roastReserve: Math.min(16, cooked) / 16 * 25 + Math.min(8, raw) / 8 * 5,
-    chestReserve: Math.min(32, chestFood) / 32 * 20,
-    campBed: (st.hasCamp ? 5 : 0) + (st.campBed ? 5 : 0),
-    survival: Math.max(0, Math.min(20, hp)) / 20 * 5 + Math.max(0, Math.min(20, food)) / 20 * 5
+    ironArmor: armorPieces.filter(p => armorTier(p) >= 3).length * 7.5,
+    ironTools: toolPieces.filter(p => tier(p) >= 3).length * 5 + (has('shield') ? 5 : 0),
+    foodReserve: Math.min(32, foodReserve) / 32 * 25,
+    scaffold: Math.min(64, scaffold) / 64 * 15
   }
   const score = Math.round(Object.values(parts).reduce((a, b) => a + b, 0) * 10) / 10
   const missing = []
-  if (tier('pickaxe') < 2) missing.push('石镐')
-  if (tier('sword') < 2) missing.push('石剑')
-  if (tier('axe') < 2) missing.push('石斧')
-  if (tier('shovel') < 2) missing.push('石锹')
-  let correction = '主线推进中, 继续当前步验收'
-  if (hp <= 8) correction = '残血先撤安全处吃熟食回血, 不作业不打猎'
-  else if (food <= 6 && cooked === 0) correction = '饥饿紧急先近处找食/回营地取箱, 不远征'
-  else if (missing.includes('石镐') || missing.includes('石剑')) correction = `先挖圆石合成${missing.join('/')}, 合成到账才算分`
-  else if (cooked < 16 && food <= 12) correction = '石核心件齐但熟食0且饥饿低, 先步行近猎/采植物/回营地, 石斧石锹后补'
-  else if (missing.length) correction = `先挖圆石合成${missing.join('/')}, 合成到账才算分`
-  else if (cooked < 16) correction = raw >= 6 ? `生肉${raw}块立刻批量烤, 熟食到账才涨分` : '石套齐后扩圈找猎区打猎, 攒生肉批量烤到熟食16'
-  else if (!st.hasCamp || !st.campBed) correction = '回营地补围墙火把分类箱, 凑羊毛做床真睡设重生点'
-  else if (chestFood < 32) correction = '继续烤肉存食物箱到32, 存箱实数验收'
-  return { score, parts, cooked, raw, chestFood, missing, correction,
-    text: `总分${score}/100 石套${parts.stoneKit}/30 烤肉${Math.round(parts.roastReserve * 10) / 10}/30(熟食${cooked}/16生肉${raw}) 食物箱${Math.round(parts.chestReserve * 10) / 10}/20(${chestFood}/32) 营地床${parts.campBed}/10 生存${Math.round(parts.survival * 10) / 10}/10 纠正:${correction}` }
+  const armorZh = { helmet: '铁头盔', chestplate: '铁胸甲', leggings: '铁护腿', boots: '铁靴子' }
+  const toolZh = { pickaxe: '铁镐', sword: '铁剑', axe: '铁斧', shovel: '铁锹', hoe: '铁锄' }
+  for (const p of armorPieces) if (armorTier(p) < 3) missing.push(armorZh[p])
+  for (const p of toolPieces) if (tier(p) < 3) missing.push(toolZh[p])
+  if (!has('shield')) missing.push('盾')
+  if (foodReserve < 32) missing.push(`食物储备${foodReserve}/32`)
+  if (scaffold < 64) missing.push(`垫脚方块${scaffold}/64`)
+  const correction = '评分只记录不指挥顺序, 按处境发育'
+  const r1 = n => Math.round(n * 10) / 10
+  return { score, parts, cooked, raw, chestFood, foodReserve, scaffold, missing, correction,
+    stage1Done: score >= 100,
+    text: `总分${score}/100 第一阶段 铁甲${r1(parts.ironArmor)}/30(${armorPieces.filter(p => armorTier(p) >= 3).length}/4件) 铁工具${r1(parts.ironTools)}/30(${toolPieces.filter(p => tier(p) >= 3).length}/5件+盾${has('shield') ? 1 : 0}/1) 食物储备${r1(parts.foodReserve)}/25(熟食${cooked}+箱粮${chestFood}=${foodReserve}/32) 垫脚${r1(parts.scaffold)}/15(${scaffold}/64)${missing.length ? ' 缺:' + missing.join(',') : ' 第一阶段全部完成'} 纠正:${correction}` }
 }
 
 // 整树效率(2026-12-17 23:00真机: 空手砍深色橡树2x2粗干, 多柱各扫一遍整树, 3分钟还没进石套):
@@ -1742,6 +3268,47 @@ function axeBootstrapDecision (inv = {}) {
   if (logs >= 3) return { craft: true, logs, reason: `原木${logs}够先合木斧再砍全, 不空手磨巨树` }
   return { craft: false, logs, reason: `原木${logs}<3先砍够再合木斧` }
 }
+function wholeTreeDecision ({ want = 4, got = 0, totalLogs = 0, hp = 20 } = {}) {
+  // 砍树砍全是业主硬要求(2026-12-21隔离亲眼见砍2根就走留悬空树干):
+  // 小额补料砍够也不跳过整树清扫, 巨树靠先合木斧提速; 只有极残(hp<=6)保命才停。
+  if (hp <= 6)
+    return { whole: false, reason: `血${Math.round(hp)}极残保命, 暂停整树清扫先撤退回血` }
+  return { whole: true, reason: `砍树砍全不留悬空(要${want}已砍${got}总数${totalLogs})` }
+}
+// 整树连通扫描: 从已砍点出发26邻域连通原木全抓(树枝斜伸2-3格/底段在已砍点下方/高树顶
+// 都不漏), 旧扫描只查主干柱±1格且从已砍最低点往上, 树枝和底段必漏。isLog(x,y,z)->bool
+function treeConnectedLogs (seeds = [], isLog = () => false) {
+  if (!seeds.length) return []
+  const minY = Math.min(...seeds.map(s => s.y))
+  const seen = new Set(); const out = []; const queue = []
+  const inBounds = (x, y, z) => y >= minY - 4 && y <= minY + 32 &&
+    seeds.some(s => Math.abs(x - s.x) <= 5 && Math.abs(z - s.z) <= 5)
+  // 种子只认已砍点26邻域的原木, 再连通扩散; 整柱扫描会把断开的邻树/悬空段误抓
+  for (const s of seeds) for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+    const x = s.x + dx, y = s.y + dy, z = s.z + dz, k = `${x},${y},${z}`
+    if (!seen.has(k) && inBounds(x, y, z) && isLog(x, y, z)) { seen.add(k); queue.push({ x, y, z }) }
+  }
+  while (queue.length) {
+    const c = queue.shift(); out.push(c)
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      if (!dx && !dy && !dz) continue
+      const x = c.x + dx, y = c.y + dy, z = c.z + dz, k = `${x},${y},${z}`
+      if (seen.has(k) || !inBounds(x, y, z) || !isLog(x, y, z)) continue
+      seen.add(k); queue.push({ x, y, z })
+    }
+  }
+  return out.sort((a, b) => a.y - b.y)
+}
+// 窄沟/坑脱困: 两面以上2格高墙=横挖只挖出凹槽出不去(2026-12-21业主视频窄沟原地跳撞墙),
+// 必须垫柱升过墙高再走; 没垫块先挖墙面天然块凑垫块。wallHeights=四方向墙高数组
+function trenchEscapeDecision ({ wallHeights = [], scaffold = 0 } = {}) {
+  const walls = wallHeights.filter(h => h >= 2)
+  if (walls.length < 2) return { act: 'none', reason: `2格高墙${walls.length}面, 不是窄沟坑, 走常规脱困` }
+  const height = Math.min(Math.max(...walls), 6)
+  if (scaffold >= height) return { act: 'pillar', height, reason: `窄沟${walls.length}面墙高${height}, 垫柱${height}格升过墙再走, 不横挖凹槽不原地跳` }
+  return { act: 'dig_then_pillar', height, need: height - scaffold,
+    reason: `窄沟${walls.length}面墙高${height}垫块${scaffold}不够, 先挖墙面天然块凑${height - scaffold}个再垫柱` }
+}
 function progressAuditDecision (prev = {}, current = {}, now = Date.now()) {
   const score = current.score || 0
   if (!prev || prev.baselineAt == null) {
@@ -1762,7 +3329,9 @@ function progressAuditDecision (prev = {}, current = {}, now = Date.now()) {
 // 重生保命硬规则(2026-12-17僵尸连杀重生点): 知识喂模型管不了tick级生死, 必须本地硬执行。
 // 同区域5分钟死>=2次=重生点/营地不安全: 夜里禁回营地取箱/睡觉/砍树/捡掉落, 先远离危险点躲到天亮或怪散。
 function deathStreakUpdate (prev, pos, now = Date.now()) {
-  const near = prev && prev.x != null && pos && Math.hypot(prev.x - pos.x, prev.z - pos.z) <= 32
+  // 半径64(2026-12-21 06:15-06:28真机连死10次140->150: 逃着死死亡点散布>32格,
+  // 连死计数每轮重置为1, campUnsafe永不触发, 重生后反复回箱/砍树撞怪群)
+  const near = prev && prev.x != null && pos && Math.hypot(prev.x - pos.x, prev.z - pos.z) <= 64
   const count = (prev && near && now - (prev.lastAt || 0) < 300000) ? (prev.count || 1) + 1 : 1
   return { count, lastAt: now, x: pos ? Math.round(pos.x) : null, z: pos ? Math.round(pos.z) : null,
     campUnsafeUntil: count >= 2 ? now + 600000 : (prev && prev.campUnsafeUntil) || 0 }
@@ -1770,10 +3339,26 @@ function deathStreakUpdate (prev, pos, now = Date.now()) {
 function respawnSafetyDecision (st = {}) {
   const now = st.now || Date.now()
   const unsafe = !!(st.campUnsafeUntil && now < st.campUnsafeUntil)
+  // 刚重生血<15/怪贴脸: 不等连死判定, 先远离路上做木剑(DeepSeek 2026-12-19)
+  const esc = respawnEscapeDecision({ ...st, campUnsafe: unsafe })
+  // 白天无怪不锁(2026-12-21 03:45真机: 重生后被蜘蛛打到血3, justRespawned三分钟窗内
+  // 白天怪0仍反复respawn_safe原地监测等待报ok零进展, 饥饿15->12没砍树没合剑没找食;
+  // 执行层白天只会monitored_wait, 与"疾跑远离路上做木剑"文案相反)。白天怪不在16格内
+  // 交lowHpNoFood砍2原木合木剑近猎; 夜里/怪近仍先保命远离躲藏。
+  const hostileClose = st.hostileNear || (st.hostileDist != null && st.hostileDist < 16)
+  if (st.justRespawned && esc.act === 'flee_then_sword' && (st.isNight || hostileClose)) return { act: 'respawn_safe', unsafe: true, escape: esc.act, reason: esc.reason }
+  // 刚重生空手怪在16格内(2026-12-21 06:15真机: 满血怪11.4格esc=sword_then_flee未被上面
+  // 接住, 计划立刻retrieve_material回箱撞怪群, flee报安全->回箱->反射flee循环连死):
+  // 白天也先远离怪区, 不回箱不原地砍树; 怪散到16格外再砍树合木剑
+  if (st.justRespawned && st.hasWeapon === false && hostileClose) return { act: 'respawn_safe', unsafe: true, escape: 'unarmed_hostile_close', reason: '刚重生空手怪在16格内, 先远离怪区不回箱不原地砍树' }
+  // 夜里刚重生空手不原地砍树(2026-12-20 02:41-02:44真机: 床边重生collect_log连死3次,
+  // 死亡点相距>32连死判定被重置、怪未贴脸时旧规则放行): 先地洞/垫高躲到天亮或怪散
+  if (st.justRespawned && st.isNight && !st.hasWeapon) return { act: 'respawn_safe', unsafe: true, escape: 'night_no_weapon', reason: '夜里刚重生没武器, 先地洞封顶/垫高躲藏不原地砍树被怪围死' }
   if (!unsafe) return { act: 'none', unsafe: false, reason: '重生点未判定不安全' }
   if (st.hostileNear) return { act: 'respawn_safe', unsafe: true, reason: `重生点不安全(连死${st.deathStreak || 2}次)且怪在附近, 立刻远离危险点不取箱不睡觉不砍树` }
   if (st.isNight) return { act: 'respawn_safe', unsafe: true, reason: `重生点不安全(连死${st.deathStreak || 2}次)夜里禁回营地, 躲到天亮或怪散再发育` }
-  return { act: 'none', unsafe: true, reason: '重生点不安全但已天亮无怪, 可谨慎发育先做武器火把围墙照明' }
+  // 白天无怪不锁 respawn_safe: 21:02真机连死3次后白天原地sleep循环报ok零进展, 正常玩家天亮无怪立刻砍树做木剑换区
+  return { act: 'none', unsafe: true, reason: '重生点不安全但已天亮无怪, 立刻砍树做武器换区发育不原地等' }
 }
 // 睡觉验收分开(2026-12-18业主纠正: 服务器有时有玩家, 不一定能跳夜):
 // 重生点设上 != 真跳夜 != 夜里安全。跳夜不能当保命前提: 有玩家在线未全员睡,
@@ -1787,7 +3372,81 @@ function sleepWaitDecision (st = {}) {
     reason: st.othersOnline ? '有玩家在线未全员睡觉, 60秒未跳夜起床回庇护所夜班, 不把跳夜当保命前提' : '180秒未跳夜起床夜班' }
   return { done: false, skipped: false, timeoutMs, reason: '等待跳夜中' }
 }
-function developPlan (st = {}) {
+// 卡床自救: 天亮/试睡超时/技能已不在睡觉却仍isSleeping, 强制wake离开床
+function bedWakeDecision (st = {}) {
+  if (!st.isSleeping) return { wake: false, reason: '没在睡觉' }
+  const tod = st.timeOfDay
+  const daytime = tod != null && (tod < 12500 || tod >= 23500)
+  const timeoutMs = st.othersOnline ? 70000 : 190000
+  if (daytime) return { wake: true, reason: '天亮强制起床离开床' }
+  if ((st.elapsedMs || 0) >= timeoutMs) return { wake: true, reason: `试睡${Math.round(timeoutMs / 1000)}秒超时强制起床` }
+  if (st.currentSkill && !['sleep', 'develop', 'camp', 'go_home'].includes(st.currentSkill) && (st.elapsedMs || 0) >= 10000) {
+    return { wake: true, reason: `当前技能${st.currentSkill}不是睡觉却卡床, 强制起床` }
+  }
+  return { wake: false, reason: '正常试睡等待跳夜' }
+}
+// 卡住求助事实门禁: 前方空气/天然地形不许说建筑开门; 四周真被门/人造墙围住才说
+function blockedChatDecision (st = {}) {
+  const names = (st.surrounding || []).filter(Boolean)
+  const door = names.some(n => /(_door|_trapdoor|_fence_gate)$/.test(n))
+  const manMade = names.filter(n => isManMadeBlock(n)).length
+  const enclosed = (st.blockedDirs || 0) >= 4 && (st.diggableDirs || 0) === 0
+  if (!enclosed) return { say: false, reason: '没真卡死/还有可挖或可走方向, 不乱喊开门' }
+  if (!door && manMade < 3) return { say: false, reason: '前方不是门/建筑, 不说开门' }
+  return { say: true, reason: door ? '真被门/建筑围住' : '真被建筑墙围住' }
+}
+// developPlan早期阶段表(表化增量第一步): 紧急食物最高优先, 顺序即优先级不可重排
+const DEVELOP_EARLY_STAGES = [
+  { stage: 'emergency_eat', when: c => c.food <= 6 && (c.foodItems || c.emergencyFood),
+    act: c => ({ action: 'eat', stage: c.stage, reason: `饥饿${c.food}紧急, 立刻吃任何食物(${c.foodItems ? '含生肉应急' : '腐肉应急'})保命` }) },
+  // 夜里饥饿3-6没食物没猎物在手边: 先垫高3格庇护保命天亮再找食, 不夜猎送死(09:35真机);
+  // 饥饿<=2离天亮还远再hide必饿到掉血(2026-12-21 12:08真机饥饿4->0血20->5停机),
+  // 落到下面emergency_hunt夜猎搏一把; 天亮临近(tod>=21500)仍躲完最后一段
+  { stage: 'night_starve_hide', when: c => c.food <= 6 && (c.food >= 3 || (c.timeOfDay != null && c.timeOfDay >= 21500)) && !c.foodItems && !c.emergencyFood && c.isNight && !c.preyNear,
+    act: c => ({ action: 'hide', stage: c.stage, reason: `夜里饥饿${c.food}没食物没猎物在手边, 先垫高3格庇护保命, 天亮再找食, 不夜猎被怪打死清零` }) },
+  // 骷髅守猎场: 紧急hunt必被零容忍撤退, 先换场(14:42真机血8饥饿6零收获9轮来回跳)
+  // 2026-12-21 03:54-04:10真机: hp<=4单独触发时24格怪0, flee执行层原地站稳报ok,
+  // develop4秒一轮死循环16分钟血饥饿不变。守猎场flee只认真远程怪在24格内;
+  // 残血无怪交lowHpNoFood/近猎找食, 怪贴脸由保命反射与残血flee规则处理。
+  { stage: 'ranged_guard_flee', when: c => !c.foodItems && !c.preyNear && c.ranged24 &&
+      ((c.food <= 9 && (c.huntZeroStreak || 0) >= 2 && c.hp <= 12) ||
+       (c.food <= 12 && (c.huntZeroStreak || 0) >= 3 && c.hp <= 16 && !c.isNight)), // 04:44血14.5饥饿9零收获4守猎区打转: 白天放宽到血<=16先撤换区
+    act: c => ({ action: 'flee', stage: c.stage, reason: `远程怪24格内守猎场且hunt零收获${c.huntZeroStreak}轮, 先撤换区域采食, 不原地hunt-camp来回跳耗粮` }) },
+  { stage: 'emergency_hunt', when: c => c.food <= 6 && !c.foodItems && !c.emergencyFood,
+    act: c => ({ action: 'hunt', stage: c.stage, reason: `饥饿${c.food}紧急没食物, 立刻打猎采食(附近有羊先打羊), 中断一切` }) }
+]
+// 冲突静态检查: 枚举早期阶段条件组合, 同状态多命中只许表序第一命中(优先级), 无命中且饥饿<=6为空转点
+function developEarlyStageCheck () {
+  const issues = []
+  for (const food of [5, 10]) for (const foodItems of [0, 1]) for (const emergencyFood of [0, 1])
+    for (const isNight of [false, true]) for (const preyNear of [false, true]) {
+      const ctx = { food, foodItems, emergencyFood, isNight, preyNear, stage: 'wood' }
+      const hits = DEVELOP_EARLY_STAGES.filter(r => r.when(ctx))
+      if (food <= 6 && !hits.length) issues.push(`饥饿${food}无命中空转`)
+      if (hits.length > 1 && !['emergency_eat', 'night_starve_hide'].includes(hits[0].stage)) issues.push(`多命中顺序异常:${hits.map(h => h.stage).join(',')}`) // 多命中按表序取第一即优先级, 夜里hide压过hunt是设计
+    }
+  return { ok: !issues.length, issues, stages: DEVELOP_EARLY_STAGES.map(r => r.stage) }
+}
+// 取箱失败冷却须记多物品(2026-12-21 12:31真机: birch_log/dark_oak_log交替取箱失败,
+// 单槽retrieveFail被后一个顶掉, 前一个立刻解冻来回翻派3分钟零到账): 失败按物品各记5分钟,
+// 成功只清该物品; 兼容旧单槽{item,at}与数组格式
+function retrieveFailActive (rf, name, now) {
+  if (!rf || !name) return false
+  const t = now || Date.now()
+  if (Array.isArray(rf)) return rf.some(x => x && x.item === name && t - x.at < 300000)
+  if (rf.items) return rf.items[name] != null && t - rf.items[name] < 300000
+  return rf.item === name && t - rf.at < 300000
+}
+function retrieveFailRecord (rf, item, ok, now) {
+  const t = now || Date.now()
+  const items = {}
+  if (rf && rf.items) for (const [n, at] of Object.entries(rf.items)) if (t - at < 300000) items[n] = at
+  else if (Array.isArray(rf)) for (const x of rf) if (x && x.item && t - x.at < 300000) items[x.item] = x.at
+  else if (rf && rf.item && t - rf.at < 300000) items[rf.item] = rf.at
+  if (item) { if (ok) delete items[item]; else items[item] = t }
+  return { items }
+}
+function developPlanRaw (st = {}) {
   const inv = st.inventory || {}
   const hp = st.hp == null ? 20 : st.hp
   const food = st.food == null ? 20 : st.food
@@ -1799,10 +3458,10 @@ function developPlan (st = {}) {
   const fightMinHp = th.fightMinHp == null ? 16 : th.fightMinHp
   const foodItems = countOf(inv, /^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|beef|porkchop|chicken|mutton|rabbit|cod|salmon|potato|cookie|pumpkin_pie)/)
   const emergencyFood = countOf(inv, /^rotten_flesh$/) // 腐肉应急: 饿极没别的才吃, 不算储备
-  // 现在真能吃的: 非生肉食物, 或熟食超出储备16, 或紧急(饥饿<=6/血<=8)可动储备吃生肉
+  // 现在真能吃的: 非生肉食物, 或常备熟食到吃时机(eatCookedDecision与执行层同口径), 或紧急吃生肉
   // 只有1块生牛肉时计划eat会反复失败空转(单人训练实测), 这种情况应打猎/烤肉不是eat
   const edibleNow = countOf(inv, /^(bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|potato|cookie|pumpkin_pie)/) +
-    (cookedFoodCount(inv) > 16 || food <= 6 || hp <= fleeHp ? cookedFoodCount(inv) : 0) +
+    (eatCookedDecision({ hp, food, cooked: cookedFoodCount(inv) }).eat ? cookedFoodCount(inv) : 0) +
     (food <= 6 || hp <= 8 ? countOf(inv, RAW_MEAT_RE) : 0) + (food <= 6 || (hp <= 12 && cookedFoodCount(inv) === 0) ? emergencyFood : 0) // 残血熟食0腐肉应急顶饥饿回血(07:04血8.1饥饿9腐肉4不吃)
   // 箱子里已收集的材料先取用转成品, 不重复收集躺箱子不用(2026-12-17用户: 收集了根本不会用)
   const chestItems = st.chestItems || {}
@@ -1810,8 +3469,7 @@ function developPlan (st = {}) {
   const chestFind = re => chestNear
     ? Object.entries(chestItems)
         // 取箱刚失败(够不着/记忆过期)5分钟内不重复派同一物品, 先本地收集/主线推进防卡死
-        .filter(([n, c]) => c > 0 && re.test(n) &&
-          !(st.retrieveFail && st.retrieveFail.item === n && (st.now || Date.now()) - st.retrieveFail.at < 300000))
+        .filter(([n, c]) => c > 0 && re.test(n) && !retrieveFailActive(st.retrieveFail, n, st.now))
         .sort((a, b) => b[1] - a[1])[0] : null
   const retrieveMat = (found, need, why) => found
     ? { action: 'retrieve_material', item: found[0], count: Math.min(need, found[1]), stage,
@@ -1820,19 +3478,65 @@ function developPlan (st = {}) {
   const tier = n => has('diamond_' + n) ? 4 : has('iron_' + n) ? 3 : has('stone_' + n) ? 2 : has('wooden_' + n) ? 1 : 0
   const logs = countOf(inv, /(_log|_wood|_stem|_hyphae)$/)
   const planks = countOf(inv, /_planks$/)
+  const samePlanks = Math.max(0, ...Object.entries(inv).filter(([n]) => /_planks$/.test(n)).map(([, c]) => c)) // 混色木板合不了棍/台
+  // 盾配方同样要6同种木板(12:43真机橡木板5+白桦板4总数9, recipesFor为空合盾失败):
+  // 选与现有木板同种的原木补板, 不拿总数冒充
+  const shieldLogPick = () => Object.keys(inv).filter(n => /(_log|_wood|_stem|_hyphae)$/.test(n))
+    .sort((a, b) => (inv[b.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks')] || 0) - (inv[a.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks')] || 0))[0]
   const cobble = inv.cobblestone || 0
+  const woodState = { logs, samePlanks, stick: inv.stick || 0, hasTable: has('crafting_table'),
+    tableNear: st.tableNear, hasPickaxe: tier('pickaxe') >= 1,
+    logPlanksItem: (shieldLogPick() || 'oak_log').replace(/(_log|_wood|_stem|_hyphae)$/, '_planks') }
   const stage = tier('pickaxe') >= 3 ? 'iron' : tier('pickaxe') >= 2 ? 'stone' : 'wood'
   const stoneKitReady = tier('pickaxe') >= 2 && tier('axe') >= 2 && tier('sword') >= 2 && tier('shovel') >= 2
-  const coreKitReady = tier('pickaxe') >= 2 && tier('sword') >= 2 // 石镐+石剑就能安全打猎, 石斧石锹熔炉缺件不挡食物(08:45饥饿11->9卡collect_stone教训)
-  const huntZeroSwitch = !coreKitReady && tier('pickaxe') >= 1 && food > 6 && !st.preyNear &&
-    (st.huntZeroStreak || 0) >= 1 // hunt零收获一轮后先挖石做核心件, 见下方hunt门禁注释
-  // 0 紧急食物最高优先: 饥饿<=6立刻吃任何食物(含生肉应急), 没食物立刻打猎采食, 中断一切其他事
-  if (food <= 6 && (foodItems || emergencyFood)) return { action: 'eat', stage, reason: `饥饿${food}紧急, 立刻吃任何食物(${foodItems ? '含生肉应急' : '腐肉应急'})保命` }
-  if (food <= 6 && !foodItems && !emergencyFood) return { action: 'hunt', stage, reason: `饥饿${food}紧急没食物, 立刻打猎采食(附近有羊先打羊), 中断一切` }
+  const stoneCoreReady = tier('pickaxe') >= 2 && tier('sword') >= 2 // 合成石件判定, 与打猎武器门槛分开
+  const coreKitReady = tier('sword') >= 1 || tier('axe') >= 1 || has('bow') || has('crossbow') || has('trident') // 2026-12-18业主: 有武器(剑/斧等)就能猎, 不等石套齐全/石剑
+  // hunt零收获换方法(2026-12-19 20:41-21:00真机: 木剑hunt三轮零收获死亡1次石套始终0,
+  // coreKitReady=有武器导致旧huntZeroSwitch永远false, 文案先挖石实际反复hunt):
+  // 第1轮零收获仍换方向猎(业主有武器就能猎), >=2轮且没石核心件(石镐+石剑)转挖石/补镐,
+  // 合出石核心件后hunt零收获走换区探索; 猎物手边/怪近/饥饿<=6紧急仍先猎保命
+  const huntZeroSwitch = !stoneCoreReady && food > 6 && !st.preyNear && !st.hostileNear &&
+    (st.huntZeroStreak || 0) >= 2
+  // developPlan表化增量第一步(2026-12-18): 紧急食物三段抽成阶段表, 顺序与原if瀑布完全一致,
+  // when/act纯函数可枚举冲突; 后续逐阶段迁移(石套/食物/盾), 每段跑scenarios回归
+  const earlyCtx = { food, foodItems, emergencyFood, isNight: !!st.isNight, timeOfDay: st.timeOfDay, preyNear: !!st.preyNear, stage, hp, ranged24: !!st.ranged24, huntZeroStreak: st.huntZeroStreak || 0 }
+  for (const row of DEVELOP_EARLY_STAGES) if (row.when(earlyCtx)) return row.act(earlyCtx)
   // 重生保命优先于取箱/营地/睡觉/主线: 连死判定不安全时夜里或怪近先远离躲藏
   const respawnSafe = respawnSafetyDecision({ campUnsafeUntil: st.campUnsafeUntil, deathStreak: st.deathStreak,
-    isNight: st.isNight, hostileNear: st.hostileNear, now: st.now })
+    isNight: st.isNight, hostileNear: st.hostileNear, now: st.now,
+    justRespawned: st.justRespawned, hp, hostileDist: st.hostileDist,
+    hasWeapon: tier('sword') >= 1 || tier('axe') >= 1 }) // 此前漏传justRespawned/hp/怪距, 重生保命决策在develop里永不触发
   if (respawnSafe.act === 'respawn_safe') return { action: 'respawn_safe', stage, reason: respawnSafe.reason }
+  // 保命底座(DeepSeek 2026-12-19): 存粮>=4留2立刻存 > 床立刻放, 压过普通动作只被flee/eat(早期表)打断
+  const storeDec = storeFoodDecision({ cooked: cookedFoodCount(inv), isNight: st.isNight,
+    hostileDist: st.hostileDist, packedForTravel: st.packedForTravel,
+    hasChest: !!st.chestKnown, woodAvailable: planks + logs * 4 }) // 远箱有粮不算近箱: 否则没木也派store空转(02:20真机连败7次)
+  if (storeDec.needWood) return { action: 'collect_log', count: storeDec.needWood, stage, reason: storeDec.reason }
+  if (storeDec.store) return { action: 'store_food', stage, reason: storeDec.reason }
+  const bedDec = bedPlaceDecision({ hasBedItem: Object.keys(inv).some(n => /_bed$/.test(n) && inv[n] > 0),
+    campBedKnown: st.campBedKnown, relocate: !!st.relocateCamp, y: st.y, hostileDist: st.hostileDist })
+  if (bedDec.place) return { action: 'place_bed', relocate: !!st.relocateCamp, stage, reason: bedDec.reason }
+  const lowHpNoFood = lowHpNoFoodDecision({ hp, edibleNow, hasWeapon: tier('sword') >= 1 || tier('axe') >= 1,
+    hostileNear: st.hostileNear, ranged24: st.ranged24, preyNear: st.preyNear, hostile16: st.hostile16,
+    isNight: st.isNight, food, y: st.y, samePlanks, logs, stick: inv.stick || 0, hasTable: has('crafting_table'),
+    tableNear: st.tableNear, logPlanksItem: (shieldLogPick() || 'oak_log').replace(/(_log|_wood|_stem|_hyphae)$/, '_planks') })
+  if (lowHpNoFood) return { ...lowHpNoFood, stage }
+  // 白天窗口(Q2): 存箱已在上, 窗口内取食/烤肉压过hunt与普通发育; 保命eat先行, 怪近不抢flee
+  const dawnWin = dawnWindowDecision({ timeOfDay: st.timeOfDay, isNight: st.isNight })
+  if (dawnWin.active && !st.hostileNear && !st.ranged24) {
+    if (hp < 16 && food < 18 && edibleNow) return { action: 'eat', stage, reason: '天亮窗口保命插队: 残血先吃熟食回血, 再存取烤' }
+    const dawnRd = retrieveFoodDecision({ cooked: cookedFoodCount(inv), chestFood: st.chestFood || 0,
+      chestFoodDist: st.chestFoodDist, bedsideChest: st.bedsideChest, hp, food, ...woodState,
+      isNight: st.isNight, hostileNear: st.hostileNear, hasWeapon: tier('sword') >= 1 || tier('axe') >= 1 })
+    if (dawnRd.action === 'retrieve_food' || dawnRd.action === 'camp')
+      return { action: dawnRd.action, item: dawnRd.item, count: dawnRd.count, pendingGoal: dawnRd.pendingGoal, subgoal: dawnRd.subgoal,
+        stage, reason: dawnWin.reason + '; ' + dawnRd.reason }
+    const dawnRaw = countOf(inv, /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/)
+    if (dawnRaw > 0 && (has('furnace') || st.furnaceNear || cobble >= 8)) {
+      const rawName0 = Object.keys(inv).find(n => /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/.test(n))
+      return { action: 'smelt', item: rawName0, stage, reason: dawnWin.reason + `; 生肉${dawnRaw}先烤熟存取, 不先hunt搜索` }
+    }
+  }
   // 熔炉到时回来取: 不守但不忘, 烧好优先取(紧急食物之后)
   if (st.furnaceDue && !st.packedForTravel && (st.furnaceDist == null || st.furnaceDist <= furnaceMaxDist(st.furnaceDue.count || 1)) && hp > 8) return { action: 'collect_furnace', stage, reason: `熔炉在${st.furnaceDue.x},${st.furnaceDue.y},${st.furnaceDue.z}烧${st.furnaceDue.item}x${st.furnaceDue.count}已到时, 回去取不忘(1件只顺路取, 批量才跑远, 溺水教训)` }
   // P1-1 回家闭环触发(紧急食物/熔炉之后): 夜临近/背包满/贵重/补给低回家, 不野外散落箱子床
@@ -1841,42 +3545,94 @@ function developPlan (st = {}) {
     cooked: cookedFoodCount(inv), chestFood: st.chestFood, taskDone: st.taskDone,
     goHomeFail: st.goHomeFail, now: st.now })
   if (homeLoop && hp > 8 && food > 6) return { action: 'go_home', stage, reason: homeLoop.reason }
+  // 床保命最优先(紧急吃食之后): 同色羊毛+木板够立刻合床, 白天也不被hunt截走(23:39羊毛4清零教训)
+  const woolBedEarly = Object.keys(inv).find(n => /_wool$/.test(n) && inv[n] >= 3)
+  if (woolBedEarly && (!st.campBedKnown || st.relocateCamp) && (!st.bedNear || st.relocateCamp) && (st.y == null || st.y >= 55) &&
+      (st.hostileDist == null || st.hostileDist >= 8) && hp > 4 &&
+      !Object.keys(inv).some(n => /_bed$/.test(n) && inv[n] > 0)) {
+    const bp = bedCraftPlan(inv, { tableNear: st.tableNear })
+    if (bp.action === 'craft_bed') return { action: 'craft', item: bp.item, stage, reason: bp.reason + ', 床保命优先于打猎躲藏' }
+    if (bp.action === 'craft_planks') return { action: 'craft', item: bp.planksItem, count: 4, stage, reason: bp.reason }
+    if (bp.action === 'collect_log' && !st.isNight) return { action: 'collect_log', count: bp.count, stage, reason: bp.reason }
+  }
+  // 死亡重建剑镐双缺: 先合木剑+木镐再砍/猎/取食(18:08连砍11棵无剑镐死亡96);
+  // 材料够夜里也原地合, 不够夜里不外出砍树落到躲藏, 怪近/饥饿<=6保命优先不截
+  if (tier('sword') < 1 && tier('axe') < 1 && tier('pickaxe') < 1 && food > 6 && !st.hostileNear && !st.ranged24 && !(st.y != null && st.y < 55) &&
+      !(Object.keys(inv).some(n => /_wool$/.test(n) && inv[n] >= 3) && bedCraftPlan(inv, { tableNear: st.tableNear }).action === 'craft_bed') &&
+      !(st.furnaceDue && (st.furnaceDist == null || st.furnaceDist <= 64))) { // 地下先escape_up; 羊毛够合床/熔炉到时近处先取, 不被重建截走
+    const rb = rebuildWoodToolsDecision({ ...woodState, hasSword: false, hasPickaxe: false })
+    if (rb && rb.action === 'collect_log') { const got = retrieveMat(chestFind(/(_log|_wood|_stem|_hyphae)$/), rb.count, '合木板做木剑木镐重建, 不重复砍树漂移'); if (got) return got }
+    if (rb && (rb.action === 'craft' || (!st.isNight && food > 9))) return { ...rb, stage } // 饥饿<=9且要外出砍树时先紧急找食, 材料够原地合剑只要几秒仍先合
+  }
   // 地下储备不够: 回地面优先于残血打猎/hide(洞里没动物, hunt 只会饿死)
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16 && food > 6) {
     return { action: 'escape_up', stage, reason: `地下 y=${Math.round(st.y)} 储备不够, 先回地面再采食回血` }
   }
   // 1 保命回血: 残血先吃熟食把饥饿顶到18+自动回血, 撤安全处等血回16+, 没食物优先采食不打架
   if (hp <= fleeHp && st.hostileNear) return { action: 'flee', stage, reason: `血量${Math.round(hp)}残血怪在附近, 先撤退到安全距离再吃东西回血, 不站着挨打吃` }
+  // 骷髅守猎场换场(14:42真机血8饥饿6 hunt零收获9轮, 骷髅20格树荫不烧死, hunt零容忍撤退又重派来回跳耗粮): 先flee拉开换区域再猎
+  if (!edibleNow && !st.preyNear && st.ranged24 &&
+      ((hp <= fleeHp && food <= 9 && (st.huntZeroStreak || 0) >= 2) ||
+       (hp <= 16 && food <= 12 && (st.huntZeroStreak || 0) >= 3 && !st.isNight))) return { action: 'flee', stage, reason: `血量${Math.round(hp)}饥饿${food}远程怪24格内守猎场且hunt零收获${st.huntZeroStreak}轮, 先撤换区域采食, 不原地hunt-camp来回跳耗粮` }
   if (hp < 16 && food < 18 && edibleNow) return { action: 'eat', stage, reason: `血量${Math.round(hp)}残血, 吃熟食把饥饿顶到18+回血(现饥饿${food}), 不打架` }
   if (hp <= fleeHp && edibleNow && food < 18 && !st.hostileNear) return { action: 'eat', stage, reason: `血量${Math.round(hp)}残血, 安全时抓紧吃东西回血(饱和度顶满), 不干等` } // 饥饿满不派eat空转(07:07腐肉顶满20后eat死循环)
+  // 铁锭已在手+白天无怪: 盾压过残血hunt(12:37真机血10铁3木板5, hunt在危险区连败耗粮,
+  // 只差1木板合盾却被残血采食截走): 血>=8先凑木板合盾, 有盾再猎更安全; 怪近/夜里不抢
+  if (!has('shield') && (inv.iron_ingot || 0) >= 1 && hp >= 8 && food > 6 && !st.isNight && !st.hostileNear && !st.ranged24 && !st.preyNear) {
+    if (samePlanks >= 6) return { action: 'craft', item: 'shield', stage, reason: '铁锭在手同种木板够6, 残血也先合盾防骷髅再打猎' }
+    const shieldLog2 = shieldLogPick()
+    if (shieldLog2) return { action: 'craft', item: shieldLog2.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 8, stage, reason: `铁锭在手同种木板${samePlanks}/6合盾, 先合原木凑6不残血空猎` }
+    return { action: 'collect_log', count: 2, stage, reason: `铁锭在手同种木板${samePlanks}/6合盾, 白天无怪砍2原木凑木板先合盾` }
+  }
+  // 危险区残血先撤离再猎(12:55真机: developPlan没收到dangerNear, 反复派hunt被hunt门禁踢回,
+  // flee没怪原地站稳, 血10饥饿9->8循环耗粮): 决策层先leave_danger走出危险区, 猎物手边/夜里不抢
+  // 08:28真机血8饥饿15无熟食, leave_danger被flee反复打断零进展循环, 不合石剑不找食:
+  // 撤离找食只在饥饿<=10, 饥饿还够先发育合石件/砍树做台。
+  if (st.dangerNear && hp < 14 && food <= 10 && !st.preyNear && !st.isNight && !st.hostileNear)
+    return { action: 'leave_danger', stage, reason: `血${Math.round(hp)}在危险区附近, 先撤离危险区换区域再找食, 不反复派hunt被门禁踢回耗粮` }
+  // 极残无食物保命压过合石件(13:29真机血1饥饿12熟食0, 却派collect_log翻崖砍树):
+  // 先取已知箱食物吃回血; 没箱食物白天猎物手边才近猎, 否则躲藏不翻崖不远猎
+  const craftInPlace = (cobble >= 3 && ((inv.stick || 0) >= 2 || samePlanks >= 2 || logs >= 1)) || logs >= 2 || planks >= 4 // 原地几秒合成不拦, 只拦翻崖收集; 19:56血4原木12却hide连败, 有木先合斧/镐
+  if (hp <= 4 && !edibleNow && !st.hostileNear && !craftInPlace) {
+    const chestFoodFound = chestFind(/^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|cookie|pumpkin_pie)/)
+    const lowHpChest = lowHpChestFoodDecision({ chestFoodDist: st.chestFoodDist, campDist: st.campDist, isNight: st.isNight })
+    const gotFood = lowHpChest.retrieve ? retrieveMat(chestFoodFound, 8, '极残保命吃回血, 先吃饱顶饥饿18+再发育') : null
+    if (gotFood) return gotFood
+    if (chestFoodFound && !lowHpChest.retrieve && food < 18) return { action: 'hide', stage, reason: lowHpChest.reason }
+    if (st.preyNear && !st.isNight && !st.ranged24) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}极残没食物, 猎物手边且无远程怪近猎补食物回血, 不翻崖砍树合石件` }
+    if (!st.isNight && !st.ranged24 && (hp > 2 || st.preyNear) && (tier('sword') >= 1 || tier('axe') >= 1)) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}白天无远程怪${hp <= 2 ? '只猎手边猎物' : '近猎采食'}, 不远猎送死` }
+    if (food < 18) return { action: 'hide', stage, reason: `血量${Math.round(hp)}极残没食物没箱食物猎物不在手边, 先躲安全处不翻崖砍树, 等猎物/天亮再采食` }
+  }
   // 材料齐先合石核心件再躲/猎(2026-12-18 00:00真机: 血3饥饿8圆石24木棍5原木47,
   // hide两轮252秒砍树血没回, 石镐石剑一件没合评分卡死): 合成只要几秒且+18分,
   // 怪不贴脸/饥饿不紧急时不许hide/hunt截胡, 锁定合完核心件再下一步
-  if (!coreKitReady && !st.hostileNear && food > 6 && cobble >= 3 && (inv.iron_ingot || 0) < 3) {
+  if (st.ranged24 && cobble >= 3 && (!stoneCoreReady || tier('axe') < 2 || tier('shovel') < 2 || !has('furnace'))) return { action: 'flee', stage, reason: '远程怪24格内先拉开28格/找掩体, 不原地合成石件当靶子(08:04骷髅20格外追上连死)' }
+  if (!stoneCoreReady && !st.hostileNear && food > 6 && cobble >= 3 && (inv.iron_ingot || 0) < 3) {
     // 没工作台且木板原木凑不出4木板做台: 先砍树, 不反复合石剑报没工作台死循环(01:10真机圆石5木板1)
     if (!has('crafting_table') && !st.tableNear && planks + logs * 4 < 4)
       return { action: 'collect_log', count: 2, stage, reason: `圆石${cobble}够合石件但木板${planks}做不了工作台, 先砍2原木补木板做台再合石套` }
-    if ((inv.stick || 0) < 2 && planks >= 2) return { action: 'craft', item: 'stick', count: 4, stage, reason: `圆石${cobble}够合石核心件, 先补木棍合石镐石剑, 残血也不砍树空转` }
-    if ((inv.stick || 0) < 2 && planks < 2 && logs >= 1) {
-      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+    if ((inv.stick || 0) < 2 && samePlanks >= 2) return { action: 'craft', item: 'stick', count: 4, stage, reason: `圆石${cobble}够合石核心件, 先补木棍合石镐石剑, 残血也不砍树空转` }
+    if ((inv.stick || 0) < 2 && samePlanks < 2 && logs >= 1) {
+      const logName = shieldLogPick() || 'oak_log'
       return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 4, stage, reason: `圆石${cobble}够合石核心件, 先合木板补木棍, 不hide砍树` }
     }
+    if ((inv.stick || 0) < 2 && samePlanks < 2 && logs < 1) return { action: 'collect_log', count: 2, stage, reason: `木板混色${planks}块合不了棍, 先砍2原木补同色木板, 不craft stick空转` }
     if (tier('pickaxe') < 2 && (inv.stick || 0) >= 2) return { action: 'craft', item: 'stone_pickaxe', stage, reason: `圆石${cobble}木棍够, 立刻合石镐(+10分), 合完再合石剑, 不被hide/hunt截胡` }
     if (tier('sword') < 2 && cobble >= 2 && (inv.stick || 0) >= 1) return { action: 'craft', item: 'stone_sword', stage, reason: `圆石${cobble}木棍够, 立刻合石剑(+8分)自保打猎, 不被hide/hunt截胡` }
   }
   // 核心件齐材料还够: 熔炉/石斧/石锹一并合完再躲/猎(夜里残血hide前几秒合成+12分,
   // 熔炉是烤肉流水线前置; 怪贴脸/饥饿紧急不合)
-  if (coreKitReady && !st.hostileNear && food > 6) {
+  if (stoneCoreReady && !st.hostileNear && food > 6 && !(hp <= 6 && st.hostileDist != null && st.hostileDist <= 24)) { // 15:05真机血6僵尸24格内合熔炉被追上打死, 怪在追先躲; 无怪残血合熔炉旧规则保留
     if (!has('crafting_table') && !st.tableNear && planks + logs * 4 < 4 && ((tier('axe') < 2 && cobble >= 3 && (inv.stick || 0) >= 2) || (tier('shovel') < 2 && cobble >= 1 && ((inv.stick || 0) >= 2 || planks >= 2)) || (!has('furnace') && cobble >= 8)))
       return { action: 'collect_log', count: 2, stage, reason: `补石套/熔炉缺工作台木板${planks}不够, 先砍2原木做台` }
     if (!has('furnace') && !st.furnaceNear && cobble >= 8) return { action: 'craft', item: 'furnace', stage, reason: `圆石${cobble}够, 先合熔炉备烤肉流水线, 合完再躲/猎` }
     // 缺木棍/木板不许落到hunt(2026-12-18 05:54真机: 石镐石剑+圆石15+原木4+工作台,
     // 木棍0木板0且营地有熔炉, 石斧石锹分支全跳过被hunt截走零收获耗粮): 先合木板->木棍补齐石套
     const stoneToolSticks = (tier('axe') < 2 && cobble >= 3 ? 2 : 0) + (tier('shovel') < 2 && cobble >= 1 ? 2 : 0)
-    if (stoneToolSticks > (inv.stick || 0) && planks >= 2)
+    if (stoneToolSticks > (inv.stick || 0) && samePlanks >= 2)
       return { action: 'craft', item: 'stick', count: 4, stage, reason: `圆石${cobble}够补石斧石锹但木棍${inv.stick || 0}不够, 先补木棍锁定补齐石套(+12分), 不被hunt截胡` }
-    if (stoneToolSticks > (inv.stick || 0) && planks < 2 && logs >= 1) {
-      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+    if (stoneToolSticks > (inv.stick || 0) && samePlanks < 2 && logs >= 1) {
+      const logName = shieldLogPick() || 'oak_log'
       return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 4, stage, reason: `圆石${cobble}够补石斧石锹但木棍木板都不够, 先合木板补木棍锁定补齐石套(+12分), 不被hunt截胡` }
     }
     if (tier('axe') < 2 && cobble >= 3 && (inv.stick || 0) >= 2 && (inv.iron_ingot || 0) < 3) return { action: 'craft', item: 'stone_axe', stage, reason: `圆石${cobble}够, 合石斧(+6分)补石套` }
@@ -1885,21 +3641,34 @@ function developPlan (st = {}) {
   // hunt零收获换方法(2026-12-18 00:55真机: 血8饥饿7石镐石剑石斧缺石锹, hunt连败4轮
   // 打猎0只饥饿9->7评分33.3->32.8, 日志说换食物来源代码却继续派hunt): 零收获>=3轮证明
   // 这片没猎物, 先就地挖4圆石补石锹(+6分)再猎, 不空猎耗粮; 猎物手边/怪近/饥饿<=6仍先猎保命
-  if ((st.huntZeroStreak || 0) >= 3 && coreKitReady && !stoneKitReady && cobble < 1 &&
-      food > 6 && !st.preyNear && !st.hostileNear && !st.isNight)
-    return { action: 'collect_stone', count: 4, stage, reason: `hunt零收获${st.huntZeroStreak}轮没猎物, 先就地挖圆石补石锹(+6分)换方法, 不空猎耗粮到饿死` }
-  if (hp <= 12 && food >= 18 && !st.hostileNear) return { action: 'hide', stage, reason: `血量${Math.round(hp)}残血饥饿${food}能回血, 边干活边回血到16+, 饥饿满不吃不傻站` }
+  // 18:28真机零收获54轮: collect_stone补石锹与camp平整吃圆石来回循环, 熟食0饥饿10->9。
+  // 删冲突门禁: 核心件齐白天直接hunt换方向步行搜索(visited记忆换向), 石锹后补不挡食物闭环
+  // 2026-12-21 04:45真机: coreKitReady=有木剑就算, 零收获>=4分支盖过huntZeroSwitch,
+  // 木套在水边拴绳搜完/回营熔断下每4秒秒失败一轮hunt零收获11->21, 石核心件永远不挖。
+  // 本分支只认石核心件齐; 没石核心件落到下面挖石合成, 猎物手边/饥饿紧急仍由其它分支先猎
+  if ((st.huntZeroStreak || 0) >= 4 && stoneCoreReady && hp > 8 &&
+      food > 6 && !st.hostileNear && !st.isNight)
+    return { action: 'hunt', stage, reason: `hunt零收获${st.huntZeroStreak}轮, 换方向步行搜索猎物/浆果/钓鱼烤熟存安全箱, 不挖石修营地循环耗粮` }
+  if (!st.isNight && hp >= 8 && food < 18 && !foodItems && !st.hostileNear && coreKitReady && !huntZeroSwitch && !(st.chestFood > 0) && (st.huntZeroStreak || 0) < 4) return { action: 'hunt', stage, reason: `白天血${Math.round(hp)}>=8饥饿${food}<18没食物, 去采食打猎不hide死锁回不了血` }
+  if (hp <= 8 && food >= 18 && !st.hostileNear) return { action: 'hide', stage, reason: `血量${Math.round(hp)}残血饥饿${food}能回血, 边干活边回血到16+, 饥饿满不吃不傻站` }
   if (hp <= fleeHp && !foodItems && (st.isNight || st.hostileNear)) return { action: 'hide', stage, reason: `血量${Math.round(hp)}残血没食物且夜里/怪近, 先躲安全处等天亮/怪散再采食, 不残血打猎送死(监测教训)` }
   // 极残白天核心件齐: hide饥饿<18回不了血只会饿死, 落到下面hunt近猎补食物; 没核心件才躲
-  if (hp <= 4 && !edibleNow && !st.preyNear && food > 6 && !coreKitReady) return { action: 'hide', stage, reason: `血量${Math.round(hp)}极残没石核心件且猎物不在手边, 先躲藏等怪散/天亮, 不残血远猎被骷髅一箭带走` }
+  if (hp <= 4 && !edibleNow && !st.preyNear && food > 6 && !coreKitReady && logs < 2 && planks < 4 && tier('sword') < 1 && tier('axe') < 1) return { action: 'hide', stage, reason: `血量${Math.round(hp)}极残没石核心件且猎物不在手边, 先躲藏等怪散/天亮, 不残血远猎被骷髅一箭带走` }
+  // 残血白天先取已知箱食物再换区域(14:10真机血8饥饿10箱有面包却hide空转, 食物箱分类外不计数)
+  if (hp <= fleeHp && !st.isNight && !st.hostileNear && food < 18 && !foodItems && coreKitReady) {
+    const chestFoodFound = chestFind(/^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|cookie|pumpkin_pie)/)
+    const gotFood = retrieveMat(chestFoodFound, 8, '残血保命吃回血, 先吃饱顶饥饿18+再发育')
+    if (gotFood) return gotFood
+  }
   // hunt零收获残血换区域(2026-12-18 06:59真机: 南边血8饥饿11 hunt零收获8轮拴绳搜完,
   // develop仍反复派hunt原地耗粮): 先回营地方向换区域, 途中见猎物hunt反射再停
-  if ((st.huntZeroStreak || 0) >= 4 && coreKitReady && hp <= 12 && food <= 12 && !st.preyNear && !st.hostileNear &&
-      !st.isNight && st.hasCamp && st.campDist != null && st.campDist > 24 && st.campDist <= 128)
-    return { action: 'go_home', stage, reason: `hunt零收获${st.huntZeroStreak}轮这片没猎物血${Math.round(hp)}饥饿${food}, 先回营地方向换区域找食, 不原地空猎耗粮` }
-  if (hp <= 12 && !edibleNow && !st.hostileNear && (coreKitReady || food <= 9) && (hp > 8 || st.preyNear) &&
-      !(st.isNight && food > 6 && !coreKitReady && !st.preyNear)) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}残血没食物, 优先采食打猎补食物回血, 不打怪` } // 没核心件且饥饿>8先做工具, 空手远猎只耗血耗饥饿; 夜里无猎物hunt门禁必拒, 落到躲藏
-  if (hp <= fleeHp && edibleNow) return { action: 'eat', stage, reason: `血量${Math.round(hp)}低, 先吃东西回血, 不打怪不下探` }
+  if ((st.huntZeroStreak || 0) >= 4 && coreKitReady && !st.preyNear && !st.hostileNear &&
+      !st.campUnreachable && // 回营已熔断不可达(04:45真机离营85水面挡)不派camp换个空转, 落到挖石/迁营发育
+      !st.isNight && st.hasCamp && st.campDist != null && st.campDist > 8 && st.campDist <= 128) // 已在营地不派camp修围墙耗粮(18:01天亮camp连败), 落到hunt换区
+    return { action: st.hasHome ? 'go_home' : 'camp', stage, reason: `hunt零收获${st.huntZeroStreak}轮这片没猎物血${Math.round(hp)}饥饿${food}, 先回营地方向换区域找食, 不原地空猎耗粮` } // 无家标记go_home必失败冷却, 有营地派camp
+  if (hp <= fleeHp && !edibleNow && !st.hostileNear && !st.ranged24 && (coreKitReady || food <= 9) && (hp > 8 || st.preyNear) &&
+      !(st.isNight && !st.preyNear)) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}残血没食物, 优先采食打猎补食物回血, 不打怪` } // 没核心件且饥饿>8先做工具, 空手远猎只耗血耗饥饿; 夜里无猎物hunt门禁必拒, 落到躲藏
+  if (hp <= fleeHp && edibleNow && food < 18) return { action: 'eat', stage, reason: `血量${Math.round(hp)}低, 先吃东西回血, 不打怪不下探` } // 饥饿>=18已能自然回血, 再派eat只会noop空转挡存箱(2026-12-19真机血12饥饿20熟食7反复eat)
   // 地下低血夜里也不 hide 原地等怪: 先 escape_up 往地面逃, 边挖边拉开距离
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16) {
     return { action: 'escape_up', stage, reason: `血低且在地下 y=${Math.round(st.y)}, 先合成木镐/垫柱回地面, 不在洞里打猎/hide空转` }
@@ -1916,17 +3685,51 @@ function developPlan (st = {}) {
     if (got) return got
     return { action: 'collect_log', stage, reason: `没武器且木板${planks}做不出木剑, 锁定砍树补武器做完再打猎, 不空手hunt秒失败来回跳` }
   }
-  if (hp <= fleeHp) return st.preyNear ? { action: 'hunt', stage, reason: `血量${Math.round(hp)}低但猎物手边, 近猎补食物回血` } : { action: 'hide', stage, reason: `血量${Math.round(hp)}<=8没食物猎物不在手边, 躲掩体/回营地不远猎送死(DeepSeek评审+09:00血5hunt教训)` }
+  if (hp <= fleeHp) {
+    if (st.preyNear && !(st.isNight && st.hostile16)) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}低但猎物手边且16格无怪, 近猎补食物回血` }
+    // 白天无怪血>8: hide实现会因饥饿<18没食物拒绝空转(10:32真机血10.7连败7次),
+    // 就地挖圆石补石核心件推进主线, 不远猎不躲藏死循环
+    if (!st.isNight && !st.hostileNear && tier('pickaxe') >= 1 && !coreKitReady) // 删hp>8门槛: 19:08真机血7合好木镐又hide连败空转
+      return { action: 'collect_stone', count: 17, stage, reason: `血量${Math.round(hp)}白天无怪没食物, 就地挖圆石合石核心件, 不hide空转不远猎` }
+    // 白天血>8没镐(15:11真机血9饥饿15只有1原木, hide连败9次空转): 砍树做木镐推进石套
+    // 15:17真机原木41木板11仍派collect_log砍巨树: 材料够先合成木镐, 不再砍
+    if (!st.isNight && !st.hostileNear && tier('pickaxe') < 1) { // 删hp>8门槛: 19:03真机血7饥饿12白天无怪hide连败9次空转回不了血
+      const plankNeed2 = (has('crafting_table') || st.tableNear ? 0 : 4) + ((inv.stick || 0) >= 2 ? 0 : 2) + 3
+      if (planks + logs * 4 >= plankNeed2) {
+        if (planks < plankNeed2 && logs > 0) {
+          const logName2 = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+          return { action: 'craft', item: logName2.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 16, stage, reason: `原木${logs}木板${planks}够做木镐, 先合木板不砍树, 残血推进石套` }
+        }
+        if (!has('crafting_table') && !st.tableNear) return { action: 'craft', item: 'crafting_table', stage, reason: '木板够做工作台做木镐, 不砍树' }
+        if ((inv.stick || 0) < 2) return { action: 'craft', item: 'stick', count: 4, stage, reason: '补木棍做木镐, 不砍树' }
+        return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '材料够立刻合木镐挖石, 不砍树空转' }
+      }
+      return { action: 'collect_log', count: 4, stage, reason: `血量${Math.round(hp)}白天无怪没镐没食物, 砍树做木镐挖石合石核心件, 不hide空转` }
+    }
+    // 白天血<=8饥饿<18没食物: hide实现必拒绝(回不了血)空转(14:10真机血8饥饿10hide连败)。
+    // 先取已知箱食物(不限食物箱分类, 面包也算)吃回血; 无箱食且猎物零收获>=2回营地换区域/取箱;
+    // 否则白天近猎采食(浆果/钓鱼/苹果在hunt内换源), 怪近/夜里仍hide保命不远猎
+    if (!st.isNight && !st.hostileNear && food < 18 && coreKitReady) {
+      const chestFoodFound = chestFind(/^(cooked_|bread|baked_potato|carrot|apple|melon_slice|sweet_berries|glow_berries|dried_kelp|beetroot|cookie|pumpkin_pie)/)
+      const gotFood = retrieveMat(chestFoodFound, 8, '残血保命吃回血, 先吃饱顶饥饿18+再发育')
+      if (gotFood) return gotFood
+      if (hp >= 8) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}白天无怪没食物没箱食物, 近猎采食换源(浆果/钓鱼/苹果)补食物回血, 不hide空转饿死` } // 血<8不远猎(DeepSeek评审), 只取箱/回营地/躲藏
+    }
+    if (!st.isNight && !st.hostileNear && hasWeapon) return { action: 'hunt', stage, reason: `血量${Math.round(hp)}有武器白天无怪没食物, 近猎/采浆果苹果补食回血, 不hide连败空转饿死` } // 20:03真机血4石件齐hide连败
+    return { action: 'hide', stage, reason: `血量${Math.round(hp)}没食物猎物不在手边, 躲掩体/回营地不远猎送死(DeepSeek评审+09:00血5hunt教训)` }
+  }
   if (food <= eatFood && edibleNow) return { action: 'eat', stage, reason: `饥饿${food}, 先吃东西` }
   // 黄昏/夜里营地闭环优先于打猎: 12:14饥饿9黄昏hunt搜到天黑、回营地途中被僵尸打死; 先回营地睡觉保命, 天亮再猎
   const woolEarly = Object.keys(inv).find(n => /_wool$/.test(n) && inv[n] >= 3)
-  if (woolEarly && st.hasCamp && st.campDist != null && st.campDist <= 32 && !st.campBedKnown &&
+  // 床保命优先于hunt/hide(23:39真机白羊毛4+木板8, 夜里怪近被hide/flee截走, 死后羊毛清零):
+  // 同色羊毛够就立刻合床, 不等回营地; 怪贴脸(<8格)才先逃, 合床只要几秒
+  if (woolEarly && (!st.campBedKnown || st.relocateCamp) && (!st.bedNear || st.relocateCamp) && (st.y == null || st.y >= 55) &&
+      (st.hostileDist == null || st.hostileDist >= 8) &&
       !Object.keys(inv).some(n => /_bed$/.test(n) && inv[n] > 0)) {
-    if (planks < 3 && logs > 0) {
-      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n))
-      if (logName) return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 4, stage, reason: '已回营地羊毛够, 先合木板做营地床' }
-    }
-    if (planks >= 3) return { action: 'craft', item: woolEarly.replace(/_wool$/, '_bed'), stage, reason: '已回营地羊毛木板够, 先合成床放营地真睡, 不被营地闭环挡住' }
+    const bp2 = bedCraftPlan(inv, { tableNear: st.tableNear })
+    if (bp2.action === 'craft_bed') return { action: 'craft', item: bp2.item, stage, reason: bp2.reason + ', 床保命优先于打猎躲藏' }
+    if (bp2.action === 'craft_planks') return { action: 'craft', item: bp2.planksItem, count: 4, stage, reason: bp2.reason + ', 不被hunt/hide截走清零' }
+    if (bp2.action === 'collect_log' && !st.isNight) return { action: 'collect_log', count: bp2.count, stage, reason: bp2.reason }
   }
   const campDusk = campClosureDecision({ hasCamp: st.hasCamp, campDist: st.campDist, packedForTravel: st.packedForTravel,
     y: st.y, hp, food, isNight: st.isNight, timeOfDay: st.timeOfDay, cooked: cookedFoodCount(inv), campBedKnown: !!st.campBedKnown, campUnreachable: !!st.campUnreachable })
@@ -1943,7 +3746,7 @@ function developPlan (st = {}) {
   // 夜里没核心件没猎物时不派hunt(门禁必拒绝原地退避), 落到下面石套主线就地挖石/砍树活动
   // 圆石已够做石核心件时先合成再打猎(2026-12-17 21:12真机: 挖够18圆石饥饿14被hunt门禁截走,
   // 石镐石剑熔炉一件没做就远猎零收获耗粮; 合成只要几秒, 饥饿>9不算紧急, 硬规则兜底不靠模型)
-  const cobbleForCore = !coreKitReady && cobble >= 3 && food > 9
+  const cobbleForCore = !stoneCoreReady && cobble >= 3 && food > 9
   // hunt零收获换方法(2026-12-17 22:00真机: 营地边血13饥饿10->9, hunt连败4轮打猎0只,
   // 木镐木剑一直不挖石做石核心件, 空猎耗粮到饿死): 一轮零收获证明这片没猎物,
   // 没石核心件先就地挖石合成石镐石剑再猎; 猎物在手边/饥饿<=6紧急仍先猎, 不饿死等石套
@@ -1956,7 +3759,12 @@ function developPlan (st = {}) {
   // 食物箱有熟牛排1却继续空猎耗粮): 吃掉顶饥饿>=14解锁白天扩圈找新猎区, 不守着1块储备饿死
   if (stoneKitReady && !foodItems && (st.chestFood || 0) >= 1 && food <= 14 && food > 6 &&
       (st.huntZeroStreak || 0) >= 1 && st.hasCamp && st.campDist != null && st.campDist <= 32 && !st.hostileNear)
-    return { action: 'retrieve_food', stage, reason: `hunt零收获${st.huntZeroStreak}轮饥饿${food}, 回营地取食物箱熟食${st.chestFood}吃掉顶饥饿再扩圈找猎区, 不空猎耗粮` }
+    { const rd = retrieveFoodDecision({ cooked: cookedFoodCount(inv), chestFood: st.chestFood, chestFoodDist: st.chestFoodDist, bedsideChest: st.bedsideChest, hp, food, ...woodState, isNight: st.isNight, hostileNear: st.hostileNear, hasWeapon: coreKitReady })
+      if (rd.action === 'retrieve_food') return { action: 'retrieve_food', stage, reason: `hunt零收获${st.huntZeroStreak}轮饥饿${food}, 回营地取食物箱熟食${st.chestFood}吃掉顶饥饿再扩圈找猎区, 不空猎耗粮` }
+      if (rd.action) return { action: rd.action, item: rd.item, count: rd.count, pendingGoal: rd.pendingGoal, subgoal: rd.subgoal, stage, reason: rd.reason } }
+  // 取食挂起优先于空猎: 箱粮可达先取到账, 不可达先做前置子目标(Q1)
+  { const rd0 = retrieveFoodDecision({ cooked: cookedFoodCount(inv), chestFood: st.chestFood || 0, chestFoodDist: st.chestFoodDist, bedsideChest: st.bedsideChest, hp, food, ...woodState, isNight: st.isNight, hostileNear: st.hostileNear, hasWeapon })
+    if (rd0.action && food > 6 && !(st.isNight && (st.bedNear || st.campBedKnown))) return { action: rd0.action, item: rd0.item, count: rd0.count, pendingGoal: rd0.pendingGoal, subgoal: rd0.subgoal, stage, reason: rd0.reason } }
   if (food <= huntFood && !foodItems && !nightNoCoreNoPrey && !cobbleForCore && !huntZeroSwitch && (coreKitReady || food <= 9 || tier('pickaxe') >= 1)) return { action: 'hunt', stage, reason: `饥饿${food}<=${huntFood}没食物, 食物优先采食打猎防饿死(有木镐就不等石套搜石耗粮, 11:49饿死死循环教训)` } // 空背包没镐且饥饿>9先砍树做木镐, 不空手远猎
   // 地下储备不够先回地面, 优先级高于打猎/睡觉(洞里打猎只会饿死)
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16) {
@@ -1968,21 +3776,21 @@ function developPlan (st = {}) {
   if (campClosure) return { action: 'camp', stage, reason: campClosure.reason }
   // 床优先: 夜里有床就睡觉跳夜+设重生点; 没床才躲夜。白天优先集羊毛做床
   const woolName = Object.keys(inv).find(n => /_wool$/.test(n) && inv[n] >= 3)
-  if (woolName && planks < 3 && logs > 0 && (st.y == null || st.y >= 55)) {
-    const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n))
-    if (logName) return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 4, stage, reason: '羊毛够但木板不够做床, 先合木板不空转合成床失败' }
+  const bedPlan3 = woolName ? bedCraftPlan(inv, { tableNear: st.tableNear }) : null
+  if (bedPlan3 && bedPlan3.action === 'craft_planks' && (st.y == null || st.y >= 55) && (!st.campBedKnown || st.relocateCamp) && (!st.bedNear || st.relocateCamp) && !Object.keys(inv).some(n => /_bed$/.test(n) && inv[n] > 0)) {
+    return { action: 'craft', item: bedPlan3.planksItem, count: 4, stage, reason: bedPlan3.reason }
   }
   const bedItem = Object.keys(inv).find(n => /_bed$/.test(n) && inv[n] > 0)
-  const knownBed = !!(bedItem || st.bedNear || st.campBedKnown) // 营地床记在记忆里也算有床, 远了看不见不等于没床
+  const knownBed = !st.relocateCamp && !!(bedItem || st.bedNear || st.campBedKnown || st.bedKnown) // 迁营时旧床不算新床, 凑羊毛合新床 // 营地/野床记在记忆里也算有床, 远了看不见不等于没床, 不重复猎羊毛做第二张
   // 地下先回地面, 不在洞里反复放床睡觉失败空转
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16) {
     return { action: 'escape_up', stage, reason: `在地下 y=${Math.round(st.y)} 且装备/储备不够, 先楼梯挖回地面找吃的和羊毛, 不在洞里乱挖` }
   }
-  if (st.isNight && (st.y == null || st.y >= 55) && (bedItem || st.bedNear) && st.playersOnline && st.sleepCooldown)
-    return { action: st.hasCamp && st.campDist != null && st.campDist <= 24 ? 'camp' : 'hide', stage, reason: '有玩家在线刚试睡未跳夜, 不反复睡觉刷屏, 回营地/庇护所夜班保命, 重生点已试设' }
+  if (st.isNight && (st.y == null || st.y >= 55) && (bedItem || st.bedNear) && st.sleepCooldown)
+    return { action: st.hasCamp && st.campDist != null && st.campDist <= 24 ? 'camp' : 'hide', stage, reason: '刚试睡失败/未跳夜冷却中, 不反复派sleep走不到空转, 躲藏夜班保命天亮再睡' }
   if (st.isNight && (st.y == null || st.y >= 55) && (bedItem || st.bedNear)) return { action: 'sleep', stage, reason: '夜里有床尝试睡觉设重生点; 有玩家在线不一定跳夜, 超时起床夜班不把跳夜当保命前提' }
   if (st.isNight && (st.y == null || st.y >= 55) && st.campBedKnown && st.hasCamp && (st.campDist == null || st.campDist <= 256) && hp > 8 && food > 6) {
-    return st.playersOnline && st.sleepCooldown && st.campDist != null && st.campDist <= 24 ? { action: 'camp', stage, reason: '有玩家在线刚试睡未跳夜, 营地内夜班作业保命, 不反复睡觉' } : { action: 'sleep', stage, reason: `夜里营地有床(距营地${st.campDist == null ? '?' : Math.round(st.campDist)}格), 回营地尝试睡设重生点, 有玩家不一定跳夜超时夜班` }
+    return st.sleepCooldown ? { action: st.campDist != null && st.campDist <= 24 ? 'camp' : 'hide', stage, reason: '刚试睡失败/未跳夜冷却中, 不反复派sleep走不到空转, 躲藏夜班保命天亮再睡' } : { action: 'sleep', stage, reason: `夜里营地有床(距营地${st.campDist == null ? '?' : Math.round(st.campDist)}格), 回营地尝试睡设重生点, 有玩家不一定跳夜超时夜班` }
   }
   if (st.isNight && (st.y == null || st.y >= 55) && st.hasCamp && st.campDist != null && st.campDist <= 24 && !bedItem && !st.bedNear) {
     if (!coreKitReady && !woolName && (hp <= 12 || st.hostileNear)) return { action: 'hide', stage, reason: '夜里在营地没床没羊毛没石核心件且残血/怪近, 垫高躲藏等天亮, 不反复扫床空转被怪打' }
@@ -1992,7 +3800,7 @@ function developPlan (st = {}) {
     if (woolName) return { action: 'camp', stage, reason: '夜里已在营地羊毛够, 扫床/做床睡觉, 不出去凑羊毛' }
     // 血够无怪没核心件: 不整夜挂机也不反复扫床, 落到石套主线就地挖石/砍树(用户: 晚上也干活)
   }
-  if (st.isNight && (st.y == null || st.y >= 55) && woolName && planks >= 3 && !st.hostileNear) {
+  if (st.isNight && (st.y == null || st.y >= 55) && woolName && bedPlan3 && bedPlan3.action === 'craft_bed' && !st.hostileNear) {
     return { action: 'craft', item: woolName.replace(/_wool$/, '_bed'), stage, reason: '羊毛木板够, 先做床睡觉跳夜' }
   }
   // 夜里没床也干活不怂: 继续发育/砍树/挖矿/采食, 带火把照明; 怪靠近战斗或撤退, 血低才躲
@@ -2005,7 +3813,7 @@ function developPlan (st = {}) {
   if (st.isNight && !(inv.torch > 0) && ((inv.coal || 0) + (inv.charcoal || 0)) > 0 && (inv.stick || 0) > 0) {
     return { action: 'craft', item: 'torch', count: 8, stage, reason: '夜里干活先做火把照明防刷怪' }
   }
-  if ((st.y == null || st.y >= 55) && !knownBed && woolName && planks >= 3) {
+  if ((st.y == null || st.y >= 55) && !knownBed && woolName && bedPlan3 && bedPlan3.action === 'craft_bed') {
     return { action: 'craft', item: woolName.replace(/_wool$/, '_bed'), stage, reason: '羊毛够了优先做床, 夜里睡觉跳夜设重生点' }
   }
   if (st.y != null && st.y < 55 && cookedFoodCount(inv) < 16) {
@@ -2015,7 +3823,11 @@ function developPlan (st = {}) {
     const chestWool = Object.entries(chestItems).find(([n, c]) => /_wool$/.test(n) && c >= 3)
     if (chestWool && chestNear) return retrieveMat(chestWool, 3, '做床睡觉设重生点')
   }
-  if (!knownBed && !woolName && st.sheepNear && stoneKitReady) { // 完整石套后再批量打猎/集羊毛, 缺件先补石套防 hunt 瞬失败空转
+  // 生肉先烤熟再凑羊毛做床(2026-12-21隔离实证: 生羊肉7熟食0, 凑羊毛分支截胡烤肉,
+  // 猎物打空采生海带白忙, 石套/铁套全堵后面): 有生肉且熟食<8不派凑羊毛hunt, 落到下方烤肉链挖石合炉
+  const rawMeatEarly = countOf(inv, RAW_MEAT_RE)
+  if (!knownBed && !woolName && st.sheepNear && (tier('sword') >= 1 || tier('axe') >= 1) &&
+    !(rawMeatEarly > 0 && cookedFoodCount(inv) < 8)) { // 有武器就能猎羊凑同色羊毛做床, 不等石套齐(业主拍板)
     return { action: 'hunt', needWool: true, stage, reason: '附近有羊, 优先收集同色羊毛凑3做床(灰2白1凑不齐就继续打羊)' }
   }
   if (st.hostileNear && hp < 14) return { action: 'flee', stage, reason: '附近有怪且血不满, 先避开' }
@@ -2023,16 +3835,53 @@ function developPlan (st = {}) {
   const cooked = cookedFoodCount(inv)
   const rawMeat = countOf(inv, /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/)
   const chestFood = st.chestFood || 0
-  if (rawMeat > 0 && (cooked < 16 || chestFood < 32) && (has('furnace') || st.furnaceNear || cobble >= 8)) {
+  if (rawMeat > 0 && cooked < 8 && !has('furnace') && cobble < 8 && tier('pickaxe') >= 1 && !st.isNight) {
+    return { action: 'collect_stone', count: 8 - cobble, stage, reason: `生肉${rawMeat}熟食${cooked}<8背包没熔炉(furnaceNear不可靠21:37连败), 先挖${8 - cobble}圆石合熔炉立刻烤` }
+  }
+  if (rawMeat > 0 && st.furnaceBusy && !st.furnaceDue) {
+    return { action: 'hunt', stage, reason: `熔炉正烧${st.furnaceBusy.item}x${st.furnaceBusy.count}没到时, 先打猎等取炉, 不派smelt空转` }
+  }
+  if (rawMeat > 0 && cooked < 8) {
+    const fp = furnacePrereqDecision({ inventory: inv, furnaceNear: st.furnaceNear, tableNear: st.tableNear })
+    if (!fp.ready && fp.action === 'collect_log') return { action: 'collect_log', count: fp.count, stage, reason: fp.reason }
+    if (!fp.ready && fp.action === 'collect_stone' && tier('pickaxe') >= 1 && !st.isNight)
+      return { action: 'collect_stone', count: fp.count, stage, reason: fp.reason }
+  }
+  if (rawMeat > 0 && (has('furnace') || st.furnaceNear || cobble >= 8)) {
     const rawName = Object.keys(inv).find(n => /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/.test(n))
     const fuel = smeltFuelDecision({ inventory: inv, count: rawMeat, item: rawName, coalNear: st.coalNear,
       pickTier: tier('pickaxe'), cooked, torch: inv.torch || 0, chestFuel: (chestFind(FUEL_RE) || [])[0] })
     if (fuel.action !== 'smelt') return { ...fuel, stage }
-    return { action: 'smelt', item: rawName, stage, reason: `生肉${rawName}烤熟补储备(身上熟食${cooked}/16 箱子${chestFood}/32)` }
+    return { action: 'smelt', item: rawName, stage, reason: `生肉${rawName}烤熟补储备(常备熟食${cooked}/2 床边箱粮${chestFood})` }
+  }
+  // 生肉在手没熔炉圆石不够8: 直接挖够圆石合熔炉烤, 不落到hunt内部慢慢凑(21:23真机生羊肉1圆石2转hunt)
+  if (rawMeat > 0 && cooked < 8 && tier('pickaxe') >= 1 && cobble < 8 && !st.isNight) {
+    return { action: 'collect_stone', count: 8 - cobble, stage, reason: `生肉${rawMeat}熟食${cooked}<8没熔炉, 先挖${8 - cobble}圆石合熔炉立刻烤, 不带生肉继续猎` }
+  }
+  // 工具重复>=3白天安全先整理存安全箱去重(业主截图4木镐3石镐2木剑): 只留最好一把
+  const dupSurplus = duplicateToolPlan(Object.entries(inv).map(([name, count]) => ({ name, count }))).reduce((x, i) => x + i.count, 0)
+  if (dupSurplus >= 3 && !st.isNight && hp > 12 && !st.hostileNear && !st.packedForTravel) {
+    return { action: 'organize', stage, reason: `重复工具多余${dupSurplus}把, 整理存安全箱去重只留最好一把, 不占背包` }
   }
   // 没熔炉没圆石时不死磕烤肉: 先走木镐->挖石->熔炉, 再回来烤(防 smelt 空转死循环)
-  if (!st.packedForTravel && st.hasCamp && cooked > 16 && chestFood < 32) return { action: 'store_food', stage, reason: `身上熟食${cooked}多余, 存食物箱补储备(${chestFood}/32)` }
-  if (cooked < 16 && chestFood >= 32 && stoneKitReady) return { action: 'retrieve_food', stage, reason: `身上熟食${cooked}/16, 食物箱有${chestFood}先取回来补满再营地/发育, 不远行打猎` }
+  // 铁锭已在手时盾是廉价保命件, 不等熟食达标才排队(2026-12-20 12:31真机: 铁锭3木板5熟食0,
+  // 只差1木板却因planks<6落到hunt, 盾无限后排): 白天安全先凑木板合盾, 再猎烤存取
+  if (!has('shield') && (inv.iron_ingot || 0) >= 1 && hp > 12 && !st.isNight && !st.hostileNear) {
+    if (samePlanks >= 6) return { action: 'craft', item: 'shield', stage, reason: '1铁6同种木板先合盾防骷髅, 再存粮发育' }
+    const shieldLog = shieldLogPick()
+    if (shieldLog) return { action: 'craft', item: shieldLog.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 8, stage, reason: `铁锭在手缺${6 - planks}木板合盾, 先合原木凑6不先打猎` }
+    return { action: 'collect_log', count: 2, stage, reason: `铁锭在手木板${planks}/6合盾, 砍2原木凑木板先合盾防骷髅` }
+  }
+  // 存粮已在主线前段硬规则处理(>=4留2); 取食只在常备<2时补到2, 防存完立刻取回循环
+  // 远箱不取: 20:03死亡重生离存粮箱数百格, retrieve_food连败3次卡住脱困失败还顶着骷髅赶路连死;
+  // 箱距>128就地重新发育猎烤, 存粮留作回到附近时取用, 不为2块熟食跨图送死
+  // 夜里/怪近不跨怪区取食(2026-12-20 01:16-01:27真机: 夜里满血满饥饿retrieve_food连死3次, 死亡27->30):
+  // 常备<2不是紧急, 饥饿>6且夜里先就地发育/躲藏天亮再取; 箱在16格内且无怪才夜取
+  // 白天无武器也不跨怪区取食(01:33-01:34重生点骷髅x3僵尸x2, retrieve连死): 没武器先补武器/石套, 箱在24格内才空手取
+  const retrieveDec = retrieveFoodDecision({ cooked, chestFood, chestFoodDist: st.chestFoodDist, bedsideChest: st.bedsideChest, hp, food, ...woodState,
+    isNight: st.isNight, hostileNear: st.hostileNear, hasWeapon })
+  if (retrieveDec.action) return { action: retrieveDec.action, item: retrieveDec.item, count: retrieveDec.count, pendingGoal: retrieveDec.pendingGoal,
+    subgoal: retrieveDec.subgoal, stage, reason: retrieveDec.reason }
   // 暂时用不到的材料存分类箱(2026-12-17用户): 营地附近且安全时, 超出随身保留量的余量够一趟就存,
   // 生肉不存留烤熟/熟食走store_food/工具食物随身; 存完主线继续, 需要时retrieve取用转成品
   const surplus = depositPlan(Object.entries(inv).map(([name, count]) => ({ name, count })), { allMaterials: true })
@@ -2044,30 +3893,40 @@ function developPlan (st = {}) {
     return { action: 'store_surplus', stage,
       reason: `暂时用不到的余量${surplusTotal}件(${surplus.slice(0, 4).map(i => i.name + 'x' + i.count).join(',')})存营地分类箱, 随身保留量不动, 需要时取用` }
   }
-  if (!st.packedForTravel && stoneKitReady && !st.hasCamp && (st.y == null || st.y >= 55)) {
-    return { action: 'camp', stage, reason: '破死亡循环: 石套后先建安全营地(床重生点+分类箱+火把+围墙), 装备食物存箱死亡不全丢, 再打猎储备' }
-  }
-  if (cooked < 16 && stoneKitReady) {
-    return { action: 'hunt', stage, reason: `石套+营地完成, 批量采食补储备(身上熟食${cooked}/16, 箱子${chestFood}/32), 不远行` }
+  // 旧营地废弃后不原地建营地: 落到下面打猎烤熟, 新营地等远离掠夺者/有猎物/平坦新点再建
+  if (cooked < 4 && !(cooked >= KEEP_COOKED && chestFood >= 2 && !st.isNight && hp >= 14) && coreKitReady && tier('pickaxe') >= 1 && !huntZeroSwitch) { // 常备2+床边箱2+白天血>=14铁盾插队(Q3), 不被hunt批量截走整夜排不上(2026-12-20 10:23存箱后连hunt远程撤退); 没镐先木镐石套, 不拿木剑空猎攒粮; hunt零收获>=2没石核心件先挖石
+    return { action: 'hunt', stage, reason: `石套+营地完成, 批量采食补储备(常备熟食${cooked}/2, 床边箱粮${chestFood}), 不远行` }
   }
   // 顺序硬规则(DeepSeek harness评审): 猎羊->床睡->烤熟16->挖1铁做盾->食物箱32。
   // 盾排食物箱前: 继续猎/钓防骷髅; 白天血够才挖铁, 夜里/残血不为盾送死。
-  if (cooked >= 16 && stoneKitReady && !has('shield') && hp > 12 && food > 6 && !st.isNight) {
+  if (ironShieldGateDecision({ cooked, chestFood, isNight: st.isNight, hp }).ok && tier('pickaxe') >= 2 && !has('shield') && food > 6) { // Q3门槛: 常备2+箱2+白天+血>=14, 露头铁在mine前再查
     const chestShield = chestFind(/^shield$/)
     if (chestShield) return retrieveMat(chestShield, 1, '取盾防骷髅, 不重复挖铁')
-    if ((inv.iron_ingot || 0) >= 1 && planks >= 6) return { action: 'craft', item: 'shield', stage, reason: '熟食16达标, 1铁6木板先做盾防骷髅, 再补食物箱32' }
-    if ((inv.iron_ingot || 0) >= 1 && planks < 6 && logs > 0) {
-      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n))
+    if ((inv.iron_ingot || 0) >= 1 && samePlanks >= 6) return { action: 'craft', item: 'shield', stage, reason: '常备达标, 1铁6同种木板先做盾防骷髅' }
+    if ((inv.iron_ingot || 0) >= 1 && samePlanks < 6 && logs > 0) {
+      const logName = shieldLogPick()
       if (logName) return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 8, stage, reason: '有铁做盾缺木板, 先合木板凑6' }
     }
-    if ((inv.iron_ingot || 0) >= 1 && planks < 6) return { action: 'collect_log', count: 2, stage, reason: '有铁做盾缺木板, 砍2原木凑木板' }
+    if ((inv.iron_ingot || 0) >= 1 && samePlanks < 6) return { action: 'collect_log', count: 2, stage, reason: '有铁做盾缺同种木板, 砍2原木凑木板' }
     if ((inv.raw_iron || 0) >= 1) {
       const fuel = smeltFuelDecision({ inventory: inv, count: 1, item: 'raw_iron', coalNear: st.coalNear, pickTier: tier('pickaxe'), cooked, torch: inv.torch || 0, chestFuel: (chestFind(FUEL_RE) || [])[0] })
       if (fuel.action !== 'smelt') return { ...fuel, stage }
-      return { action: 'smelt', item: 'raw_iron', count: 1, stage, reason: '冶炼1粗铁做盾, 熟食16后盾优先于食物箱32' }
+      return { action: 'smelt', item: 'raw_iron', count: 1, stage, reason: '冶炼1粗铁做盾, 盾优先于囤粮' }
     }
-    return retrieveMat(chestFind(/^(raw_iron|iron_ingot)$/), 1, '做盾防骷髅') ||
-      { action: 'mine', ore: 'iron_ore', count: 2, stage, reason: '熟食16达标没盾, 浅层挖露头铁1块做盾, 再补食物箱32' }
+    const chestIron = retrieveMat(chestFind(/^(raw_iron|iron_ingot)$/), 1, '做盾防骷髅')
+    if (chestIron) return chestIron
+    // 火把<16先火把步骤再挖铁做盾(DeepSeek二轮: 盾分支靠前+mine补给门禁=火把死锁)
+    if ((inv.torch || 0) < 16) {
+      const tp = retrieveMat(chestFind(/^(coal|charcoal)$/), 4, '做火把再挖铁做盾') || torchPlanDecision(inv, st)
+      if (tp) return { ...tp, stage, reason: tp.reason + '; 火把够16再挖铁做盾' }
+    }
+    // 镐耐久/空位也查(DeepSeek二轮): 只解火把, 镐快坏/背包满 mine 仍被门禁拒空转
+    if (st.pickDurabilityPct != null && st.pickDurabilityPct <= 30)
+      return { action: 'craft', item: 'stone_pickaxe', stage, reason: `镐耐久${Math.round(st.pickDurabilityPct)}%<=30, 先补新镐再挖铁做盾` }
+    if ((st.freeSlots != null ? st.freeSlots : st.emptySlots) != null && (st.freeSlots != null ? st.freeSlots : st.emptySlots) < 8)
+      return { action: 'organize', stage, reason: '背包空位<8, 先整理存箱再挖铁做盾, 不被下井门禁拒' }
+    if (st.surfaceIronNear === false) return { action: 'hunt', stage, reason: '铁盾门槛齐但附近无露头铁, 不深挖送死, 先猎烤存取边走边找露头铁' }
+    return { action: 'mine', ore: 'iron_ore', count: 2, stage, reason: '铁盾门槛齐(常备2+床边箱2+白天+血>=14)火把够, 挖露头铁1块做盾不深挖' }
   }
   // 备用石镐石剑存营地箱(DeepSeek评审): 石套齐+熟食16+有盾后, 营地附近补备用存箱
   if (cooked >= 16 && stoneKitReady && has('shield') && st.hasCamp && st.campDist != null && st.campDist <= 24 && hp > 12 && !st.isNight) {
@@ -2082,23 +3941,25 @@ function developPlan (st = {}) {
     return { action: 'camp', stage, reason: '储备已达标且在营地附近但营地未验收建成, 回营地维护验收(围墙/分类箱/床识别记坐标), 不当没营地' }
   }
   // 食物箱<32但身上正好16时不死磕hunt(会立刻达标空转): 先发育, 有多余熟食再存箱补32
-  if (!st.packedForTravel && st.hasCamp && cooked >= 32 && chestFood < 32) return { action: 'store_food', stage, reason: `熟食充足, 存食物箱补储备(${chestFood}/32)` }
-  if (!foodItems && food <= 10 && stoneKitReady) return { action: 'hunt', stage, reason: '饥饿且石套完成, 采食补储备' } // 没石套先做石套, 紧急饥饿<=6上面已处理
-  // 3 快速发育木阶段: 默认只做木镐直奔石套件; 木剑/木斧非必要不做, 有必要(防身/砍树效率)可以做
+  
+  if (!foodItems && food <= 10 && coreKitReady && !huntZeroSwitch) return { action: 'hunt', stage, reason: '饥饿且石套完成, 采食补储备' } // 没石套先做石套, 紧急饥饿<=6上面已处理
+  // 3 木阶段: 没武器且熟食<4先木剑再猎羊(业主顺序武器→羊肉羊毛→床), 有存粮才直奔木镐
   if (tier('pickaxe') < 1) {
-    const plankNeed = (has('crafting_table') || st.tableNear ? 0 : 4) + ((inv.stick || 0) >= 2 ? 0 : 2) + 3
+    const needSwordFirst = tier('sword') < 1 && tier('axe') < 1 && cooked < 4
+    const plankNeed = (has('crafting_table') || st.tableNear ? 0 : 4) + ((inv.stick || 0) >= (needSwordFirst ? 3 : 2) ? 0 : 2) + 3 + (needSwordFirst ? 2 : 0)
     if (planks + logs * 4 < plankNeed) {
       const needLogs = Math.max(1, Math.ceil((plankNeed - planks) / 4))
       return retrieveMat(chestFind(/(_log|_wood|_stem|_hyphae)$/), needLogs, '合木板做木镐') ||
         { action: 'collect_log', count: needLogs, stage, reason: '砍原木够工作台+木棍+木镐就停, 不多砍夜里耗着掉血' }
     }
     if (planks < plankNeed && logs > 0) {
-      const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+      const logName = shieldLogPick() || 'oak_log'
       return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 16, stage, reason: '先把原木合成木板再做工作台/木棍/木镐' }
     }
     if (!has('crafting_table') && !st.tableNear) return { action: 'craft', item: 'crafting_table', stage, reason: '做工作台做木镐' }
-    if ((inv.stick || 0) < 2) return { action: 'craft', item: 'stick', count: 4, stage, reason: '补木棍做木镐' }
-    return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '先做木镐挖石头, 其他木工具非必要不做' }
+    if ((inv.stick || 0) < (needSwordFirst ? 3 : 2)) return { action: 'craft', item: 'stick', count: 4, stage, reason: needSwordFirst ? '补木棍先做木剑猎羊' : '补木棍做木镐' }
+    if (needSwordFirst) return { action: 'craft', item: 'wooden_sword', stage, reason: '没武器先木剑, 再猎羊肉羊毛做床, 不空手换区' }
+    return { action: 'craft', item: 'wooden_pickaxe', stage, reason: '有武器/存粮, 做木镐挖石头' }
   }
   // 必要时可以做木工具: 没石材前有怪防身做木剑, 大量砍树效率需要做木斧; 默认跳过省木头
   if (tier('sword') < 1 && st.hostileNear && planks >= 2 && (inv.stick || 0) >= 1) {
@@ -2120,7 +3981,7 @@ function developPlan (st = {}) {
     const stickNeedIron = ironMissing.reduce((s, [k]) => s + (k === 'sword' ? 1 : 2), 0)
     if ((inv.stick || 0) < stickNeedIron) {
       if (planks < 2 && logs > 0) {
-        const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+        const logName = shieldLogPick() || 'oak_log'
         return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 16, stage, reason: '铁锭够做铁工具, 先合木板补木棍' }
       }
       if (planks < 2) return { action: 'collect_log', stage, reason: '铁锭够做铁工具, 砍原木补木棍' }
@@ -2144,8 +4005,8 @@ function developPlan (st = {}) {
       return { action: 'craft', item: 'furnace', stage, reason: `圆石${cobble}先做熔炉烤肉补储备, 石斧石锹后补` }
     }
     // 核心三件齐(石镐石剑熔炉)先打猎补储备, 石斧石锹不挡食物储备
-    if (tier('pickaxe') >= 2 && tier('sword') >= 2 && !sk.furnaceMissing && cooked < 16) {
-      return { action: 'hunt', stage, reason: `核心件齐, 先采食补储备(身上熟食${cooked}/16), 石斧石锹后补` }
+    if (tier('pickaxe') >= 2 && tier('sword') >= 2 && !sk.furnaceMissing && cooked < 4) {
+      return { action: 'hunt', stage, reason: `核心件齐, 先采食补常备(常备熟食${cooked}/2), 石斧石锹后补` }
     }
     if (sk.collectCount > 0) {
       return retrieveMat(chestFind(/^cobblestone$/), sk.collectCount, '合成石套缺件/熔炉') ||
@@ -2156,7 +4017,7 @@ function developPlan (st = {}) {
     if (stickShort > 0) {
       const planksNeed = Math.ceil(stickShort / 4) * 2
       if (planks < planksNeed && logs > 0) {
-        const logName = Object.keys(inv).find(n => /(_log|_wood|_stem|_hyphae)$/.test(n)) || 'oak_log'
+        const logName = shieldLogPick() || 'oak_log'
         return { action: 'craft', item: logName.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 16, stage, reason: '先合木板补木棍做石套件' }
       }
       if (planks < planksNeed) {
@@ -2173,7 +4034,7 @@ function developPlan (st = {}) {
     if (tier('shovel') < 2) return { action: 'craft', item: 'stone_shovel', stage, reason: '做石锹挖土沙砾' }
     return { action: 'craft', item: 'furnace', stage, reason: '做熔炉冶炼烤肉' }
   }
-  if (cooked < 16) return { action: 'hunt', stage, reason: `石套件完成, 采食补储备(身上熟食${cooked}/16)` }
+  if (cooked < 4 && !(cooked >= KEEP_COOKED && chestFood >= 8)) return { action: 'hunt', stage, reason: `身上熟食${cooked}箱存${chestFood}, 近猎烤熟>=4留2存余攒存粮底座` }
   if (cobble < sk.reserveTarget) {
     return retrieveMat(chestFind(/^cobblestone$/), sk.reserveTarget - cobble, '补圆石储备') ||
       { action: 'collect_stone', count: sk.reserveTarget - cobble, stage,
@@ -2181,15 +4042,16 @@ function developPlan (st = {}) {
   }
   if (target === 'stone') return { action: 'collect_log', stage, reason: '石套+圆石储备完成, 继续收集原木材料' }
   if ((inv.torch || 0) < 16) {
-    if ((inv.coal || 0) + (inv.charcoal || 0) < 4) return retrieveMat(chestFind(/^(coal|charcoal)$/), 4, '做火把/燃料') ||
-      { action: 'mine', ore: 'coal_ore', count: 12, stage, reason: '挖煤做火把/燃料' }
-    return { action: 'craft', item: 'torch', count: 16, stage, reason: '做火把下矿照明' }
+    const tp = ((inv.coal || 0) + (inv.charcoal || 0) < 4 ? retrieveMat(chestFind(/^(coal|charcoal)$/), 4, '做火把/燃料') : null) ||
+      torchPlanDecision(inv, st)
+    if (tp) return { ...tp, stage }
   }
-  // 5 铁阶段: 粗铁->冶炼->铁镐/铁剑/铁甲
-  const ironNeed = 3 + 2 + 5 + 8 + 7 + 4 // 镐剑+全套甲
+  // 5 第一阶段铁套满分(业主2026-12-20): 铁甲全套+铁工具全套(镐剑斧锹锄+盾)+食物储备32+垫脚64=100分
+  const ironNeed = 3 + 2 + 3 + 1 + 2 + 1 + 5 + 8 + 7 + 4 // 镐剑斧锹锄盾+全套甲=36
   const ironHave = (inv.iron_ingot || 0) + (inv.raw_iron || 0)
-  const armorDone = has('iron_helmet') && has('iron_chestplate') && has('iron_leggings') && has('iron_boots')
-  if (tier('pickaxe') < 3 || tier('sword') < 3 || !armorDone) {
+  const armorDone = ['helmet', 'chestplate', 'leggings', 'boots'].every(p => has('iron_' + p) || has('diamond_' + p) || has('netherite_' + p))
+  const toolsDone = ['pickaxe', 'sword', 'axe', 'shovel', 'hoe'].every(p => tier(p) >= 3) && has('shield')
+  if (!toolsDone || !armorDone) {
     if ((inv.raw_iron || 0) > 0 && (inv.iron_ingot || 0) < ironNeed) {
       const fuel = smeltFuelDecision({ inventory: inv, count: inv.raw_iron, item: 'raw_iron', coalNear: st.coalNear,
         pickTier: tier('pickaxe'), cooked, torch: inv.torch || 0, chestFuel: (chestFind(FUEL_RE) || [])[0] })
@@ -2198,21 +4060,55 @@ function developPlan (st = {}) {
     }
     if (ironHave < ironNeed) return retrieveMat(chestFind(/^(raw_iron|iron_ingot)$/), ironNeed - ironHave, '冶炼/合成铁套') ||
       { action: 'mine', ore: 'iron_ore', count: Math.min(24, ironNeed - ironHave + 4), stage, reason: '挖铁矿做铁套' }
-    if (tier('pickaxe') < 3) return { action: 'craft', item: 'iron_pickaxe', stage, reason: '做铁镐挖钻石' }
-    if (tier('sword') < 3) return { action: 'craft', item: 'iron_sword', stage, reason: '做铁剑' }
+    if (tier('pickaxe') < 3) return { action: 'craft', item: 'iron_pickaxe', stage, reason: '做铁镐(第一阶段铁工具全套)' }
+    if (tier('sword') < 3) return { action: 'craft', item: 'iron_sword', stage, reason: '做铁剑(第一阶段铁工具全套)' }
+    if (tier('axe') < 3) return { action: 'craft', item: 'iron_axe', stage, reason: '做铁斧(第一阶段铁工具全套)' }
+    if (tier('shovel') < 3) return { action: 'craft', item: 'iron_shovel', stage, reason: '做铁锹(第一阶段铁工具全套)' }
+    if (tier('hoe') < 3) return { action: 'craft', item: 'iron_hoe', stage, reason: '做铁锄(第一阶段铁工具全套)' }
+    if (!has('shield')) return { action: 'craft', item: 'shield', stage, reason: '做盾(第一阶段铁工具全套)' }
     for (const piece of ['iron_chestplate', 'iron_leggings', 'iron_helmet', 'iron_boots']) {
-      if (!has(piece)) return { action: 'craft', item: piece, stage, reason: '做铁甲 ' + piece }
+      if (!has(piece) && !has(piece.replace('iron_', 'diamond_')) && !has(piece.replace('iron_', 'netherite_')))
+        return { action: 'craft', item: piece, stage, reason: '做铁甲全套 ' + piece }
     }
   }
-  if (target === 'iron') return { action: 'hunt', stage, reason: '铁套完成, 补食物储备' }
+  // 第一阶段收尾: 食物储备(熟食+箱粮)32 + 垫脚方块64, 实数验收满分才算完成
+  if (cooked + chestFood < 32) return { action: 'hunt', stage, reason: `第一阶段食物储备${cooked + chestFood}/32(熟食${cooked}+箱粮${chestFood}), 打猎烤熟存箱补满` }
+  if (scaffoldCountOf(inv) < 64) return { action: 'collect_stone', count: 64 - scaffoldCountOf(inv), stage,
+    reason: `第一阶段垫脚方块${scaffoldCountOf(inv)}/64, 挖圆石补满垫脚储备` }
+  if (target === 'iron') return { action: 'hunt', stage, reason: '第一阶段全部完成100分, 补食物储备' }
   // 6 钻石: 铁镐+铁甲+食物血量都够才下探, 否则先补给
   if (hp < 16 || food < 14 || !foodItems) return { action: 'hunt', stage, reason: '下探钻石前先吃饱回血补食物' }
   if ((inv.diamond || 0) >= 3 && tier('pickaxe') < 4) return { action: 'craft', item: 'diamond_pickaxe', stage, reason: '钻石够了做钻石镐' }
   return { action: 'mine_diamond', stage, reason: '下探挖钻石(保命: 岩浆/怪/血低立刻撤)' }
 }
 
+/* SayCan可行集出口(2026-12-18 DeepSeek harness评估落地): developPlan表化行为树的
+ * 每个计划动作先过可行集, 危险/不可行(夜猎远猎/有怪外出/没镐挖铁/残血远猎)
+ * 根本不生成, 按效用分换安全候选, 不再靠事后拦截补边界。 */
+function developPlan (st = {}) {
+  const plan = chestPlanGate(developPlanRaw(st), st) // 箱子叫拿才拿: 自主计划不派存取看箱
+  const args = { ore: plan.ore, item: plan.item, nearOnly: !!st.preyNear }
+  const action = plan.action === 'mine_diamond' ? 'mine' : plan.action
+  const checkArgs = plan.action === 'mine_diamond' ? { ore: 'diamond_ore' } : args
+  const f = feasibleSet.actionFeasibility(action, checkArgs, st)
+  if (f.feasible) return plan
+  const safe = feasibleSet.feasibleCandidates([
+    { skill: 'flee', reason: '怪近先撤' },
+    { skill: 'eat', reason: '吃东西回血' },
+    ...(!st.isNight && !st.hostileNear && !st.ranged24 ? [] : [{ skill: 'hide', reason: '躲藏等天亮/怪散' }]), // 白天无怪hide零进展死循环(16:08真机满血空手hide连派), 白天改砍树推进石套
+    { skill: 'collect_log', reason: '白天无怪砍树做工具' }
+  ], st).feasible
+  // flee只在真有怪时效用最高; 无怪时hide/collect_log优先, 不空逃
+  const pick = (st.hostileNear || st.ranged24 || (st.hostileDist != null && st.hostileDist <= 24))
+    ? safe[0]
+    : (safe.find(c => c.skill !== 'flee') || safe[0] || { skill: 'hide' })
+  return { action: pick.skill, stage: plan.stage, feasibleExcluded: plan.action,
+    reason: `可行集排除 ${plan.action}(${f.reason}), 按效用改 ${pick.skill}: ${pick.reason}` }
+}
+
 // P1-3 home结构化: {x,y,z,dimension,door,bed,confirmed}; 旧places/note兼容迁移, 判断用字段不用名字
 function migrateHome (mem = {}) {
+  if (mem.campAbandoned) return null // 旧营地/家废弃, go_home不派发
   const places = Array.isArray(mem.places) ? mem.places : []
   const place = places.find(x => x && (x.category === 'home' || /^(家|固定家|home)$/i.test(String(x.name || ''))))
   const raw = mem.home && typeof mem.home === 'object' ? mem.home : null
@@ -2264,7 +4160,7 @@ function clearGoHomeFailure (mem) { if (mem) mem.goHomeFail = null }
 function valuableHomeReason (st = {}) {
   const v = st.valuable || 0
   if (v >= VALUABLE_HOME_MIN) return `携带贵重物品${v}件(>=${VALUABLE_HOME_MIN}), 回家入库防死亡掉落`
-  const tight = (st.emptySlots != null && st.emptySlots <= 2) || (st.cooked != null && st.cooked < 4)
+  const tight = (st.emptySlots != null && st.emptySlots <= 2) || (st.cooked != null && st.cooked < 2) // 留2常备不算补给吃紧
   if (v > 0 && tight) return `携带贵重物品${v}件且背包/补给吃紧(空位${st.emptySlots == null ? '?' : st.emptySlots} 熟食${st.cooked == null ? '?' : st.cooked}), 回家入库补给`
   return null
 }
@@ -2282,7 +4178,7 @@ function homeLoopDecision (st = {}) {
   const primary = st.taskDone ? '任务完成, 回家存仓休整'
     : vr ? vr
     : (st.emptySlots != null && st.emptySlots <= 2) ? `背包快满(空位${st.emptySlots}), 回家存仓不沿途乱放箱子`
-    : (st.cooked != null && st.cooked < 4) && (st.chestFood || 0) >= 16 ? '身上补给低, 回家食物箱补给' : null
+    : (st.cooked != null && st.cooked < 2) && (st.chestFood || 0) >= 16 ? '常备<2, 回家食物箱补给' : null
   const candidates = []
   if (primary) candidates.push(primary)
   if (tod != null && tod >= 11500 && tod < 23500) candidates.push('夜晚临近, 回家睡觉不野外放床覆盖重生点')
@@ -2477,16 +4373,21 @@ function routeGate (route, inv, hp, food) {
 // 当前任务没做完/没失败/没超时, 普通新任务一律拒绝不排队(排队只留最新=面板每20秒派新技能顶掉旧排队, 做完立刻跳走)。
 // 只有保命(flee/eat/stop)、玩家强制指令、待机让位能切换; 切换后旧任务不恢复排队, 做完当前再重新决策。
 const LOW_PRIORITY_SKILLS = new Set(['idle', 'wander', 'follow'])
-const URGENT_SKILLS = new Set(['flee', 'eat', 'stop']) // come/follow/goto 只有玩家指令(force)才抢占
+const URGENT_SKILLS = new Set(['flee', 'eat', 'stop', 'hunt']) // hunt找食不被任务锁堵(业主删冲突), 保命反射仍更高层拦截 // come/follow/goto 只有玩家指令(force)才抢占
 function skillPriority (name, args = {}) {
   if (URGENT_SKILLS.has(name) || args.urgent || args.force || args.playerCommand) return 3
   if (LOW_PRIORITY_SKILLS.has(name)) return 0
   return 1
 }
-function dispatchDecision (currentName, name, args = {}) {
+function dispatchDecision (currentName, name, args = {}, currentPlanAction = null) {
   if (!currentName) return 'run'
   if (name === 'stop') return 'preempt'
   if (currentName === name && !args.force) return 'duplicate'
+  // 2026-12-21 07:48真机: develop子步骤已是hunt, 外部生存循环又派hunt抢占,
+  // 内层hunt每轮第1段被打断、外层第2段回空箱营地交差, 乒乓耗粮饥饿5->3零收获92轮。
+  // 同一件事已在做就不抢占(玩家强制指令除外), 外部派发锁定退避等内层做完。
+  if (name === 'hunt' && currentName === 'develop' && currentPlanAction === 'hunt' &&
+      !args.force && !args.playerCommand) return 'locked'
   if (skillPriority(name, args) >= 3) return 'preempt'
   if (LOW_PRIORITY_SKILLS.has(currentName)) return 'preempt'
   return 'locked'
@@ -2529,6 +4430,41 @@ function recordTaskOutcome (cooldowns, name, args = {}, ok, now = Date.now()) {
   const waitMs = Math.min(120000, 15000 * Math.pow(2, fails - 1))
   cooldowns[key] = { fails, until: now + waitMs, at: now }
   return cooldowns[key]
+}
+// 瞬间返回熔断(2026-12-20 13:28-13:45真机: flee任务锁占用时调用方无sleep紧循环派
+// develop, 每次瞬间被任务锁拒绝且写多行日志, 17分钟刷8.2GB面板被拖死):
+// 任何技能/拒绝瞬间返回(<3秒且非success)记streak, 拒绝延迟退避1s->2s->4s->5s封顶
+// 才返回(调用方await被节流, 紧循环自动变慢); 同键拒绝日志10秒只落一条带抑制计数。
+// 保命例外: flee且怪24格内/血<=12、eat饥饿<=6、玩家指令/force/_resume不吃熔断延迟。
+const INSTANT_RETURN_MS = 3000
+function instantBackoffWaitMs (streak) { return Math.min(5000, 1000 * Math.pow(2, Math.max(0, (streak || 1) - 1))) }
+// 熔断键带参数区分: 同技能换目标/换原因真重试不误拦(go_home异原因), 同参数紧循环才熔断
+function instantKeyOf (name, args = {}) {
+  return taskCooldownKey(name, args || {}) + (args && args.reason ? ':' + String(args.reason).slice(0, 24) : '')
+}
+function recordInstantReturn (records, key, durationMs, verdict, now = Date.now()) {
+  if (!records || !key) return null
+  if (durationMs >= INSTANT_RETURN_MS || verdict === 'success') { delete records[key]; return null }
+  const streak = ((records[key] && records[key].streak) || 0) + 1
+  const waitMs = instantBackoffWaitMs(streak)
+  records[key] = { streak, waitMs, until: now + waitMs, at: now }
+  return records[key]
+}
+function instantBackoffDecision (records, key, now = Date.now(), opts = {}) {
+  if (opts.bypass) return { blocked: false, waitMs: 0, reason: '保命/玩家指令不吃瞬间返回熔断' }
+  const rec = records && records[key]
+  if (rec && now < rec.until) return { blocked: true, waitMs: rec.until - now, streak: rec.streak,
+    reason: `${key} 瞬间返回连${rec.streak}次熔断退避${Math.ceil((rec.until - now) / 1000)}秒, 不紧循环空转刷日志` }
+  return { blocked: false, waitMs: 0, reason: '不在瞬间返回熔断' }
+}
+// 拒绝日志节流: 同键10秒只落一条, 下一条带抑制计数(任务锁/重复派发/未进服共用)
+function throttledLogDecision (state, key, now = Date.now(), windowMs = 10000) {
+  if (!state) return { log: true, suppressed: 0 }
+  const rec = state[key]
+  if (rec && now - rec.at < windowMs) { rec.suppressed = (rec.suppressed || 0) + 1; return { log: false, suppressed: rec.suppressed } }
+  const suppressed = rec ? (rec.suppressed || 0) : 0
+  state[key] = { at: now, suppressed: 0 }
+  return { log: true, suppressed }
 }
 // 采集白名单: collect只许天然资源, 人造/建筑/容器/床一律拒(自己临时物走repair回收, 箱子走inspect_chest)
 const COLLECT_ALLOWED_RE = new RegExp('^(' + [
@@ -2639,7 +4575,7 @@ function fallVerdict (st = {}) {
   const damage = fallDamageFor(h, landing)
   const reserve = st.reserve == null ? 2 : st.reserve
   if (damage > 0 && (hp <= 12 || food <= 6)) return { ok: false, damage, reason: `血${Math.round(hp)}/饥饿${food}低不主动掉血(预计摔伤${damage}), 绕路` }
-  if (damage >= hp - reserve) return { ok: false, damage, reason: `预计摔伤${damage}血${Math.round(hp)}留不够${reserve}血余量, 不跳` }
+  if (damage > 0 && damage >= hp - reserve) return { ok: false, damage, reason: `预计摔伤${damage}血${Math.round(hp)}留不够${reserve}血余量, 不跳` } // 零摔伤下落不查余量: 血1时0>=-1恒真会把人钉死崖边(13:29真机edge_stop刷屏)
   return { ok: true, damage, reason: damage ? `下落${h}格预计摔伤${damage}血够` : `下落${h}格无摔伤` }
 }
 
@@ -2700,6 +4636,36 @@ function waterDropReflexDecision (st = {}) {
 }
 // 寻路 movements 统一配置: infiniteLiquidDropdownDistance=false 是关键(库默认true=为落水无限下坠跳崖)
 // maxDropDown 血低(<12)/保命场景(safe)只许掉1格, 正常最多2格(掉2格无摔伤且能下台阶地形, 再多就是盲跳坑)
+
+// 两格高差不搭桥(业主): 高差<=2直接跳/走下去(掉2格无摔伤), 搭桥垫块只用于深沟/岩浆/水域无路可走
+
+// 潜行白名单(业主反复指出莫名下蹲): 只搭桥防掉/掩体躲怪/崖边急停/下船/玩家指令潜行;
+// 放方块/没怪原地/日常移动一律不潜行, 其余强制松开并日志记录原因验收
+const SNEAK_ALLOWED = new Set(['bridge','cover','edge_stop','dismount','player_sneak','cliff_cooldown'])
+
+// 夜里不站桩(业主:晚上站着不动): 回营地睡觉/地洞发育/带火把干活, 卡住看门狗夜里生效
+function nightActivityDecision (st = {}) {
+  if (!st.isNight) return { act: 'develop', reason: '白天主线发育' }
+  if (st.stuckMs >= 30000) return { act: 'unstuck', reason: `夜里卡住${Math.round(st.stuckMs/1000)}秒看门狗脱困换动作, 不站桩` }
+  if (st.campBedKnown && st.campDist != null && st.campDist <= 96) return { act: 'camp_sleep', reason: '夜里回营地睡觉设重生点' }
+  if (st.rawFood > 0 || st.hasPick) return { act: 'burrow', reason: '夜里地洞发育:封顶烧东西挖煤铁, 不站桩挂机' }
+  if (st.hasTorch && st.hp > 10) return { act: 'work_torch', reason: '夜里带火把照明干活(砍树挖石近营地)' }
+  return { act: 'hide_work', reason: '夜里垫高/地洞庇护内整理烤肉轻活, 不站地面挂机' }
+}
+
+function sneakDecision (st = {}) {
+  if (SNEAK_ALLOWED.has(st.reason)) return { sneak: true, reason: `潜行允许:${st.reason}` }
+  return { sneak: false, reason: `潜行禁止:${st.reason || '无原因'}莫名下蹲强制松开` }
+}
+
+function bridgeDecision (st = {}) {
+  const drop = st.heightDiff == null ? 0 : st.heightDiff
+  if (st.landing === 'lava' || st.landing === 'water_deep') return { act: 'bridge', reason: '落点岩浆/深水才搭桥' }
+  if (drop <= 2) return { act: 'walk_down', reason: `高差${drop}格直接跳/走下去, 不搭桥不垫块` }
+  if (st.hasDetour) return { act: 'detour', reason: `高差${drop}格先绕路, 不搭桥` }
+  return { act: 'bridge', reason: `深沟高差${drop}格无绕路才搭桥` }
+}
+
 function movementsConfig (st = {}) {
   const hp = st.hp == null ? 20 : st.hp
   const food = st.food == null ? 20 : st.food
@@ -2710,18 +4676,18 @@ function movementsConfig (st = {}) {
   return {
     allowSprinting: !st.noSprint && food > sprintGate, // 饥饿低/搜索步行禁疾跑耗粮, 保命技能另行放行
     allowParkour: false, // 禁跑酷跳崖: 跳跃只走台阶/浅沟落点检查
-    allow1by1towers: true,
+    allow1by1towers: !!st.escapeDrop, // 平时禁垫柱搭桥乱搭, 脱困才开
     canOpenDoors: true,
     canDig: !!st.allowDig, // 默认禁挖, 只有脱困/回地面才开
     digCost: st.digCost == null ? 10 : st.digCost,
-    placeCost: st.digCost == null ? 10 : st.digCost,
+    placeCost: st.escapeDrop ? 2 : 100, // 平时放块代价拉满不乱搭; 第3级脱困放行垫块上陡坡(14:41营地崖下卡死: placeCost100寻路宁可无路也不垫)
     // 脱困受控下崖(2026-12-17正式服悬崖边卡死实证): 第3级脱困放宽到3格=原版无摔伤上限,
     // 寻路器算出的落点才走, 不是盲跳; 再高会掉血, 残血绝不放宽过3; 摔死过脱困上限也收紧
     maxDropDown: st.escapeDrop ? Math.min(escapeCap, (hp <= 8 || food <= 6) ? 2 : 3)
-      : Math.min(dropCap, (st.safe || hp < 16 || food <= sprintGate) ? 1 : 2), // 低血低饥饿只掉1格防摔
+      : Math.min(Math.max(dropCap, 2), hp <= 8 ? 1 : 2), // 掉2格无摔伤直接走下去不搭桥, 残血才只掉1
     infiniteLiquidDropdownDistance: false, // 不许为落水无限下坠
     dontCreateFlow: true,
-    liquidCost: th.liquidCost == null ? 3 : th.liquidCost // 游泳路径加价: 优先绕岸/搭桥, 不轻易下水(溺水/被冲走)
+    liquidCost: th.liquidCost == null ? 10 : th.liquidCost // 游泳路径加价: 优先绕岸/搭桥, 不轻易下水(溺水/被冲走)
   }
 }
 // 扫描某列落点: nameAt(x,y,z)->方块名|null(未加载), solidAt(x,y,z)->是否实心; 从脚层 y 往下找第一个落点
@@ -2826,6 +4792,13 @@ function modeDecision (st = {}) {
 }
 function attach (bot, opts = {}) {
   const log = opts.log || console.log
+  // Q5六核心路径catch计数节流落日志(保命反射作用域bug被吞教训), 其余路径静默
+  function logCoreCatch (path, e) {
+    const d = coreCatchDecision(globalThis.__bbCoreCatch, path, e, Date.now())
+    if (!CORE_CATCH_PATHS.includes(path)) return
+    globalThis.__bbCoreCatch = d.state
+    if (d.log) log(`[core-catch] ${d.reason}: ${String((e && e.message) || e || '').replace(/-?\d+,-?\d+,-?\d+/g, '<pos>').slice(0, 120)}`)
+  }
   let currentMovements = null // 拟人运动: 直接改allowSprinting字段限疾跑, 不setMovements(会重置路径)
   // 死亡复盘自适应阈值缓存: 从记忆教训计数算, 死亡时更新落盘, 全技能读同一组参数
   let adaptive = deathThresholds([])
@@ -2875,7 +4848,7 @@ function attach (bot, opts = {}) {
     if (done.length) log(`[junk] 超量垃圾已丢弃 ${done.join(',')} (leaf_litter不囤/dirt留32垫块)`)
     return { ok: done.length === excess.length, discarded: done, detail: done.join(',') }
   }
-  function invMapSafe () { const m = {}; try { for (const i of bot.inventory.items()) m[i.name] = (m[i.name] || 0) + i.count } catch {} return m }
+  function invMapSafe () { const m = {}; try { for (const i of bot.inventory.items()) m[i.name] = (m[i.name] || 0) + i.count; mergeEquippedIntoMap(m, bot.inventory.slots) } catch {} return m }
   // 平滑转头: 50ms一步限角速度缓动到目标点, 不snap; 新调用顶掉旧的, 挖方块时不抢视角
   let lookToken = 0
   async function lookSmooth (point, opts2 = {}) {
@@ -2913,7 +4886,11 @@ function attach (bot, opts = {}) {
       try { mv.scaffoldingBlocks = ['dirt', 'cobblestone', 'stone', 'netherrack', 'gravel', 'sand', 'oak_planks', 'birch_planks', 'spruce_planks', 'dark_oak_planks'].map(n => bot.registry.itemsByName[n] && bot.registry.itemsByName[n].id).filter(Boolean) } catch {}
       // 寻路挖穿旁路封堵: 注册表里全部人造方块禁挖(不只列举几种木板/门/羊毛), 脱困寻路也不拆建筑
       try { if (mv.blocksCantBreak) for (const b of Object.values(bot.registry.blocksByName || {})) if (b && isManMadeBlock(b.name)) mv.blocksCantBreak.add(b.id) } catch {}
-      if (protectedZone()) mv.canDig = false
+      if (opts.digLeavesOnly) { // 只挖树叶藤蔓: 其余全部禁挖, 保护区也不拦挖叶开路
+        mv.canDig = true
+        if (mv.blocksCantBreak) for (const b of Object.values(bot.registry.blocksByName || {}))
+          if (b && !digLeavesOnlyBlock(b.name)) mv.blocksCantBreak.add(b.id)
+      } else if (protectedZone()) mv.canDig = false
       // 硬禁空手挖石: 没镐时寻路禁止挖石类方块, 先合成木镐(背包只有原木寻路挖石教训)
       if (!bot.inventory.items().some(i => /_pickaxe$/.test(i.name)) && mv.blocksCantBreak) {
         for (const n of ['stone','cobblestone','deepslate','granite','diorite','andesite','tuff','calcite','basalt','netherrack','coal_ore','iron_ore','copper_ore','gold_ore','diamond_ore','redstone_ore','lapis_ore','emerald_ore','deepslate_coal_ore','deepslate_iron_ore','deepslate_diamond_ore','obsidian','stone_bricks','bricks']) {
@@ -2941,10 +4918,11 @@ function attach (bot, opts = {}) {
     if (currentMovements.canDig && protectedZone()) { currentMovements.canDig = false; log('[dig] 进入家/基地保护区, 寻路挖穿已关') }
     if (currentMovements.infiniteLiquidDropdownDistance) currentMovements.infiniteLiquidDropdownDistance = false
     if (currentMovements.allowParkour) currentMovements.allowParkour = false
-    if (((bot.health < 16 || (bot.food != null && bot.food <= adaptive.sprintFoodGate)) && currentMovements.maxDropDown > 1 && Date.now() > escapeDropUntil) || currentMovements.maxDropDown > Math.max(adaptive.maxDropCap, Date.now() <= escapeDropUntil ? adaptive.escapeDropCap : 0)) {
-      currentMovements.maxDropDown = 1
-      log(`[防跳崖] 血量${Math.round(bot.health)}/饥饿${bot.food}低, 寻路下落收紧到1格`)
-    }
+    { const dropDec = maxDropTightenDecision({ hp: bot.health, food: bot.food, escapeActive: Date.now() <= escapeDropUntil })
+      if (currentMovements.maxDropDown > dropDec.cap) {
+        currentMovements.maxDropDown = dropDec.cap
+        log(`[防跳崖] ${dropDec.reason}`)
+      } }
     if (bot.food != null && bot.food <= adaptive.sprintFoodGate && !(current && ['flee', 'fight'].includes(current.name))) {
       if (currentMovements.allowSprinting) { currentMovements.allowSprinting = false; log(`[省粮] 饥饿${bot.food}<=${adaptive.sprintFoodGate}, 寻路禁疾跑步行`) }
       try { if (bot.getControlState && bot.getControlState('sprint')) bot.setControlState('sprint', false) } catch {}
@@ -2967,13 +4945,16 @@ function attach (bot, opts = {}) {
   // 脚下柱能不能挖着缓降: 垫柱土石/树干可挖; 保护区/人造建筑/基岩黑曜石不挖; 柱下是岩浆/虚空不挖
   function canDigDownColumn () {
     try {
-      if (protectedZone()) return false
       const feet = pos().floored()
       const under = bot.blockAt(feet.offset(0, -1, 0))
+      // 自己垫的柱(木板/土石)在保护区也允许挖除缓降, 否则柱顶卡死; 建筑本体仍禁挖
+      const ownScaffold = under && (/^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(under.name) || /_planks$/.test(under.name))
+      if (protectedZone() && !ownScaffold) return false
       if (!under || under.boundingBox !== 'block') return false
-      if (isManMadeBlock(under.name) || /^(bedrock|obsidian|lava|water)$/.test(under.name)) return false
+      // 自己垫的木板柱可挖缓降(2026-12-18柱顶卡死: 木板柱被人造禁挖堵死下降); 保护区已在上面拦
+      if ((isManMadeBlock(under.name) && !/_planks$/.test(under.name)) || /^(bedrock|obsidian|lava|water)$/.test(under.name)) return false
       if (!/^(dirt|grass_block|coarse_dirt|rooted_dirt|cobblestone|cobbled_deepslate|stone|netherrack|tuff|andesite|diorite|granite|sand|gravel|sandstone)$/.test(under.name) &&
-        !/(_log|_wood|_stem|_hyphae)$/.test(under.name)) return false
+        !/(_log|_wood|_stem|_hyphae|_planks)$/.test(under.name)) return false
       const below = bot.blockAt(feet.offset(0, -2, 0))
       if (below && LANDING_HAZARDS.has(below.name)) return false
       return true
@@ -3146,8 +5127,11 @@ function attach (bot, opts = {}) {
   const taskCooldowns = {} // 任务状态锁: 同任务失败冷却, 防心跳反复派同一失败任务
   let queued = null // {name, args, resolve} 普通技能排队, 只留最新一个, 不打断当前
   let reflexBusy = false; let reflexAct = null; let reflexStartedAt = 0 // 保命反射执行中: 状态要报出来, AI不许派技能打断找食/逃跑
+  let descendActive = false // descend在develop/hunt内直调时current仍是外层技能, 防掉洞须认这个标记不误拦受控下降
   let currentPlan = null // develop 当前计划, 聊天汇报与实际技能绑定
   let fleeStuck = null // {x,z,until} 悬崖边flee移不动冷却, 防反复hopAside
+  let lastShoreAt = 0 // 最近一次真上岸干地时刻, 上岸后隔水远目标冷却防回水乒乓
+  let fleeFailStreak = { n: 0, at: 0 } // flee连败计数(5分钟过期), 无进展熔断用, 成功清零
   let tableSession = null // {spot, timer} 批量合成共用一个工作台, 全部合成完空闲45秒再挖回
   function scheduleTableReclaim (spot) {
     if (tableSession && tableSession.timer) clearTimeout(tableSession.timer)
@@ -3208,6 +5192,12 @@ function attach (bot, opts = {}) {
         const mem = loadMemory()
         mem.lessons = mergeLesson(mem.lessons, entry)
         mem.lastDeath = entry
+        if (!Array.isArray(mem.deathLog)) mem.deathLog = []
+        mem.deathLog.push({ at: new Date().toISOString(), cause: entry.cause, text: entry.text,
+          hpBefore: snap0.hp, food: snap0.food, skill: snap0.skill || null, gear: snap0.gear || null,
+          attacker: lastAttacker ? { type: lastAttacker.type, name: lastAttacker.name || lastAttacker.username || null, damage: lastAttacker.damage } : null })
+        mem.deathLog = mem.deathLog.slice(-20) // 死亡独立落盘ring, 日志轮转不断片(三次死因靠猜教训)
+        mem.totalDeaths = (mem.totalDeaths || Math.max(0, (mem.deathLog || []).length - 1)) + 1 // deaths落盘跨重启, 首次以deathLog播种
         mem.thresholds = deathThresholds(mem.lessons) // 复盘实质化: 阈值落盘, 重启也按新参数活
         adaptive = mem.thresholds
         mem.packedForTravel = false // 死亡家当掉光, 打包赶路标记失效, 先回营地发育储备
@@ -3223,11 +5213,12 @@ function attach (bot, opts = {}) {
         saveMemory(mem)
         if (mem.deathDrop) log(`[death-drop] 掉落物在 ${mem.deathDrop.x},${mem.deathDrop.y},${mem.deathDrop.z} 共${mem.deathDrop.items.length}种, 重生后5分钟内优先回去捡`)
         log(`[death-review] ${entry.text} (同类第${(mem.lessons.find(e => e.key === entry.key) || {}).count || 1}次)`)
+        try { const sl = slangLine('death', Date.now() % 997, { hp: 20 }); if (sl) chatIfPlayers(sl, { key: 'slang-death' }) } catch {} // 口语语料真调用: 死亡带一句, chatGate同类10分钟冷却
         log(`[death-review] 参数阈值已改: 打猎饥饿<=${adaptive.huntFood} 吃东西饥饿<=${adaptive.eatFood} 撤退血<=${adaptive.fleeHp} 打架血>=${adaptive.fightMinHp} 下落上限${adaptive.maxDropCap}格 氧气触发<=${adaptive.oxygenTrigger} 禁疾跑饥饿<=${adaptive.sprintFoodGate} 液体代价${adaptive.liquidCost}`)
         try { applyMovements() } catch {}
       } catch (e) { log('[death-review] 复盘失败: ' + e.message) }
       // 死亡立刻取消当前/排队技能: 防重生后 flee/hunt 拿重生位移报假成功、又冲回死地
-      lastDeathAt = Date.now(); generation++; try { lastReflexAt = 0 } catch {} // 重生立刻能反射, 不吃5秒冷却被连杀
+      lastDeathAt = Date.now(); globalThis.__bbLastDeathAt = lastDeathAt; generation++; try { lastReflexAt = 0 } catch {} // 重生立刻能反射, 不吃5秒冷却被连杀
       if (queued) { queued.resolve(result(queued.name, false, '死亡取消排队技能')); queued = null }
       try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
       log('[death] 已取消当前技能, 重生后重新评估保命/储备')
@@ -3257,7 +5248,7 @@ function attach (bot, opts = {}) {
   function result (name, ok, detail, extra = {}) {
     const r = { skill: name, ok, verdict: extra.verdict || (ok ? 'success' : 'fail'),
       detail: String(detail || ''), evidence: extra.evidence || null, at: Date.now() }
-    log('[skill-result] ' + JSON.stringify(r))
+    if (!extra.quiet) log('[skill-result] ' + JSON.stringify(r)) // quiet=拒绝类结果, 日志走10秒节流不逐条刷
     return r
   }
   // 技能前后证据快照: 运行器统一拍, 结果反馈给 AI 只认这份变化量不认模型自评
@@ -3341,7 +5332,7 @@ function attach (bot, opts = {}) {
   function chestSummary () {
     try {
       const mem = loadMemory()
-      return (Array.isArray(mem.chests) ? mem.chests : []).slice(0, 10)
+      return chestSummaryOrder(mem.chests, pos())
         .map(c => ({ x: c.x, y: c.y, z: c.z, category: c.category || null, items: c.items || {}, updatedAt: c.updatedAt || null }))
     } catch { return [] }
   }
@@ -3379,7 +5370,7 @@ function attach (bot, opts = {}) {
       timeOfDay: bot.time ? bot.time.timeOfDay : null,
       isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : null,
       dimension: bot.game ? bot.game.dimension : null,
-      inventory: inv, places: findPlaces(loadMemory()).slice(0, 20), routes: (loadMemory().routes || []).map(r => ({ name: r.name, waypoints: (r.waypoints || []).length })), foodReserve: foodReserveStatus(inv, chestSummary().filter(c => c.category === 'food').reduce((sum, c) => sum + Object.entries(c.items || {}).filter(([n]) => COOKED_RE.test(n)).reduce((x, [, v]) => x + v, 0), 0)), chests: chestSummary(), players, hostiles, animals: animals.slice(0, 6),
+      inventory: inv, places: findPlaces(loadMemory()).slice(0, 20), routes: (loadMemory().routes || []).map(r => ({ name: r.name, waypoints: (r.waypoints || []).length })), foodReserve: foodReserveStatus(inv, campChestFoodOf(loadMemory(), p).campFood), chests: chestSummary(), players, hostiles, animals: animals.slice(0, 6),
       nearbyBlocks: topBlocks,
       currentSkill: current ? { name: current.name, args: current.args, seconds: Math.round((Date.now() - current.startedAt) / 1000) }
         : (reflexBusy && reflexAct ? { name: reflexAct, args: {}, reflex: true, seconds: Math.round((Date.now() - reflexStartedAt) / 1000) } : null),
@@ -3394,7 +5385,7 @@ function attach (bot, opts = {}) {
       currentPlan,
       thresholds: adaptive, // 死亡复盘自适应参数, 面板/AI可见当前阈值
       campUnsafeUntil: (loadMemory().deathStreak || {}).campUnsafeUntil || 0,
-      deathStreak: (loadMemory().deathStreak || {}).count || 0,
+      deathStreak: (loadMemory().deathStreak || {}).count || 0, totalDeaths: loadMemory().totalDeaths || 0,
       campBed: campBedOf(loadMemory()), // 结构化营地床坐标, 没扫到实床就是null不靠备注猜
       lastAttacker: lastAttacker ? { ...lastAttacker, ageMs: Date.now() - lastAttacker.at } : null
     }
@@ -3459,6 +5450,20 @@ function attach (bot, opts = {}) {
     } catch {}
     return false
   }
+  function waterOnRoute (tx, tz) {
+    // 直线采样当前位置->目标: 任一点水面(水格上为空气)算路线隔水
+    const p = pos(); const dist = Math.hypot(tx - p.x, tz - p.z)
+    const steps = Math.min(64, Math.max(1, Math.floor(dist / 4)))
+    for (let i = 1; i < steps; i++) {
+      const x = Math.floor(p.x + (tx - p.x) * i / steps); const z = Math.floor(p.z + (tz - p.z) * i / steps)
+      for (let dy = -2; dy <= 2; dy++) {
+        const b = bot.blockAt(new Vec3(x, Math.floor(p.y) + dy, z))
+        const above = bot.blockAt(new Vec3(x, Math.floor(p.y) + dy + 1, z))
+        if (b && b.name === 'water' && above && (above.name === 'air' || above.name === 'cave_air')) return true
+      }
+    }
+    return false
+  }
   async function gotoNear (x, y, z, range, gen, timeoutMs = 120000, opts = {}) {
     const { GoalNear, GoalNearXZ } = goals()
     const xz = !!opts.xz // 只定水平坐标: 搜索点/营地/死亡点地形高差大, 固定Y会算不出路反复脱困(2026-12-17饿死实证)
@@ -3471,6 +5476,7 @@ function attach (bot, opts = {}) {
       const t0 = Date.now(); let goalAt = Date.now()
       let lastPos = pos().clone(); let lastMoveAt = Date.now()
       let bestDist = distTo(); let lastProgressAt = Date.now()
+      let waterSince = 0; let waterStartDist = null
       while (gen === generation) {
         if (opts.shouldStop && opts.shouldStop()) { bot.pathfinder.setGoal(null); return { ok: false, interrupted: true, detail: '途中发现目标, 中断寻路' } }
         const d = distTo()
@@ -3485,8 +5491,11 @@ function attach (bot, opts = {}) {
         // 寻路器正在挖/搭方块开路是正常推进, 不算卡住
         const working = bot.pathfinder.isMining && (bot.pathfinder.isMining() || bot.pathfinder.isBuilding())
         if (working) lastMoveAt = Date.now()
-        const noPath = lastPath.status === 'noPath' && lastPath.at >= goalAt &&
+        const noPathRaw = lastPath.status === 'noPath' && lastPath.at >= goalAt &&
           !(bot.pathfinder.isMoving && bot.pathfinder.isMoving())
+        // noPath宽限内不烧脱困(寻路器还在算/刚换脱困配置还没走): 宽限内卡住计时也不触发
+        const noPathDec = noPathEscapeDecision({ goalAgeMs: Date.now() - goalAt, escapes })
+        const noPath = noPathRaw && noPathDec.count
         const stuckMs = Date.now() - lastMoveAt
         if (stuckMs > 1200 && stuckMs <= 3000) {
           const beforeStep = pos().clone()
@@ -3494,14 +5503,28 @@ function attach (bot, opts = {}) {
           if (await stepUpIfNeeded(target) && pos().distanceTo(beforeStep) > 0.4) { lastPos = pos().clone(); lastMoveAt = Date.now(); setGoal() } // 垫格脱坑清过目标, 重新下发寻路
         }
         const circling = Date.now() - lastProgressAt > 15000 && stuckMs > 1000
-        if ((noPath && Date.now() - goalAt > 800) || stuckMs > 3000 || circling) {
+        const wetGoto = (() => { const f = bot.blockAt(pos().floored()); const h = bot.blockAt(pos().floored().offset(0, 1, 0)); const b = bot.blockAt(pos().floored().offset(0, -1, 0)); return inWaterDecision(f && f.name, h && h.name, b && b.name) })()
+        if (wetGoto && !waterSince) { waterSince = Date.now(); waterStartDist = d }
+        if (!wetGoto) { waterSince = 0; waterStartDist = null }
+        const waterStuck = gotoWaterStuckDecision({ inWater: wetGoto, shoreGoto: !!opts.shoreGoto, noPath, circling, stuckMs,
+          waterMs: waterSince ? Date.now() - waterSince : 0, progress: waterStartDist == null ? 0 : waterStartDist - d })
+        if (waterStuck.act === 'shore_abort') {
+          log('[goto] ' + waterStuck.reason)
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          const sr = await moveToShore(gen).catch(e => ({ ok: false, detail: e.message }))
+          if (sr.ok) lastShoreAt = Date.now()
+          return { ok: false, waterStuck: true, detail: waterStuck.reason + '; 上岸:' + sr.detail }
+        }
+        if (noPath || (stuckMs > 3000 && !(noPathRaw && !noPathDec.count)) || circling) {
           escapes++
           log(`[stuck] ${noPath ? '算不出路' : circling ? '绕圈没进展' : '3秒没移动'}, 第${escapes}级脱困 pos=${pos().floored()} target=${target}`)
           if (escapes > 3) { bot.pathfinder.setGoal(null); return { ok: false, detail: '卡住了, 脱困3次失败' } }
           if (escapes === 1) await hopAside()
           else if (escapes === 2) await escapeOnce(target)
           else if (pos().y < 55) { applyMovements(20, false, true, true); log('[stuck] 第3级脱困(地下): 高成本允许挖穿+受控下崖3格, 绕路优先不乱挖土') }
-          else { applyMovements(10, false, false, true); log('[stuck] 第3级脱困(地面): 不开挖穿, 只受控下崖3格绕路, 禁止寻路挖土抄近道(2026-12-17乱挖土)') }
+          else { // 地面脱困: 无垫块先原木合木板, 放行垫块上陡坡/搭台阶, 不开挖穿乱挖土
+            if (scaffoldCount() < 6) { const lg = bot.inventory.items().find(i => /(_log|_wood|_stem|_hyphae)$/.test(i.name) && !/^stripped_/.test(i.name)); if (lg) { try { const pn = lg.name.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'); const rec = bot.recipesFor(bot.registry.itemsByName[pn].id)[0]; if (rec) { await bot.craft(rec, Math.min(2, lg.count), null); log('[stuck] 脱困无垫块, 原木合木板垫台阶上坡') } } catch {} } }
+            applyMovements(2, false, true, true, { digLeavesOnly: true }); log('[stuck] 第3级脱困(地面): 只许挖树叶藤蔓开路(树冠围困), 受控下崖3格+垫块上陡坡, 禁止寻路挖土抄近道') }
           if (gen !== generation) break
           setGoal() // 换路重算
           goalAt = Date.now(); lastPos = pos().clone(); lastMoveAt = Date.now(); lastProgressAt = Date.now()
@@ -3517,6 +5540,46 @@ function attach (bot, opts = {}) {
   }
   async function gotoNearXZ (x, z, range, gen, timeoutMs = 60000, opts = {}) {
     return gotoNear(x, pos().y, z, range, gen, timeoutMs, { ...opts, xz: true })
+  }
+  // 接近箱子: 分段XZ+垂直绕行换路+箱边多站位, 不一口气固定Y冲33格noPath就放弃;
+  // 到箱4.5格内就能开箱(不要求站到箱子正格); 近箱被自家临时块卡位先拆记账块再换站位
+  async function gotoChestApproach (chestPos, gen) {
+    const nearChest = () => pos().distanceTo(chestPos) <= 4.5
+    if (nearChest()) return { ok: true, detail: `已在箱边${pos().distanceTo(chestPos).toFixed(1)}格` }
+    const plan = retrieveApproachPlan(pos(), chestPos)
+    let lastDetail = ''
+    for (const wp of plan.waypoints) {
+      if (gen !== generation) return { ok: false, detail: '被新技能打断' }
+      if (Math.hypot(pos().x - wp.x, pos().z - wp.z) <= 4) continue
+      let seg = await gotoNearXZ(wp.x, wp.z, 3, gen, 60000)
+      if (!seg.ok && !nearChest()) {
+        // 段走不到: 垂直方向绕行16格换路再试本段(同hunt回营绕水面), 两侧都试
+        for (const det of plan.detours) {
+          if (gen !== generation) return { ok: false, detail: '被新技能打断' }
+          log('[retrieve] 取食分段走不到, 垂直绕行换路再走')
+          const dg = await gotoNearXZ(det.x, det.z, 3, gen, 45000)
+          if (dg.ok || nearChest()) { seg = await gotoNearXZ(wp.x, wp.z, 3, gen, 60000); if (seg.ok) break }
+        }
+      }
+      if (!seg.ok && !nearChest()) lastDetail = `取食分段走不到: ${seg.detail}`
+      if (nearChest()) break
+    }
+    if (nearChest()) return { ok: true, detail: `分段走到箱边${pos().distanceTo(chestPos).toFixed(1)}格` }
+    let go = await gotoNear(chestPos.x, chestPos.y, chestPos.z, 2, gen, 60000)
+    if (go.ok || nearChest()) return { ok: true, detail: `走到箱边${pos().distanceTo(chestPos).toFixed(1)}格` }
+    lastDetail = go.detail
+    // 箱边站位被自家箱群/临时块卡住: 先拆记账临时块(只拆自己放的), 再换侧面站位
+    if (pos().distanceTo(chestPos) <= 12) {
+      try { const cl = await cleanupScaffold(gen, { center: chestPos, radius: 6, heuristic: false })
+        if (cl.cleaned) log(`[retrieve] 拆自家临时块${cl.cleaned}块清箱边卡位`) } catch {}
+    }
+    for (const off of plan.offsets) {
+      if (gen !== generation) return { ok: false, detail: '被新技能打断' }
+      go = await gotoNearXZ(off.x, off.z, 1, gen, 25000)
+      if (go.ok || nearChest()) return { ok: true, detail: `换箱边站位走到${pos().distanceTo(chestPos).toFixed(1)}格` }
+      lastDetail = go.detail
+    }
+    return { ok: false, detail: `分段+绕行+多站位仍走不到箱子: ${lastDetail}` }
   }
   async function hopAside () {
     // 脱困侧移先查落点: 方向2格内下落>2格是悬崖, 绝不往那边跳
@@ -3544,6 +5607,34 @@ function attach (bot, opts = {}) {
     // 只看正面会误判人造墙卡死, 05:29真机), 优先朝目标方向; 人造/保护区绝不挖
     try {
       const feet = pos().floored()
+      // 窄沟/坑先垫柱升过墙: 横挖只挖凹槽、原地跳撞墙都出不去(业主视频实证)
+      const wallHeights = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dz]) => {
+        let h = 0
+        for (let dy = 0; dy < 6; dy++) { const b = bot.blockAt(feet.offset(dx, dy, dz)); if (b && b.boundingBox === 'block') h++; else break }
+        return h
+      })
+      const trench = trenchEscapeDecision({ wallHeights, scaffold: scaffoldCount() })
+      if (trench.act !== 'none' && !globalThis.__bbTrenchPillar && typeof impl !== 'undefined' && impl.pillar) {
+        log('[escape] ' + trench.reason)
+        if (trench.act === 'dig_then_pillar') {
+          // 挖墙面头层天然块凑垫块(挖头层同时降墙高), 只挖天然非人造
+          for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            if (scaffoldCount() >= trench.height) break
+            const blk = bot.blockAt(feet.offset(dx, 1, dz))
+            if (blk && isNaturalDigBlock(blk.name) && !isManMadeBlock(blk.name) && bot.canDigBlock(blk)) {
+              try { await equipBestTool(blk); await digTimeout(blk, 'escape'); await sleep(400) } catch {}
+            }
+          }
+          await pickupNearbyDrops(generation, 4).catch(() => {})
+        }
+        globalThis.__bbTrenchPillar = true
+        try {
+          const beforeY = Math.floor(pos().y)
+          const pr = await impl.pillar({ height: trench.height }, generation)
+          log(`[escape] 窄沟垫柱: ${pr.detail}`)
+          if (Math.floor(pos().y) > beforeY) { await hopAside(); return }
+        } catch (e) { log('[escape] 窄沟垫柱失败: ' + e.message) } finally { globalThis.__bbTrenchPillar = false }
+      }
       // 脱困专用: 非保护区的天然原木也可挖(树冠里四周原木+树叶, 不挖原木永远出不去);
       // 剥皮原木/人造/保护区仍禁, isProtected含人造密集判定
       const escapeDiggable = b => {
@@ -3569,9 +5660,46 @@ function attach (bot, opts = {}) {
       if (!dirs.length) {
         const yaw = bot.entity.yaw
         const front = bot.blockAt(pos().offset(-Math.sin(yaw), 0, -Math.cos(yaw)).floored())
-        log(`[escape] 四周没有能挖的天然方块开路(正面${front ? front.name : '空'}), 不挖人造墙, 聊天求助玩家`)
-        chatIfPlayers(['我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?', '救命, 我被墙堵住了, 这墙我不敢挖啊', '我卡在这了, 谁来给我开个门呀'][Math.floor(Math.random() * 3)],
-          { key: `blocked:${Math.floor(pos().x / 16)},${Math.floor(pos().z / 16)}` })
+        const surrounding = []
+        let blockedDirs = 0
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const cells = [0, 1].map(dy => bot.blockAt(feet.offset(dx, dy, dz)))
+          cells.forEach(b => { if (b) surrounding.push(b.name) })
+          if (cells.some(b => b && b.boundingBox === 'block')) blockedDirs++
+        }
+        // 被自家床/箱/树叶围死(22:12真机: 站床上四面noPath, 正面chest, 寻路器起点无效):
+        // 先挖相邻/头顶树叶藤蔓开顶, 再手动朝四方向跳迈出(迈过1格高箱/床), 还不行垫柱2格
+        const nameCounts = {}; surrounding.forEach(n => { nameCounts[n] = (nameCounts[n] || 0) + 1 })
+        log(`[escape] 围困脱困: 四周方块${JSON.stringify(nameCounts)}`)
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]]) {
+          for (const dy of dx === 0 && dz === 0 ? [2] : [0, 1]) {
+            const blk = bot.blockAt(feet.offset(dx, dy, dz))
+            if (blk && (/_leaves$/.test(blk.name) || blk.name === 'vine') && bot.canDigBlock(blk)) {
+              try { await equipBestTool(blk); await digTimeout(blk, 'escape'); log(`[escape] 挖开围困树叶${blk.name}`) } catch {}
+            }
+          }
+        }
+        let steppedOut = false
+        for (const [dx, dz] of manualStepDirs(pos(), target)) {
+          const ahead = pos().offset(dx * 2, 0, dz * 2).floored()
+          const lv = landingVerdictAt(ahead, { maxHeightDiff: 3 })
+          if (!lv.verdict.ok) { log(`[escape] 手动迈步方向${dx},${dz}落点不安全(${lv.verdict.reason}/高差${lv.heightDiff}/落点${lv.landing})跳过`); continue }
+          const before = pos().clone()
+          try { bot.pathfinder.setGoal(null) } catch {}
+          bot.setControlState('sneak', false)
+          try { await bot.lookAt(pos().offset(dx * 4, 1.62, dz * 4), true) } catch {}
+          bot.setControlState('forward', true); bot.setControlState('jump', true); sprintKey(true)
+          await sleep(1400); bot.clearControlStates()
+          log(`[escape] 手动迈步方向${dx},${dz}位移${pos().distanceTo(before).toFixed(2)}格`)
+          if (pos().distanceTo(before) > 0.8) { steppedOut = true; log(`[escape] 手动跳迈出围困${pos().distanceTo(before).toFixed(1)}格`); break }
+        }
+        if (!steppedOut && scaffoldCount() >= 2 && typeof impl !== 'undefined' && impl.pillar) {
+          try { const pr = await impl.pillar({ height: 2 }, generation); log(`[escape] 围困垫柱脱困: ${pr.detail}`) } catch (e) { log('[escape] 围困垫柱失败: ' + e.message) }
+        }
+        const gate = blockedChatDecision({ surrounding, blockedDirs, diggableDirs: steppedOut ? 1 : dirs.length })
+        log(`[escape] 四周没有能挖的天然方块开路(正面${front ? front.name : '空'}), 不挖人造墙; 求助门禁=${gate.reason}`)
+        if (gate.say) chatIfPlayers(['我被挡住了, 面前是建筑我不能挖, 能帮我开一下吗?', '救命, 我被墙堵住了, 这墙我不敢挖啊', '我卡在这了, 谁来给我开个门呀'][Math.floor(Math.random() * 3)],
+          { key: 'stuck-help' })
       } else {
         const d = dirs[0]
         for (const blk of d.cells) {
@@ -3609,7 +5737,24 @@ function attach (bot, opts = {}) {
   function chatIfPlayers (text, opts = {}) { // 没人不生成不刷日志, 同类10分钟只说一次(含没人尝试记账)
     const others = Object.keys(bot.players || {}).filter(n => n !== bot.username)
     if (!chatGate(chatSentAt, text, { key: opts.key, hasPlayers: others.length > 0 })) return false
-    try { bot.chat(text) } catch {}; return true
+    try { bot.chat(cleanChatText(text)) } catch {}; return true
+  }
+  async function forceWake (reason) {
+    if (!bot.isSleeping) return true
+    log(`[sleep] 强制起床: ${reason}`)
+    for (let i = 0; i < 3 && bot.isSleeping; i++) {
+      try { await Promise.race([bot.wake(), sleep(3000)]) } catch {}
+      await sleep(400)
+      if (!bot.isSleeping) break
+      try {
+        bot.setControlState('sneak', true); await sleep(250); bot.setControlState('sneak', false)
+        bot.setControlState('jump', true); bot.setControlState('forward', true); await sleep(450); bot.clearControlStates()
+      } catch {}
+    }
+    const ok = !bot.isSleeping
+    log(`[sleep] 起床实查 isSleeping=${!!bot.isSleeping} ${ok ? '已离开床' : '仍卡床, 下一轮继续自救'}`)
+    if (ok) globalThis.__bbSleepStartedAt = 0
+    return ok
   }
   function protectedZone (p, radius = 32) {
     // attach期pos还没初始化(TDZ): 没位置就当不在保护区, spawn后applyMovements会重算
@@ -3640,7 +5785,7 @@ function attach (bot, opts = {}) {
       }))
     } catch { return 100 }
   }
-  function invMap () { const m = {}; for (const i of bot.inventory.items()) m[i.name] = (m[i.name] || 0) + i.count; return m }
+  function invMap () { const m = {}; for (const i of bot.inventory.items()) m[i.name] = (m[i.name] || 0) + i.count; return mergeEquippedIntoMap(m, bot.inventory.slots) }
   async function leaveProtectedZone (gen) {
     const zone = protectedZone()
     if (!zone) return { ok: true, detail: '不在保护区' }
@@ -3810,15 +5955,38 @@ function attach (bot, opts = {}) {
     return null
   }
   async function collectExposedOre (ore, count, gen) {
-    // 只挖巷道暴露面: 附近4格内有露头矿才 collect, 没有不移动搜索乱走(鱼骨巷道里走24格找矿会丢回程)
-    try {
-      const id = bot.registry.blocksByName[ore] && bot.registry.blocksByName[ore].id
-      if (id == null) return { ok: false, detail: `不认识方块 ${ore}` }
-      const found = bot.findBlocks({ matching: id, maxDistance: 4, count: 8 })
-        .filter(p => [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].some(([dx,dy,dz]) => isAirName((blkAt(p.offset(dx,dy,dz)) || {}).name)))
-      if (!found.length) return { ok: false, detail: '巷道暴露面无矿' }
-    } catch { return { ok: false, detail: '暴露面检查失败' } }
-    return impl.collect({ block: ore, count }, gen)
+    // 露头矿石优先全挖: 巷道4格内所有镐够的露头矿(不只目标矿), 矿脉相邻跟挖, 挖完回填墙面不留乱洞
+    const pickTier = Math.max(0, ...bot.inventory.items().map(i => pickTierOf(i.name)))
+    const before = invMap(); let dug = 0; const holes = []
+    const queue = []
+    for (const name of ORE_PRIORITY) {
+      if (!veinDigDecision({ ore: name, pickTier, exposed: true }).dig) continue
+      const id = bot.registry.blocksByName[name] && bot.registry.blocksByName[name].id; if (id == null) continue
+      try { for (const p of bot.findBlocks({ matching: id, maxDistance: 5, count: 16 }))
+        if ([[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].some(([dx,dy,dz]) => isAirName((blkAt(p.offset(dx,dy,dz)) || {}).name)))
+          queue.push({ pos: p, name }) } catch {}
+    }
+    const seen = new Set()
+    while (queue.length && dug < 24 && gen === generation) {
+      const { pos: p, name } = queue.shift(); const key = `${p.x},${p.y},${p.z}`
+      if (seen.has(key)) continue; seen.add(key)
+      const blk = blkAt(p); if (!blk || blk.name !== name) continue
+      if (pos().distanceTo(p) > 4.5) continue // 只挖够得着的巷道暴露面, 不寻路乱开洞
+      await equipBestTool(blk)
+      try { await digTimeout(blk, 'mine-ore'); dug++; holes.push(p) } catch { continue }
+      for (const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
+        const np = p.offset(dx,dy,dz); const nb = blkAt(np)
+        if (nb && nb.name === name && veinDigDecision({ ore: name, pickTier, adjacentToVein: true }).dig) queue.push({ pos: np, name })
+      }
+    }
+    if (!dug) return { ok: false, detail: '巷道暴露面无可挖矿(镐等级/露头)' }
+    await sleep(800) // 掉落就在脚边巷道内自动拾取, 不寻路乱走
+    let filled = 0
+    for (const h of holes) { const b = blkAt(h); if (b && isAirName(b.name)) { const r = await placePatchBlock(h); if (r.ok) filled++ } }
+    const gained = Object.entries(invMap()).filter(([n, c]) => c > (before[n] || 0)).map(([n, c]) => `${n}+${c - (before[n] || 0)}`).join(' ')
+    if (/diamond|gold|iron/.test(gained)) { const sl = slangLine('good_find', dug, { hp: bot.health }); if (sl) chatIfPlayers(sl, { key: 'slang-find' }) }
+    log(`[mine] 露头矿全挖${dug}块 矿石到账:${gained || '掉落未捡到'} 墙洞回填${filled}/${holes.length} 深度y=${Math.floor(pos().y)}`)
+    return { ok: !!gained, detail: `露头矿挖${dug}块到账 ${gained || '无'} 墙洞回填${filled}/${holes.length} y=${Math.floor(pos().y)}` }
   }
   async function walkStep (dx, dz, dy, gen) {
     // 巷道/楼梯直走一格到格中心: 不用寻路容差假到达, 走完验脚下格
@@ -3917,32 +6085,36 @@ function attach (bot, opts = {}) {
       }
       dug++
       if (!opts.probe) { const m2 = loadMemory(); if (m2.mine) { m2.mine.mainTunnel.length = (m2.mine.mainTunnel.length || 0) + 1; saveMemory(m2) } }
-      if (i % 7 === 0) await placeTorchMine()
+      if (i % 6 === 0) await placeTorchMine() // 火把每6格成排
       const r = await collectExposedOre(ore, count, gen)
       if (r.ok) {
         if (/diamond|emerald|gold/.test(ore)) { const back = await returnFromMine(gen, '贵重矿到手'); return { ok: true, detail: r.detail + '; ' + back.detail } }
         return r
       }
       if (branchLen > 0 && i % 3 === 2) {
-        const side = (Math.floor(i / 3) % 2 === 0) ? 1 : -1
-        const perp = { x: mainDir.z * side, z: mainDir.x * side }
-        const junction = pos().floored()
-        await placeTorchMine()
-        const m3 = loadMemory(); if (m3.mine) { ensureMineRegistry(m3, m3.mine.entrance, m3.mine.targetY); m3.mine.branches.push({ x: junction.x, y: junction.y, z: junction.z, dir: perp, length: branchLen, layerY: ctx.layerY }); saveMemory(m3) }
-        log(`[mine] 层y=${ctx.layerY} 岔路口 ${junction.x},${junction.y},${junction.z} 开分支巷道向(${perp.x},${perp.z}) ${branchLen}格`)
-        ctx.tunnel = opts.probe ? 'probe-branch' : 'branch'
-        for (let b = 0; b < branchLen && gen === generation; b++) {
-          const bs = await digTunnelStep(perp.x, perp.z, gen, ctx)
-          if (!bs.ok) {
-            if (bs.leakStop) { const back = await returnFromMine(gen, bs.detail); return { ok: false, leakStop: true, detail: bs.detail + '; ' + back.detail } }
-            if (bs.leak) log('[mine] 分支漏已封堵, 分支结束回主巷继续')
-            break
+        // 分支间距3双侧对称规整鱼骨, 死胡同挖完回填封口不留乱洞
+        for (const side of [1, -1]) {
+          const perp = { x: mainDir.z * side, z: mainDir.x * side }
+          const junction = pos().floored()
+          const m3 = loadMemory(); if (m3.mine) { ensureMineRegistry(m3, m3.mine.entrance, m3.mine.targetY); m3.mine.branches.push({ x: junction.x, y: junction.y, z: junction.z, dir: perp, length: branchLen, layerY: ctx.layerY }); saveMemory(m3) }
+          log(`[mine] 层y=${ctx.layerY} 分支间距3 ${side > 0 ? '右' : '左'}侧分支${branchLen}格(主道2高1宽直道)`)
+          ctx.tunnel = opts.probe ? 'probe-branch' : 'branch'
+          let branchDug = 0
+          for (let b = 0; b < branchLen && gen === generation; b++) {
+            const bs = await digTunnelStep(perp.x, perp.z, gen, ctx)
+            if (!bs.ok) { if (bs.leakStop) { const back = await returnFromMine(gen, bs.detail); return { ok: false, leakStop: true, detail: bs.detail + '; ' + back.detail } } break }
+            branchDug++
+            const rb = await collectExposedOre(ore, count, gen); if (rb.ok && /diamond|emerald|gold/.test(ore)) return rb
           }
-          const rb = await collectExposedOre(ore, count, gen)
-          if (rb.ok) return rb
+          const backJ2 = await gotoNear(junction.x + 0.5, junction.y, junction.z + 0.5, 0, gen, 30000, { exact: true })
+          if (backJ2.ok && branchDug > 0) {
+            // 死胡同回填: 封分支入口2高, 主道墙面规整
+            let sealed = 0
+            for (const dy of [0, 1]) { const cell = junction.offset(perp.x, dy, perp.z); const b = blkAt(cell)
+              if (b && isAirName(b.name)) { const r = await placePatchBlock(cell); if (r.ok) sealed++ } }
+            log(`[mine] 死胡同分支回填封口${sealed}/2格, 主道墙面规整`)
+          } else if (!backJ2.ok) log(`[mine] 分支回岔路口失败: ${backJ2.detail}`)
         }
-        const backJ2 = await gotoNear(junction.x + 0.5, junction.y, junction.z + 0.5, 0, gen, 30000, { exact: true })
-        if (!backJ2.ok) log(`[mine] 分支回岔路口失败: ${backJ2.detail}, 现位置继续主巷`)
       }
     }
     return { ok: false, detail: `层y=${ctx.layerY} 主巷道+分支挖${dug}格还没找到 ${ore}(只挖暴露面, 主巷起点${mainStart.x},${mainStart.z})` }
@@ -4010,7 +6182,7 @@ function attach (bot, opts = {}) {
         }
         steps++
         if (steps % 7 === 0) await placeTorchMine()
-        if (steps % 16 === 0) log(`[mine] 楼梯下探 ${steps}级 y=${Math.floor(pos().y)} 回程朝矿洞入口 ${start.x},${start.z}`)
+        if (steps % 4 === 0) log(`[mine] 楼梯下探深度验收: ${steps}级 y=${Math.floor(pos().y)} 目标y=${targetY} 还差${Math.max(0, Math.floor(pos().y) - targetY)}层`); if (steps % 16 === 0) log(`[mine] 楼梯下探 ${steps}级 y=${Math.floor(pos().y)} 回程朝矿洞入口 ${start.x},${start.z}`)
       }
       // 到层: 登记 junction(层间楼梯连通点)+火把路标; 中间层开横向鱼骨探巷, 挖完回 junction 继续下探
       const junction = pos().floored()
@@ -4130,7 +6302,9 @@ function attach (bot, opts = {}) {
         if (!pg.ok) return { ok: false, detail: pg.detail }
       }
       // 无目的不挖土(2026-12-17乱挖土): 土/草/沙/沙砾只有明确垫块/建筑目的才收集, AI随手collect dirt直接拒
-      if (/^(leaf_litter|grass_block|rooted_dirt)$/.test(a.block || '') && !a.playerCommand) {
+      // grass_block带明确垫块用途放行(2026-12-20 13:08真机: night-hide凑垫块挖grass_block/dirt
+      // 被无目的拦截, 垫块永远0就地躲藏被僵尸骷髅围打血20->7.5死亡84); 无目的仍拦
+      if (/^(leaf_litter|grass_block|rooted_dirt)$/.test(a.block || '') && !a.purpose && !a.playerCommand) {
         log(`[collect] 拦截无目的采集${a.block}: 垃圾不囤(上限${JUNK_CAPS[a.block] || 0}), 专心发育主线`)
         return { ok: false, detail: `无目的不采集${a.block}, 回发育主线` }
       }
@@ -4208,7 +6382,9 @@ function attach (bot, opts = {}) {
           log(`[skill] 移动搜索第${searchStep}方向结果 ok=${mv.ok} ${mv.detail || ''} 现位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}`)
           continue
         }
-        found.sort((p1, p2) => p1.distanceTo(pos()) - p2.distanceTo(pos()))
+        // 原木先砍低处主干再高处: 先砍高处凑够数就走会留底段悬空(整树扫描基线也跟着抬高漏底)
+        if (/(_log|_wood)$/.test(a.block)) found.sort((p1, p2) => (p1.y - p2.y) || (p1.distanceTo(pos()) - p2.distanceTo(pos())))
+        else found.sort((p1, p2) => p1.distanceTo(pos()) - p2.distanceTo(pos()))
         let dugThisRound = false
         for (const target of found) {
           if (invCount() - startCount >= want || digs >= want + 12 || gen !== generation) break
@@ -4310,9 +6486,19 @@ function attach (bot, opts = {}) {
               const made = await impl.craft({ item: 'wooden_pickaxe', count: 1 }, gen)
               log(`[collect_stone] 下探前做木镐: ${made.detail}`)
             }
+            const reloc = stoneStairRelocateDecision(globalThis.__bbStoneStairFail, pos())
+            if (reloc.relocate) {
+              log('[collect_stone] ' + reloc.reason)
+              await gotoNearXZ(pos().x + reloc.dx, pos().z + reloc.dz, 2, gen, 60000).catch(() => {})
+            }
             const startPos = pos().clone()
-            const stair = await digStaircase(Math.floor(pos().y) - 6, gen, newMineCtx(), null, 0)
-            log(`[collect_stone] 楼梯下探6级结果 ok=${stair.ok} ${stair.detail}`)
+            const stair = await digStaircase(Math.floor(pos().y) - 9, gen, newMineCtx(), null, 0)
+            log(`[collect_stone] 楼梯下探9级结果 ok=${stair.ok} ${stair.detail}`)
+            if (!stair.ok && invCount() - startCount <= 0) {
+              const prevF = globalThis.__bbStoneStairFail
+              globalThis.__bbStoneStairFail = { x: Math.round(startPos.x), z: Math.round(startPos.z), at: Date.now(),
+                count: prevF && Math.hypot(prevF.x - startPos.x, prevF.z - startPos.z) < 12 ? (prevF.count || 1) + 1 : 1 }
+            } else if (invCount() - startCount > 0) globalThis.__bbStoneStairFail = null
             stoneFallbackNote += `; 楼梯下探:${stair.detail}`
             await pickupNearbyDrops(gen, 16).catch(() => {})
             if (invCount() - startCount > 0) digs = Math.max(digs, 1)
@@ -4326,7 +6512,11 @@ function attach (bot, opts = {}) {
       }
       // 砍树砍全: 主干+3x3树枝原木全扫, 够不着垫高(原木也能垫)砍完, 拆垫捡回, 还剩就报失败不假装砍完
       let treeRemaining = 0; const treeRemainSet = new Set()
-      if (/(_log|_wood)$/.test(a.block) && digs > 0 && gen === generation) {
+      const wholeTree = wholeTreeDecision({ want, got: invCount() - startCount,
+        totalLogs: bot.inventory.items().filter(i => /(_log|_wood)$/.test(i.name)).reduce((x, i) => x + i.count, 0),
+        hp: bot.health })
+      if (/(_log|_wood)$/.test(a.block) && digs > 0 && !wholeTree.whole) log('[collect] ' + wholeTree.reason)
+      if (/(_log|_wood)$/.test(a.block) && digs > 0 && wholeTree.whole && gen === generation) {
         await pickupDrops().catch(() => {})
         const axeDec = axeBootstrapDecision(invMapSafe())
         if (axeDec.craft) {
@@ -4336,23 +6526,22 @@ function attach (bot, opts = {}) {
         const cols = treeColsMerge(dugSpots)
         for (const col of cols) {
           const baseY = Math.min(...dugSpots.filter(p2 => p2.x >= col.minX && p2.x <= col.maxX && p2.z >= col.minZ && p2.z <= col.maxZ).map(p2 => p2.y))
+          const scanRemaining = () => treeConnectedLogs(
+            dugSpots.filter(p2 => Math.abs(p2.x - col.x) <= 5 && Math.abs(p2.z - col.z) <= 5),
+            (x, y, z) => { const b = bot.blockAt(new Vec3(x, y, z)); return !!(b && /(_log|_wood)$/.test(b.name)) })
+            .map(p2 => bot.blockAt(new Vec3(p2.x, p2.y, p2.z))).filter(Boolean)
           for (let attempt = 0; attempt < 6 && gen === generation; attempt++) {
-            const remaining = []
-            for (let bx = col.minX - 1; bx <= col.maxX + 1; bx++) for (let bz = col.minZ - 1; bz <= col.maxZ + 1; bz++)
-              for (let y = baseY; y <= baseY + 16; y++) {
-                const b = bot.blockAt(new Vec3(bx, y, bz))
-                if (b && /(_log|_wood)$/.test(b.name)) remaining.push(b)
-              }
-            remaining.sort((x, y) => x.position.y - y.position.y)
+            const remaining = scanRemaining()
             if (!remaining.length) break
             const top = remaining[remaining.length - 1]
             log(`[collect] 整树砍完: ${col.x},${col.z} 还剩${remaining.length}原木最高y=${top.position.y}, 垫高上去砍(第${attempt + 1}轮)`)
             const sides = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1]]
             const [sdx, sdz] = sides[attempt % sides.length] // 一侧够不着换一侧垫高, 不只砍下面两格就走
-            await gotoNear(col.x + sdx, Math.min(pos().y, baseY), col.z + sdz, 0, gen, 20000)
-            // 先清挡路树叶(主干柱1格内), 防高处原木隔叶挖失败
-            for (const b of remaining) {
-              const leaf = bot.blockAt(b.position.offset(1, 0, 0))
+            // 站位锚剩余最高原木(树枝尖)旁垫高: 锚主干柱时树枝尖横距4格+垫高不够必漏最后一根
+            await gotoNear(top.position.x + sdx, Math.min(pos().y, baseY), top.position.z + sdz, 0, gen, 20000)
+            // 先清挡路树叶(原木四周), 防高处原木隔叶挖失败; 只清+x一侧会漏其他面
+            for (const b of remaining) for (const [lx, lz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+              const leaf = bot.blockAt(b.position.offset(lx, 0, lz))
               if (leaf && /_leaves$/.test(leaf.name) && leaf.position.distanceTo(pos()) <= 4.2) {
                 try { await equipBestTool(leaf); await digTimeout(leaf, 'collect') } catch {}
               }
@@ -4360,7 +6549,7 @@ function attach (bot, opts = {}) {
             const need = Math.max(0, top.position.y - Math.floor(pos().y) - 2)
             let placedCol = null; let placedN = 0
             if (need > 0) {
-              const pr = await impl.pillar({ height: Math.min(need, 12) }, gen)
+              const pr = await impl.pillar({ height: Math.min(need, 32) }, gen)
               placedN = pr.placed || 0; placedCol = pr.column
               if (!pr.ok) log('[collect] 垫高失败: ' + pr.detail + ', 改地面够得着先砍')
             }
@@ -4368,7 +6557,7 @@ function attach (bot, opts = {}) {
             for (const b of remaining) {
               const cur = bot.blockAt(b.position)
               if (cur && /(_log|_wood)$/.test(cur.name) && cur.position.distanceTo(pos()) <= 4.6) {
-                try { await equipBestTool(cur); await digTimeout(cur, 'collect_log'); digs++; dugHigh++ } catch (e) { if (/保护区|人造/.test(e.message)) protectedFail = true; log('[collect] 高处原木挖失败 ' + e.message) }
+                try { await equipBestTool(cur); await digTimeout(cur, 'collect_log'); digs++; dugHigh++; dugSpots.push(cur.position.clone ? cur.position.clone() : cur.position) } catch (e) { if (/保护区|人造/.test(e.message)) protectedFail = true; log('[collect] 高处原木挖失败 ' + e.message) }
               }
             }
             log(`[collect] 整树本轮砍掉${dugHigh}/${remaining.length} 垫高${placedN}格`)
@@ -4387,14 +6576,10 @@ function attach (bot, opts = {}) {
               await pickupDrops().catch(() => {})
             }
             if (protectedFail && !dugHigh) { log('[collect] 原木在保护区/人造区, 整树拉黑换树不循环垫高'); break }
-            if (!dugHigh && need > 0 && !placedN && attempt >= 2) break // 多侧都垫不上去才如实报剩余
+            if (!dugHigh && attempt >= 2) break // 多侧都砍不到如实报剩余, 不六轮空转耗天
           }
-          // 复查剩余
-          for (let bx = col.minX - 1; bx <= col.maxX + 1; bx++) for (let bz = col.minZ - 1; bz <= col.maxZ + 1; bz++)
-            for (let y = baseY; y <= baseY + 16; y++) {
-              const b = bot.blockAt(new Vec3(bx, y, bz))
-              if (b && /(_log|_wood)$/.test(b.name)) treeRemainSet.add(`${bx},${y},${bz}`)
-            }
+          // 复查剩余(连通扫描同口径, 树枝底段不漏报)
+          for (const b of scanRemaining()) treeRemainSet.add(`${b.position.x},${b.position.y},${b.position.z}`)
           treeRemaining = treeRemainSet.size // 2x2粗树多柱扫描去重, 不重复计数假报剩余
           log(`[collect] 整树复查 ${col.x},${col.z} 剩余原木${treeRemaining}`)
         }
@@ -4439,13 +6624,20 @@ function attach (bot, opts = {}) {
       const ore = a.ore || a.block || 'coal_ore'; const count = a.count || 4
       const pg = await ensurePickaxeBeforeMine(ore, gen) // 挖矿前查镐, 没镐停下先做镐不下井
       if (!pg.ok) return { ok: false, detail: pg.detail }
-      const gate = mineSupplyGate(invMap(), { freeSlots: freeSlots(), pickDurabilityPct: pickDurabilityPct() })
-      if (!gate.ok) {
-        const mem = loadMemory(); const home = (mem.home && mem.home.x != null) ? mem.home : null
-        if (home) await gotoNear(home.x, home.y != null ? home.y : pos().y, home.z, 2, gen, 180000)
-        return { ok: false, detail: gate.reason }
+      // 补给门禁移到真正下井前(DeepSeek二轮火把死锁): 地面露头矿不查火把/熟食门槛
+      // 地面露头矿先就地挖(16格内暴露面), 不查补给门禁不先跑矿井入口
+      const startY0 = Math.floor(pos().y)
+      log(`[mine] 挖矿开始深度y=${startY0} 目标矿${ore}`)
+      if (!a.direct) { // 露头矿直接挖(含铁), 可见矿脉跟挖, 不必先下探
+        const surface0 = await impl.collect({ block: ore, count }, gen)
+        if (surface0.ok) return surface0
       }
       const targetY = a.targetY != null ? Math.max(-64, Math.min(200, Math.floor(a.targetY))) : /diamond|redstone/.test(ore) ? -54 : /gold/.test(ore) ? -16 : /iron/.test(ore) ? 16 : /coal/.test(ore) ? 48 : 16
+      // 补给门禁先于跑入口查: 地面露头已试挖, 门禁不过立刻回develop补给, 不白跑长途入口才被拒(11:33真机)
+      const shieldShallow = /iron/.test(ore) && count <= 2
+      const shallowSurface = /coal/.test(ore) && count <= 12 // 补火把挖煤是浅层目的, 不查深层下井熟食8/火把16(火把不够才挖煤, 查16鸡生蛋)
+      const gate0 = mineSupplyGate(invMap(), { freeSlots: freeSlots(), pickDurabilityPct: pickDurabilityPct(), shieldShallow, shallowSurface })
+      if (!gate0.ok) return { ok: false, detail: gate0.reason + '; 地面露头矿已试挖, 不跑矿井入口不下井' }
       const mineCtx = newMineCtx(a)
       const plan = mineEntrancePlan(loadMemory(), pos())
       const ent = plan.entrance
@@ -4459,20 +6651,34 @@ function attach (bot, opts = {}) {
       }
       const mem = loadMemory()
       const entrance = { x: Math.floor(pos().x), y: Math.floor(pos().y), z: Math.floor(pos().z), dimension: dimensionNow() || 'overworld' }
-      if (!mem.mine || !mem.mine.entrance) ensureMineRegistry(mem, entrance, targetY); else mem.mine.targetY = targetY
-      if (!Array.isArray(mem.places)) mem.places = []
-      if (!mem.places.some(pl => pl && pl.category === 'mine' && /人工矿井/.test(pl.name || '')))
+      if (plan.action === 'establish') { // 新开入口必须覆盖旧沉没入口登记, 否则下次又跑旧入口
+        mem.mine = null; ensureMineRegistry(mem, entrance, targetY)
+        if (!Array.isArray(mem.places)) mem.places = []
+        mem.places = mem.places.filter(pl => !(pl && pl.category === 'mine' && /人工矿井/.test(pl.name || '')))
         mem.places.push({ name: '人工矿井入口', x: entrance.x, y: entrance.y, z: entrance.z, category: 'mine', note: '固定矿井入口阶梯主巷分支', at: new Date().toISOString() })
+      } else {
+        if (!mem.mine || !mem.mine.entrance) ensureMineRegistry(mem, entrance, targetY); else mem.mine.targetY = targetY
+        if (!Array.isArray(mem.places)) mem.places = []
+        if (!mem.places.some(pl => pl && pl.category === 'mine' && /人工矿井/.test(pl.name || '')))
+          mem.places.push({ name: '人工矿井入口', x: entrance.x, y: entrance.y, z: entrance.z, category: 'mine', note: '固定矿井入口阶梯主巷分支', at: new Date().toISOString() })
+      }
       saveMemory(mem)
       // 入口附近暴露矿先挖(洞穴可见/露天), 不透视; direct=已知入口无露头矿直下矿井
-      if (!a.direct) {
+      if (!a.direct && /coal/.test(ore)) {
         const surface = await impl.collect({ block: ore, count }, gen)
         if (surface.ok) return surface
       }
-      if (Math.floor(pos().y) > targetY) {
+      // 真正下井(挖阶梯/进深层)前才查补给门禁, 地面露头矿已在上面挖过不拦
+      const gate = mineSupplyGate(invMap(), { freeSlots: freeSlots(), pickDurabilityPct: pickDurabilityPct(), shieldShallow, shallowSurface })
+      if (!gate.ok) return { ok: false, detail: gate.reason + '; 地面露头矿已试挖, 不下井' }
+      const depthDec = mineDepthDecision({ y: pos().y, targetY })
+      log('[mine] ' + depthDec.reason)
+      if (depthDec.act === 'staircase') {
         const stair = await digStaircase(targetY, gen, mineCtx, ore, count)
+        log(`[mine] 楼梯下探结果 y=${Math.floor(pos().y)} 目标y=${targetY}: ${stair.detail}`)
         if (!stair.ok) return stair
-        log('[mine] ' + stair.detail)
+        const verify = mineDepthDecision({ y: pos().y, targetY })
+        if (!verify.ok) return { ok: false, detail: `下探未到目标层 y=${Math.floor(pos().y)}/${targetY}, 不许同层鱼骨冒充挖矿: ${stair.detail}` }
       }
       const r2 = await collectExposedOre(ore, count, gen)
       if (r2.ok) {
@@ -4485,6 +6691,8 @@ function attach (bot, opts = {}) {
     async craft (a, gen) {
       const item = bot.registry.itemsByName[a.item]
       if (!item) return { ok: false, detail: `不认识物品 ${a.item}` }
+      const dupGate = craftDuplicateGate(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])), a.item)
+      if (!dupGate.allow && !a.force) return { ok: true, verdict: 'partial', detail: dupGate.reason }
       const count = Math.min(a.count || 1, 64)
       let recipes = bot.recipesFor(item.id, null, 1, null)
       let table = null
@@ -4578,7 +6786,8 @@ function attach (bot, opts = {}) {
         // 背包明明有4原木却不自己合板); 只补一轮防递归死循环
         const logItem = bot.inventory.items().find(i => /(_log|_wood|_stem|_hyphae)$/.test(i.name))
         const plankCount = bot.inventory.items().filter(i => /_planks$/.test(i.name)).reduce((n, i) => n + i.count, 0)
-        if (logItem && plankCount < 3) {
+        const samePlankMax = Math.max(0, ...Object.entries(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))).filter(([n]) => /_planks$/.test(n)).map(([, c]) => c))
+        if (logItem && (plankCount < 3 || (/_bed$/.test(a.item) && samePlankMax < 3))) {
           const pr = await impl.craft({ item: logItem.name.replace(/(_log|_wood|_stem|_hyphae)$/, '_planks'), count: 12 }, gen)
           log('[craft] 前置补木板: ' + pr.detail)
           recipes = bot.recipesFor(item.id, null, 1, table)
@@ -4630,13 +6839,19 @@ function attach (bot, opts = {}) {
         if (bot.health <= adaptive.fleeHp) return impl.flee(a, gen) // 血低撤退保命(死亡阈值)
         const hs = Object.values(bot.entities || {}).filter(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(pos()) <= 16)
           .map(e => ({ name: e.name, dist: e.position.distanceTo(pos()), e }))
-        const decision = combatDecision({ hostiles: hs, hp: bot.health, fightMinHp: adaptive.fightMinHp,
-          hasSword: bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_sword$/.test(i.name)),
+        const wetNow = (() => { const f = bot.blockAt(pos().floored()); const b = bot.blockAt(pos().floored().offset(0, -1, 0)); return inWaterDecision(f && f.name, null, b && b.name) })()
+        const decision = combatDecision({ hostiles: hs, hp: bot.health, fightMinHp: adaptive.fightMinHp, inWater: wetNow,
+          hasSword: combatWeaponReady(bot.inventory.items().map(i => i.name)),
           hasBow: bot.inventory.items().some(i => i.name === 'bow') && bot.inventory.items().some(i => i.name === 'arrow'),
           hasShield: bot.inventory.items().some(i => i.name === 'shield') })
         log(`[fight] 判断 ${decision.act}: ${decision.reason}`)
         if (decision.act === 'none') return { ok: true, verdict: 'noop', detail: '附近16格怪数=0, 无需战斗(未交战)' }
         if (decision.act === 'flee') return impl.flee(a, gen)
+        { const pd = combatPillarDecision({ hostiles: hs, pads: scaffoldCount(), inWater: wetNow,
+            hasSword: bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_sword$/.test(i.name)) })
+          if (pd.act === 'pillar_fight' && !a._pillared) { a._pillared = true; log('[fight] ' + pd.reason)
+            const pr = await impl.pillar({ height: 3 }, gen); log('[fight] 近战垫高: ' + pr.detail) }
+          else if (pd.act === 'no_pillar') log('[fight] ' + pd.reason) }
         const target = nearestHostile(16)
         if (!target) return { ok: true, verdict: 'success', detail: '附近16格怪数=0, 怪已消失/清完' }
         { const dNow = target.position.distanceTo(pos())
@@ -4681,7 +6896,8 @@ function attach (bot, opts = {}) {
           await sleep(400)
         } else {
           bot.pathfinder.setGoal(null); following = null
-          await critAttack(target) // 跳劈暴击+绕圈走位
+          const cr = await critAttack(target) // 跳劈暴击+绕圈走位
+          if (cr && cr.move === 'retreat') { log('[fight] combat熔断/不出手, 撤退不空转'); return impl.flee(a, gen) }
         }
       }
       const left = Object.values(bot.entities || {}).filter(e => e && HOSTILES.has(e.name) &&
@@ -4700,17 +6916,21 @@ function attach (bot, opts = {}) {
         const r = landingVerdictAt(new Vec3(Math.floor(x), Math.floor(y), Math.floor(z)), { maxScan: 16 })
         return r
       }
+      const playerThreatName = a.fromPlayer || (lastAttacker && lastAttacker.type === 'player' &&
+        Date.now() - lastAttacker.at < 15000 && playerFleeDecision({ severity: lastAttacker.severity, hp: bot.health, windowDamage: lastAttacker.windowDamage }).act === 'flee'
+        ? lastAttacker.username : null)
       const hostiles = () => Object.values(bot.entities || {})
-        .filter(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(pos()) < 32)
+        .filter(e => e && e.position && e.position.distanceTo(pos()) < 32 &&
+          (HOSTILES.has(e.name) || (playerThreatName && e.username === playerThreatName))) // 玩家重打也算威胁: 没怪不原地挨打(DeepSeek互查)
       const nearestDist = () => {
         const hs = hostiles()
         return hs.length ? Math.min(...hs.map(e => e.position.distanceTo(pos()))) : 999
       }
       // 没怪不逃: 残血夜里hide分段结束误派flee, 从垫高柱跳下摔到0.5血(01:33真机)
       if (nearestDist() >= 24) {
-        log(`[flee] 24格内没怪, 不乱跑跳崖, 原地潜行稳住 血${Math.round(bot.health)}`)
-        bot.setControlState('sneak', true); await sleep(2000); bot.clearControlStates()
-        return { ok: true, verdict: 'partial', detail: `附近没怪原地潜行不flee乱跑 血${Math.round(bot.health)}饥饿${bot.food}` }
+        log(`[flee] 24格内没怪, 不乱跑不潜行原地站稳 血${Math.round(bot.health)}`)
+        bot.clearControlStates(); await sleep(2000)
+        return { ok: true, verdict: 'partial', detail: `附近没怪原地站稳不flee乱跑 血${Math.round(bot.health)}饥饿${bot.food}` }
       }
       if (fleeStuck && Date.now() < fleeStuck.until &&
           Math.hypot(pos().x - fleeStuck.x, pos().z - fleeStuck.z) < 4 && nearestDist() >= 6 && bot.health > 8) {
@@ -4718,13 +6938,18 @@ function attach (bot, opts = {}) {
         bot.setControlState('sneak', true); await sleep(2500); bot.clearControlStates()
         return { ok: true, verdict: 'partial', detail: `悬崖边flee卡住冷却躲藏, 最近怪${nearestDist().toFixed(1)}格血${Math.round(bot.health)}, 不反复hopAside摔落` }
       }
+      // 白天满血掩体不返回partial死循环(22:09骷髅20格外flee掩体连派零进展): 白天血>12躲完继续方向撤换开阔区猎羊
       // 远程怪掩体(2026-12-18掠夺者三箭打死: 直线flee在开阔地就是活靶子):
       // 先扫9格内视线被方块挡住的落点躲进去, 没掩体才之字方向撤退; 苦力怕贴脸不躲掩体先拉开
       const rangedEnts = hostiles().filter(e => /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') ||
         /^(bow|crossbow)$/.test((e.heldItem && e.heldItem.name) || ''))
         .sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))
       const creeperClose = hostiles().some(e => e.name === 'creeper' && e.position.distanceTo(pos()) < 12)
-      if (rangedEnts.length && rangedEnts[0].position.distanceTo(pos()) <= 24 && !creeperClose) {
+      const nearestMeleeDist = () => {
+        const ms = hostiles().filter(e => !/^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || ''))
+        return ms.length ? Math.min(...ms.map(e => e.position.distanceTo(pos()))) : 999
+      }
+      if (rangedEnts.length && rangedEnts[0].position.distanceTo(pos()) <= 24 && !creeperClose && nearestMeleeDist() >= 6 && coverHideDecision({ hp: bot.health, food: bot.food, nearestMeleeDist: nearestMeleeDist() }).hide) { // 2026-12-21 10:40血20饥饿9判定不躲掩体却每轮先潜行6秒+找掩体+潜行6秒才撤, 白耗19秒/轮; 血够直接之字撤换区
         const shooter = rangedEnts[0]
         const losBlocked = (eye) => {
           const from = shooter.position.offset(0, 1.62, 0)
@@ -4737,9 +6962,14 @@ function attach (bot, opts = {}) {
           return false
         }
         if (losBlocked(pos().offset(0, 1.62, 0))) {
-          log(`[掩体] 已在${shooter.name}视线外, 潜行躲藏不露头`)
-          bot.setControlState('sneak', true); await sleep(2500); bot.clearControlStates()
-          return { ok: true, verdict: 'partial', detail: `已躲进掩体视线外(${shooter.name}${shooter.position.distanceTo(pos()).toFixed(1)}格) 血${Math.round(bot.health)}` }
+          log(`[sneak] 原因=cover掩体躲${shooter.name} 潜行持续监测LOS`)
+          bot.setControlState('sneak', true)
+          let exposed = false
+          for (let i = 0; i < 6 && gen === generation; i++) { await sleep(1000); if (nearestMeleeDist() < 6) { exposed = true; log('[掩体] 近战怪逼近<6格, 中断躲掩体先拉开'); break } if (!losBlocked(pos().offset(0, 1.62, 0))) { exposed = true; break } }
+          bot.clearControlStates()
+          if (!exposed && coverHideDecision({ hp: bot.health, food: bot.food, nearestMeleeDist: nearestMeleeDist() }).hide) return { ok: true, verdict: 'partial', detail: `躲进掩体视线外持续监测未暴露(${shooter.name}${shooter.position.distanceTo(pos()).toFixed(1)}格) 血${Math.round(bot.health)}` }
+          if (!exposed) log('[掩体] 极残饿极躲掩体只喘口气, 继续之字撤换区域采食, 不原地flee循环饿死')
+          log('[掩体] LOS暴露, 换掩体/之字撤')
         }
         const cands = []
         const feet = pos().floored()
@@ -4769,8 +6999,13 @@ function attach (bot, opts = {}) {
           try { bot.deactivateItem(); bot.setControlState('sprint', false) } catch {}
           applyMovements()
           if (gen === generation && bot.health > 0 && losBlocked(pos().offset(0, 1.62, 0))) {
-            bot.setControlState('sneak', true); await sleep(2500); bot.clearControlStates()
-            return { ok: true, verdict: 'partial', detail: `躲进掩体${cover.x},${cover.y},${cover.z}视线挡住 血${Math.round(hp0)}->${Math.round(bot.health)}` }
+            bot.setControlState('sneak', true)
+            let exposed = false
+            for (let i = 0; i < 6 && gen === generation; i++) { await sleep(1000); if (nearestMeleeDist() < 6) { exposed = true; log('[掩体] 近战怪逼近<6格, 中断躲掩体先拉开'); break } if (!losBlocked(pos().offset(0, 1.62, 0))) { exposed = true; break } }
+            bot.clearControlStates()
+            if (!exposed && coverHideDecision({ hp: bot.health, food: bot.food, nearestMeleeDist: nearestMeleeDist() }).hide) return { ok: true, verdict: 'partial', detail: `躲进掩体视线挡住持续监测未暴露 血${Math.round(hp0)}->${Math.round(bot.health)}` }
+            if (!exposed) log('[掩体] 极残饿极继续撤换区域, 不躲到饿死')
+            log('[掩体] LOS暴露, 转之字撤退')
           }
           log('[掩体] 没躲到位/视线还通, 转之字撤退')
         } else log(`[掩体] 9格内无掩体, 之字方向撤退躲${shooter.name}箭`)
@@ -4791,7 +7026,7 @@ function attach (bot, opts = {}) {
           }
           const ex = from.x + dx * 20, ez = from.z + dz * 20
           for (const e of hostiles()) {
-            const armed = e.heldItem && /(_sword|_axe|bow|crossbow|trident)$/.test(e.heldItem.name || '')
+            const armed = e.heldItem && armedHeldItem(e.heldItem.name)
             score += Math.min(32, Math.hypot(ex - e.position.x, ez - e.position.z)) * (armed ? 6 : 2)
             // 路径本身穿过怪身边也重罚: 只看终点会朝怪跑过去(21:37 flee目标朝持剑僵尸, 被砍10.5)
             for (let d2 = 2; d2 <= 20; d2 += 2) {
@@ -4812,14 +7047,19 @@ function attach (bot, opts = {}) {
           const dangerF = loadMemory().respawnDanger
           const unsafeF = dangerF && dangerF.until > Date.now()
           if (unsafeF) score += Math.min(48, Math.hypot(ex - dangerF.x, ez - dangerF.z)) * 3 // 连杀点是陷阱, flee绝不往回跑
-          else if (homeF.hasHome && Math.hypot(homeF.x - from.x, homeF.z - from.z) <= 64) {
+          else if (!rangedEnts.length && homeF.hasHome && Math.hypot(homeF.x - from.x, homeF.z - from.z) <= 64) { // 远程怪守营时朝家跑=朝怪跑(10:40 flee/camp卡死), 远程在场只按远离怪选向
             score -= Math.hypot(ex - homeF.x, ez - homeF.z) * 1.5
           }
           if (!best || score > best.score) best = { dx, dz, ang, score }
         }
         return best
       }
+      const armedFace = armedFaceDecision({ armedDist: Math.min(...hostiles().filter(e => e.heldItem && armedHeldItem(e.heldItem.name)).map(e => e.position.distanceTo(pos())), 999) })
+      if (armedFace.jump) { log('[flee] ' + armedFace.reason); try { bot.setControlState('jump', true); setTimeout(() => { try { bot.setControlState('jump', false) } catch {} }, 350) } catch {} }
       applyMovements(10, true) // 逃跑关跑酷、限下落绕坑
+      const fleeNp = fleeNoProgressDecision({ streak: Date.now() - fleeFailStreak.at < 300000 ? fleeFailStreak.n : 0,
+        hp: bot.health, meleeDist: nearestMeleeDist(), creeperClose })
+      if (fleeNp.act === 'relocate') log('[flee] ' + fleeNp.reason)
       let lastAng = null; let legs = 0
       try {
         while (gen === generation && legs < 2) {
@@ -4829,12 +7069,24 @@ function attach (bot, opts = {}) {
           lastAng = best.ang
           const leg = fleeLegPlan({ nearestDist: nearestDist(), hp: bot.health,
             creeperNear: hostiles().some(e => e.name === 'creeper' && e.position.distanceTo(pos()) < 10),
-            armedNear: hostiles().some(e => e.heldItem && /(_sword|_axe|bow|crossbow|trident)$/.test(e.heldItem.name || '') && e.position.distanceTo(pos()) < 24) })
-          const away = from.offset(best.dx * leg.legDist, 0, best.dz * leg.legDist)
+            rangedNear: hostiles().some(e => /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position.distanceTo(pos()) < 32),
+            armedNear: hostiles().some(e => e.heldItem && armedHeldItem(e.heldItem.name) && e.position.distanceTo(pos()) < 24) })
+          const legDist = Math.max(leg.legDist, fleeNp.legDist)
+          const away = from.offset(best.dx * legDist, 0, best.dz * legDist)
           log(`[flee] 第${legs}段 无坑方向 score=${Math.round(best.score)} 目标 ${Math.round(away.x)},${Math.round(away.z)} 最近怪${nearestDist() === 999 ? '无' : nearestDist().toFixed(1) + '格'} ${leg.reason}`)
           sprintKey(true) /*保命/战斗豁免, 饥饿<=6仍禁*/
-          await gotoNearXZ(away.x, away.z, 2, gen, 15000) // 只定水平: 固定Y崖边高差大算不出路反复脱困(00:17真机)
+          await gotoNearXZ(away.x, away.z, 2, gen, legDist > 32 ? 30000 : 15000) // 只定水平: 固定Y崖边高差大算不出路反复脱困(00:17真机); 熔断加长段给足寻路时间
           bot.setControlState('sprint', false)
+          // 寻路算不出路移动0格反复flee失败被贴脸打(23:43真机僵尸2.2格移动0.0连败):
+          // 手动朝逃跑方向疾跑跳冲2.5秒脱困, 不站着等死
+          if (gen === generation && bot.health > 0 && Math.hypot(pos().x - from.x, pos().z - from.z) < 1 && nearestDist() < leg.safeDist) {
+            log('[flee] 寻路移动0格, 手动疾跑跳冲脱困')
+            try {
+              await bot.lookAt(pos().offset(best.dx * 8, 1.62, best.dz * 8), true)
+              sprintKey(true); bot.setControlState('forward', true); bot.setControlState('jump', true)
+              await sleep(2500)
+            } catch {} finally { try { bot.clearControlStates() } catch {} }
+          }
           if (nearestDist() >= leg.safeDist) break
           await sleep(300)
         }
@@ -4847,8 +7099,20 @@ function attach (bot, opts = {}) {
       const nd = nearestDist()
       const stuckD = fleeStuckDecision({ moved, nearestDist: nd, hp: bot.health })
       if (stuckD.stuck) { fleeStuck = { x: pos().x, z: pos().z, until: Date.now() + stuckD.cooldownMs }; log('[flee] ' + stuckD.reason) }
-      const armedStill = hostiles().some(e => e.heldItem && /(_sword|_axe|bow|crossbow|trident)$/.test(e.heldItem.name || ''))
-      const safe = armedStill ? nd >= 20 : (nd >= 12 || (nd >= 10 && moved >= 12))
+      const armedStill = hostiles().some(e => e.heldItem && armedHeldItem(e.heldItem.name))
+      const rangedStill = hostiles().some(e => /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || ''))
+      const safe = rangedStill ? nd >= 24 : armedStill ? nd >= 20 : (nd >= 12 || (nd >= 10 && moved >= 12)) // 远程安全线24与门禁统一(原28)
+      if (safe) fleeFailStreak = { n: 0, at: Date.now() }
+      else if (fleeNp.act === 'relocate' && moved >= 32 && bot.health >= hp0) {
+        // 熔断脱离判定: 加长段真移动>=32格且全程未掉血, 远程怪打不着/守原地, 不再连派flee;
+        // 营地冷却10分钟(复用campUnreachable)逼develop换区找食, 危险区落盘供hunt排除48格
+        fleeFailStreak = { n: 0, at: Date.now() }
+        globalThis.__bbCampFailUntil = Date.now() + 600000
+        try { const re = hostiles().filter(e => /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '')).sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
+          if (re) { const memD = loadMemory(); memD.dangerSpots = dangerSpotRecord(memD.dangerSpots || [], { x: re.position.x, z: re.position.z, kind: re.name }, Date.now()); saveMemory(memD) } } catch {}
+        log(`[flee] 无进展熔断脱离判定: 移动${moved.toFixed(1)}格未掉血最近怪${nd.toFixed(1)}格, 营地冷却换区找食`)
+        return { ok: true, verdict: 'partial', detail: `flee无进展熔断脱离判定: 移动${moved.toFixed(1)}格血${Math.round(hp0)}未掉最近怪${nd.toFixed(1)}格, 远程怪守营地已记危险区+营地冷却10分钟, 换区找食不回营乒乓` }
+      } else fleeFailStreak = { n: (Date.now() - fleeFailStreak.at < 300000 ? fleeFailStreak.n : 0) + 1, at: Date.now() }
       return { ok: safe,
         detail: safe
           ? `已逃到安全距离: 移动${moved.toFixed(1)}格 最近怪${nd === 999 ? '无' : nd.toFixed(1) + '格'} 血${Math.round(hp0)}->${Math.round(bot.health)}`
@@ -4880,23 +7144,32 @@ function attach (bot, opts = {}) {
       const items = bot.inventory.items().filter(i => FOODS.includes(i.name))
       // 生肉留着烤熟做储备, 不直接吃(生羊肉消失根因); 只有饿到<=6且没别的才吃生肉应急
       const RAW = RAW_MEAT_RE
-      // 储备与进食分开: 熟食储备线16不随便吃, 先吃采摘食物/超出储备的熟食; 紧急(饥饿<=6或血<=8)才动储备
+      // 身上熟食=常备粮拿来吃, 箱里才是储备(旧储备线16已废, 与决策层eatCookedDecision同口径)
       const cookedTotal = items.filter(i => COOKED_RE.test(i.name)).reduce((x, i) => x + i.count, 0)
-      const emergency = bot.food <= 12 || bot.health <= 8 || (bot.health < 16 && bot.food < 18) // 饿/残血就吃储备回血, 吃完从食物箱补, 不守储备饿着
+      const eatDec = eatCookedDecision({ hp: bot.health, food: bot.food, cooked: cookedTotal })
+      const emergency = eatDec.eat
       // 牛排时机(默认锁定知识): 饥饿<=12熟牛排/熟猪排回8正好顶满20, 优先吃它不先啃小食物
       const steakFirst = bot.food <= 12 ? (items.find(i => i.name === 'cooked_beef') || items.find(i => i.name === 'cooked_porkchop')) : null
       if (steakFirst) log(`[knowledge] 基础生存·牛排进食: 饥饿${bot.food}<=12吃${steakFirst.name}回8顶满20`)
       const food = steakFirst ||
         items.find(i => !COOKED_RE.test(i.name) && !RAW.test(i.name)) ||
-        (cookedTotal > 16 || emergency ? items.find(i => COOKED_RE.test(i.name)) : null) ||
+        (emergency ? items.find(i => COOKED_RE.test(i.name)) : null) ||
         (bot.food <= 6 ? items.find(i => RAW.test(i.name)) : null) ||
         // 腐肉最后应急: 饿极没别的食物才吃, 不饿死等打猎(2026-12-17血1饥饿5腐肉x4不吃教训)
         (bot.food <= 6 || (bot.health <= 12 && cookedTotal === 0) ? bot.inventory.items().find(i => EMERGENCY_FOODS.includes(i.name)) : null)
-      if (!food && cookedTotal > 0 && !emergency) return { ok: false, detail: `熟食${cookedTotal}是储备线16内, 不吃储备; 先采摘/打猎补进食缓冲` }
+      if (!food && cookedTotal > 0 && eatDec.noop) return { ok: true, verdict: 'noop', detail: eatDec.reason }
       if (!food) return { ok: false, detail: '背包里没吃的' }
       const beforeEat = evidenceSnapshot()
       try {
-        await bot.equip(food, 'hand'); await bot.consume(); await sleep(400)
+        for (let eatTry = 0; eatTry < 3; eatTry++) {
+          const cur = bot.inventory.items().find(i => i.name === food.name)
+          if (!cur) break
+          try { bot.pathfinder && bot.pathfinder.setGoal(null) } catch {}
+          await bot.equip(cur, 'hand'); await sleep(250)
+          await bot.consume().catch(e => log('[eat] consume第' + (eatTry + 1) + '次失败: ' + e.message))
+          await sleep(500)
+          if (bot.food > beforeEat.food || (bot.inventory.items().find(i => i.name === food.name)?.count || 0) < (beforeEat.inv[food.name] || 0)) break
+        }
         const v = judgeSnapshot(beforeEat, evidenceSnapshot(), { kind: 'food_up' })
         return { ok: v.ok, verdict: v.verdict,
           detail: v.ok ? `吃了 ${food.name}, ${v.evidence}` : `吃 ${food.name} 无证据变化(${v.evidence}), 不报吃成功` }
@@ -4904,12 +7177,13 @@ function attach (bot, opts = {}) {
       catch (e) { return { ok: false, detail: '吃东西失败: ' + e.message } }
     },
     async sleep (a, gen) {
-      // 夜里放床睡觉跳夜+设重生点; 全员睡觉才跳夜, 有玩家在线先聊天确认
-      if (pos().y < 55) return { ok: false, detail: `地下 y=${Math.round(pos().y)} 不放床不睡觉, 先回地面再睡(防重生点设洞里)` }
+      // 夜里放床睡觉跳夜+设重生点; 玩家明确喊睡觉=已确认真去睡, 不再反问等确认; 没床/白天如实回话不假承诺
+      const saySleep = text => { if (a && a.playerCommand) { try { bot.chat(text) } catch {} } }
+      if (pos().y < 55) { saySleep('我在地下, 先回地面才能放床睡觉设重生点'); return { ok: false, detail: `地下 y=${Math.round(pos().y)} 不放床不睡觉, 先回地面再睡(防重生点设洞里)` } }
       const night = bot.time && bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500
-      if (!night) return { ok: false, detail: '还没到夜晚, 白天睡不了' }
+      if (!night) { saySleep('现在白天睡不了, 夜里我去睡设重生点'); return { ok: false, detail: '还没到夜晚, 白天睡不了' } }
       const others = Object.keys(bot.players || {}).filter(n => n !== bot.username)
-      if (others.length && !a.confirmed) {
+      if (others.length && !a.confirmed && !a.playerCommand) {
         if (Date.now() - (impl._lastSleepAsk || 0) < 600000) log('[sleep] 10分钟内已问过玩家, 不重复问, 回营地床睡觉设重生点')
         else {
         impl._lastSleepAsk = Date.now()
@@ -4935,15 +7209,29 @@ function attach (bot, opts = {}) {
       }
       let bed = null
       // 营地床优先于野床/凑羊毛: 已知坐标直奔床边验实块; 只知营地不知床就先回营地扫24格识别落盘
-      const campS = campPlaceOf(loadMemory())
+      const campS = storeAnchorOf(loadMemory())
       const campBedS = campBedOf(loadMemory())
-      if (campS && !a.atCamp) {
-        const campDistS = Math.hypot(campS.x - pos().x, campS.z - pos().z)
-        if (campBedS && campDistS <= 256) {
-          log(`[sleep] 夜里回营地已知床 ${campBedS.x},${campBedS.y},${campBedS.z} 距营地${Math.round(campDistS)}格, 不问羊毛`)
+      if ((campS || campBedS) && !a.atCamp) {
+        const campDistS = campS ? Math.hypot(campS.x - pos().x, campS.z - pos().z) : 999
+        const bedDecS = knownBedSleepDecision({ campBedKnown: !!campBedS,
+          bedDist: campBedS ? Math.hypot(campBedS.x - pos().x, campBedS.z - pos().z) : null })
+        if (bedDecS.act === 'go_known_bed') {
+          const reentry = waterReentryDecision({ sinceShoreMs: lastShoreAt ? Date.now() - lastShoreAt : null,
+            targetDist: Math.hypot(campBedS.x - pos().x, campBedS.z - pos().z), waterOnRoute: waterOnRoute(campBedS.x, campBedS.z) })
+          if (reentry.act === 'local_shelter') { log('[sleep] ' + reentry.reason); saySleep('我刚上岸, 床在水对岸太远, 先就地躲藏天亮再回'); return { ok: false, detail: reentry.reason } }
+          log('[sleep] ' + bedDecS.reason)
           const goBed = await gotoNearXZ(campBedS.x, campBedS.z, 2, gen, 180000)
-          if (goBed.ok || Math.hypot(campBedS.x - pos().x, campBedS.z - pos().z) <= 24) bed = await scanCampBed(campS)
-          if (!bed) log('[sleep] 回到营地床附近没扫到床实块, 记忆可能过期, 再按附近床/背包床处理')
+          if (goBed.ok || Math.hypot(campBedS.x - pos().x, campBedS.z - pos().z) <= 24) {
+            bed = await scanCampBed(campBedS) // 按床本身扫, 不扫营地中心
+            if (!bed) { // 到床边实查无床才清过期记忆, 审计与sleep口径一致
+              const memStale = loadMemory()
+              if (memStale.campBed && Math.hypot(memStale.campBed.x - campBedS.x, memStale.campBed.z - campBedS.z) <= 2) {
+                memStale.campBed = null; saveMemory(memStale)
+                log('[sleep] 到已知床边实查无床实块, 清过期campBed记忆, 再凑羊毛做新床') }
+            }
+          } else log('[sleep] 已知床走不到, 如实报走不到不报没床: ' + goBed.detail)
+        } else if (bedDecS.act === 'known_bed_far') {
+          log('[sleep] ' + bedDecS.reason)
         } else if (!campBedS && campDistS > 24 && campDistS <= 192) {
           log(`[sleep] 夜里先回营地扫床距${Math.round(campDistS)}格, 营地有床就睡营地床不野外凑羊毛`)
           const goCamp = await gotoNearXZ(campS.x, campS.z, 2, gen, 180000)
@@ -4958,14 +7246,13 @@ function attach (bot, opts = {}) {
       }
       if (!bed) bed = bot.findBlock({ matching: b => b && b.name && b.name.endsWith('_bed') && b.position && b.position.y >= 55, maxDistance: 32 })
       if (bed) rememberCampBedIfNear(bed)
-      let placedWildBed = null
-      const wildRec = loadMemory().wildBed
-      if (bed && wildRec && Math.abs(bed.position.x - wildRec.x) <= 1 && Math.abs(bed.position.z - wildRec.z) <= 1) {
-        placedWildBed = bed.position.clone ? bed.position.clone() : bed.position // 上次自己放的野外床, 睡完回收, 不是玩家的床不拆
-      }
+      let placedWildBed = null // 自有床禁回收, 不再标记回收
       if (!bed) {
         const bedItem = bot.inventory.items().find(i => /_bed$/.test(i.name))
-        if (!bedItem) return { ok: false, detail: '背包没床附近也没床, 先收集3羊毛+3木板做床' }
+        if (!bedItem) { const kb = campBedOf(loadMemory())
+          if (kb) { const kd = Math.round(Math.hypot(kb.x - pos().x, kb.z - pos().z))
+            saySleep(`营地床在${kd}格外太远, 我先就地躲藏天亮回床边`); return { ok: false, detail: `已知营地床距${kd}格太远/走不到, 背包附近无临时床, 就地躲藏不报没床` } }
+          saySleep('我没床, 背包和附近都没有, 先凑3羊毛做床再睡'); return { ok: false, detail: '背包没床附近也没床, 先收集3羊毛+3木板做床' } }
         let placed = false
         let placedFoot = null
         // 床是双格方块: 旧逻辑按单格放, 床头常撞到自己/墙导致放不下(隔离验收实测)。
@@ -5003,18 +7290,18 @@ function attach (bot, opts = {}) {
         }
         bed = (placedFoot && bot.blockAt(placedFoot)) ||
           bot.findBlock({ matching: b => b && b.name && b.name.endsWith('_bed') && b.position, maxDistance: 8 })
-        if (!bed || !/_bed$/.test(bed.name || '')) return { ok: false, detail: '床放不下, 换平坦安全处再试' }
-        if (rememberCampBedIfNear(bed)) placedWildBed = null // 在营地放的床就是营地床, 睡完不拆, 记坐标以后回营地睡
-        else {
-          placedWildBed = bed.position.clone ? bed.position.clone() : bed.position // 野外临时床睡完拆掉带走, 不覆盖家的重生点
-          const memW = loadMemory(); memW.wildBed = { x: bed.position.x, y: bed.position.y, z: bed.position.z, at: Date.now() }; saveMemory(memW) // 中断/重启后也能回来回收
-        }
+        if (!bed || !/_bed$/.test(bed.name || '')) { saySleep('床放不下, 我换平坦安全处再试'); return { ok: false, detail: '床放不下, 换平坦安全处再试' } }
+        // 自有床放下即实床: 记campBed禁回收(DeepSeek 2026-12-19, 此前野床睡完回收)
+        { const memB = loadMemory(); recordCampBed(memB, bed.position, bed.name); memB.wildBed = null; saveMemory(memB); placedWildBed = null
+          log(`[bed] 自有床已放下记campBed禁回收 ${bed.position.x},${bed.position.y},${bed.position.z}`) }
       }
       const go = await gotoNear(bed.position.x, bed.position.y, bed.position.z, 2, gen, 60000)
-      if (!go.ok) return { ok: false, detail: '走不到床边: ' + go.detail }
+      if (!go.ok) { saySleep('我走不到床边, 先保命换路再试'); return { ok: false, detail: '走不到床边: ' + go.detail } }
       try {
         const before = bot.time.timeOfDay
+        if (bot.isSleeping) await forceWake('睡前已卡床先起床再睡')
         await bot.sleep(bed)
+        globalThis.__bbSleepStartedAt = Date.now()
         if (!rememberCampBedIfNear(bed)) {
           const mem = loadMemory()
           if (!Array.isArray(mem.places)) mem.places = []
@@ -5033,16 +7320,57 @@ function attach (bot, opts = {}) {
         }
         const tod = bot.time ? bot.time.timeOfDay : 0
         const skipped = waitD.skipped
-        if (!skipped) try { await bot.wake() } catch {}
+        await forceWake(skipped ? '跳夜天亮离开床' : waitD.reason)
         if (placedWildBed) await reclaimWildBed(placedWildBed, gen)
+        saySleep(skipped ? '睡醒了, 重生点设好了' : '我睡下了, 重生点设好了, 没全员睡不跳夜我先起床保命')
         // 验收分开报: 重生点(睡下即设)/真跳夜/玩家在线夜里安全(起床夜班)
         return { ok: skipped, verdict: skipped ? 'success' : 'partial', respawnSet: true, skipped, othersOnline: others.length > 0, detail: skipped
           ? `重生点已设+真跳夜成功(timeOfDay ${before}->${tod})`
           : `重生点已设(已睡下), 未跳夜: ${waitD.reason}; 玩家在线=${others.length > 0}, 起床回庇护所/营地夜班保命` }
       } catch (e) {
+        await forceWake('睡觉出错/中断离开床')
         if (placedWildBed) await reclaimWildBed(placedWildBed, gen) // 睡失败也把自己放的床带走, 不丢地上
-        return { ok: false, detail: '睡不了: ' + e.message + '(附近有怪/床被挡)' }
+        saySleep('睡不了, 附近可能有怪或床被挡, 我先保命'); return { ok: false, detail: '睡不了: ' + e.message + '(附近有怪/床被挡)' }
       }
+    },
+    async place_bed (a, gen) {
+      const bedItem = bot.inventory.items().find(i => /_bed$/.test(i.name))
+      if (!bedItem) return { ok: false, detail: '背包没床' }
+      if (campBedOf(loadMemory()) && !(a && a.relocate)) return { ok: true, verdict: 'noop', detail: '已有campBed不重复放' } // 迁营放行新床, 旧床备用不拆
+      let placed = false; let placedFoot = null
+      try {
+        await bot.equip(bedItem, 'hand')
+        const feet = pos().floored()
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          if (placed || gen !== generation) break
+          const foot = feet.offset(dx * 2, 0, dz * 2); const head = feet.offset(dx * 3, 0, dz * 3)
+          const clear = p => ['air', 'cave_air', 'short_grass', 'tall_grass', 'fern', 'snow'].includes(blockNameAt(p))
+          const solidBelow = p => { const b = blockNameAt(p.offset(0, -1, 0)); return b && b !== 'air' && !LIQUIDS.has(b) }
+          if (!clear(foot) || !clear(head) || !solidBelow(foot) || !solidBelow(head)) continue
+          const ref = bot.blockAt(foot.offset(0, -1, 0)); if (!ref) continue
+          try {
+            bot.setControlState('sneak', true)
+            await bot.lookAt(head.offset(0.5, 0.5, 0.5), true)
+            await bot.placeBlock(ref, new Vec3(0, 1, 0)); await sleep(400)
+            placed = /_bed$/.test(blockNameAt(foot) || '') || /_bed$/.test(blockNameAt(head) || '')
+            if (placed) placedFoot = /_bed$/.test(blockNameAt(foot) || '') ? foot : head
+          } catch (e) { log('[bed] 放床失败换方向: ' + e.message) }
+          bot.setControlState('sneak', false)
+        }
+      } catch {}
+      const bed = (placedFoot && bot.blockAt(placedFoot)) ||
+        ((a && a.relocate) ? null : bot.findBlock({ matching: b => b && /_bed$/.test(b.name || ''), maxDistance: 8 })) // 迁营只认刚放的新床, 不误认旧床
+      if (!bed || !/_bed$/.test(bed.name || '')) return { ok: false, detail: '床放不下, 换平坦安全处再试' }
+      const memB = loadMemory(); recordCampBed(memB, bed.position, bed.name); memB.wildBed = null; saveMemory(memB)
+      log(`[bed] 床已放下记campBed禁回收 ${bed.position.x},${bed.position.y},${bed.position.z}`)
+      let respawn = '未试睡'
+      try {
+        await gotoNear(bed.position.x, bed.position.y, bed.position.z, 2, gen, 30000)
+        const night = bot.time && bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500
+        if (night) { await bot.sleep(bed); await sleep(1500); await forceWake('放床试睡设重生后起床'); respawn = '夜里已睡设重生' }
+        else { await bot.activateBlock(bed); respawn = '白天点床设重生点(服务器确认未验)' }
+      } catch (e) { respawn = '试睡/点床失败: ' + e.message }
+      return { ok: true, detail: `实床已放下记campBed禁回收, ${respawn}` }
     },
     async build (a, gen) {
       // P1-2 建房: 选址检查+材料白名单数量门禁+完整蓝图入驻+完工验收才标记home; shelter限频登记可拆除回收
@@ -5199,6 +7527,20 @@ function attach (bot, opts = {}) {
       return { ok: true, detail: `固定家完工 ${base.x},${base.y},${base.z}: 石地基+原木柱+木板墙+玻璃窗+斜屋顶屋檐+门廊, 结构实块${placed}/${plan.length}(新放实查${placedNew} 已有${existingBlocks}), 门/床/箱/熔炉/工作台/火把${torches}齐全, 已标记home(door/bed坐标已存)` }
     },
     async hunt (a, gen) {
+      { const fb = bot.blockAt(pos().floored()); const hb = bot.blockAt(pos().floored().offset(0, 1, 0))
+        const bb = bot.blockAt(pos().floored().offset(0, -1, 0)); if (inWaterDecision(fb && fb.name, hb && hb.name, bb && bb.name)) {
+          log('[hunt] 已在水里先真上岸干地再打猎, 水里四侧无实心不误判柱顶descend回水里氧气循环')
+          const sr = await moveToShore(gen).catch(e => ({ ok: false, detail: e.message }))
+          log('[hunt] 上岸结果: ' + sr.detail)
+          if (!sr.ok) return { ok: false, verdict: 'fail', detail: '水里上岸未到干地不打猎空转: ' + sr.detail }
+        } }
+      const dropsHunt = [[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dz]) => { let d = 0; while (d < 8) { const b = bot.blockAt(pos().offset(dx, -1 - d, dz)); if (b && b.boundingBox === 'block') break; d++ } return d })
+      if (pillarTopDecision(dropsHunt).pillar && !(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000)) {
+        log('[hunt] 白天站在高柱上先受控下降再打猎, 不在柱顶搜索卡死')
+        const dr = await impl.descend({}, gen).catch(e => ({ ok: false, detail: e.message }))
+        log('[hunt] 下降结果: ' + dr.detail)
+        if (!dr.ok) return { ok: false, verdict: 'fail', detail: '柱顶下降失败不打猎卡死: ' + dr.detail }
+      }
       // 地下没储备不许打猎空转(洞里没动物只会饿死): 先 escape_up 合成木镐/垫柱回地面
       if (pos().y < 55 && cookedFoodCount(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))) < 16) {
         log('[hunt] 地下 y=' + Math.round(pos().y) + ' 储备不够, 改 escape_up 回地面再采食')
@@ -5209,15 +7551,16 @@ function attach (bot, opts = {}) {
       const needWool = !!(a.needWool || a.purpose === 'bed')
       const woolNow = () => woolForBed(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])))
       const targetCooked = needWool ? Math.min(cookedFoodCount(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))), 16)
-        : Math.min(Math.max(a.targetCooked || 18, 1), 64) // 储备16+进食缓冲2, 吃掉缓冲不破储备线; 凑床模式不为熟食18去采树叶
+        : Math.min(Math.max(a.targetCooked || (a.fromDevelop ? 4 : 18), 1), 64) // develop派hunt熟食>=4立刻回develop存床边箱留2(习惯闭环), 不凑旧储备18全背身上送死
       const anchor = pos().clone()
-      const invMap = () => Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+      const invMap = () => mergeEquippedIntoMap(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])), bot.inventory.slots)
       const cookedNow = () => cookedFoodCount(invMap())
       const rawNames = ['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon', 'potato']
-      let killed = 0; let foraged = 0; const notes = []; const forageTried = new Set() // 树叶/作物采过无收获不反复空转
+      let killed = 0; let foraged = 0; let huntAttempted = false; const notes = []; const forageTried = new Set() // 树叶/作物采过无收获不反复空转
+      const cookedStart = cookedNow() // 本轮熟食增量才算收获, 存量熟食不清零收获计数
       if (Date.now() - (globalThis.__bbLeafAt || 0) < 1800000) forageTried.add('oak_leaves') // 跨hunt轮次树叶30分钟冷却
-      const hasCoreKit = (invCount('stone_pickaxe') > 0 || bot.inventory.items().some(i => /^(iron|diamond|netherite)_pickaxe$/.test(i.name))) &&
-        (invCount('stone_sword') > 0 || bot.inventory.items().some(i => /^(iron|diamond|netherite)_sword$/.test(i.name)))
+      const hasWeapon = bot.inventory.items().some(i => /_(sword|axe)$/.test(i.name) || ['bow','crossbow','trident'].includes(i.name))
+      const hasCoreKit = hasWeapon // 有武器就能猎, 不再要求石镐+石剑
       // 木镐不是武器(23:23只有木镐+木板1空手追牛): 有剑/斧或能现做木剑才算木套
       const planksNow = aggregateItems(bot.inventory.items()).filter(i => /_planks$/.test(i.name)).reduce((x, i) => x + i.count, 0)
       const logsNow = aggregateItems(bot.inventory.items()).filter(i => /(_log|_wood|_stem|_hyphae)$/.test(i.name)).reduce((x, i) => x + i.count, 0)
@@ -5232,15 +7575,28 @@ function attach (bot, opts = {}) {
       const stoneKitCraftable = hasCoreKit && missingStoneTools > 0 &&
         invCount('cobblestone') >= (missingAxe ? 3 : 0) + (missingShovel ? 1 : 0) &&
         invCount('stick') + Math.floor(planksNow / 2) * 4 + logsNow * 8 >= missingStoneTools * 2
-      const gate = huntGateDecision({ food: bot.food, hp: bot.health, hasCoreKit, hasWoodKit, force: a.force,
+      const gate = huntGateDecision({ food: bot.food, hp: bot.health, hasCoreKit, hasWeapon, hasWoodKit, force: a.force,
         huntZeroStreak: huntZeroStreakNow(), stoneKitCraftable, fromDevelop: !!a.fromDevelop,
         nightHidePreserve: hasCoreKit && !missingAxe && !missingShovel && cookedNow() === 0 && huntZeroStreakNow() >= 1,
-        isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000), preyNear: preyNearNow() })
+        isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000), preyNear: preyNearNow(), hostile16: !!nearestHostile(16), dangerNear: dangerSpotNear(loadMemory().dangerSpots || [], pos().x, pos().z, 24, Date.now(), true) })
       if (!gate.allow) { // 空背包没工具先develop; 有木工具饥饿<=14食物优先不等石套(11:49死循环)
         log('[hunt] ' + gate.reason)
-        if (a.fromDevelop) return { ok: false, detail: '核心件不齐且已在develop内, 不嵌套死循环, 回develop补核心件' }
+        // 门禁要求撤退(危险区残血/远程怪)必须真撤(2026-12-20 06:24真机: 石套已齐,
+        // 撤退被吞成"核心件不齐"连败3次熔断, 冷却期每轮hunt改砍树5分钟空转耗粮)
+        if (gate.flee) { await impl.flee({}, gen); return { ok: false, detail: `残血撤退保命: ${gate.reason}, 熟食${cookedNow()}/${targetCooked}` } }
+        if (a.fromDevelop) return { ok: false, detail: `hunt门禁未过(${gate.reason}), 已在develop内不嵌套死循环, 回develop重决策` }
         return impl.develop({ target: 'stone', minutes: 3 }, gen)
       }
+      // 进猎区前扫24格远程怪(Q4主因): 有骷髅/掠夺者不进, 先撤换场, 不进了才发现
+      const rangedScan = () => Object.values(bot.entities || {}).filter(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24)
+        .sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))
+      const recordRangedDanger = ent => { if (!ent || !ent.position) return; try { const mem = loadMemory(); mem.dangerSpots = dangerSpotRecord(mem.dangerSpots || [], { x: ent.position.x, z: ent.position.z, kind: ent.name }, Date.now()); saveMemory(mem); log(`[danger] hunt撤退记危险区 ${ent.name}, 零收获>=2白天也排除48格内目击点强制换方向`) } catch {}
+        // 远程怪守猎区撤退=一轮零收获证据(2026-12-21 01:27真机: 骷髅23格反复撤退,
+        // hunt提前return绕过末尾记账+develop本地计数每轮清零, streak永远第1轮,
+        // >=2的危险区排除/强制换方向从不触发, 原地来回被射血14->8)。60秒节流防同一次撤退多处重复记。
+        if (Date.now() - (globalThis.__bbRangedRetreatStreakAt || 0) >= 60000) { globalThis.__bbRangedRetreatStreakAt = Date.now(); setHuntZeroStreak(huntZeroStreakNow() + 1); log(`[danger] 远程怪撤退记零收获第${huntZeroStreakNow()}轮, 攒满2轮排除危险区换方向`) } }
+      { const rs = rangedScan(); const rg0 = huntRangedGateDecision({ hp: bot.health, rangedDist: rs.length ? rs[0].position.distanceTo(pos()) : null })
+        if (rg0.abort) { log('[hunt] 进猎区前扫: ' + rg0.reason); recordRangedDanger(rs[0]); await impl.flee({}, gen); return { ok: false, detail: `进猎区前扫到远程怪撤退保命, 熟食${cookedNow()}/${targetCooked}` } } }
       // 没武器不空手打猎: 有木板先做木剑+木镐(必要工具), 再打猎/挖石做熔炉
       if (!bot.inventory.items().some(i => /_(sword|axe)$/.test(i.name))) {
         const logItem = aggregateItems(bot.inventory.items()).find(i => /(_log|_wood|_stem|_hyphae)$/.test(i.name))
@@ -5258,23 +7614,37 @@ function attach (bot, opts = {}) {
       }
       await discardJunk(gen).catch(() => {}) // leaf_litter46/dirt超量先丢, 不占背包
       const deadline = Date.now() + Math.min(a.minutes || (needWool ? 3 : 4), 5.5) * 60000
-      async function cookRaw (force = false) { if (needWool) return
+      async function cookRaw (force = false) { // 凑羊毛也不许带生肉不烤(05:50真机生羊肉3血20->6死亡清零): needWool时targetCooked=0曾让smelt循环秒break
         const rawTotal = rawNames.reduce((n, r) => n + invCount(r), 0)
-        const batch = cookBatchDecision({ raw: rawTotal, cooked: cookedNow(), target: targetCooked, force, msLeft: deadline - Date.now(), hungry: bot.food <= 8 })
-        if (!batch.cook) { log('[hunt] ' + batch.reason); return } // 凑床先凑羊毛回营地, 羊肉回去再烤, 不在外面耗
+        const cookTarget = Math.max(targetCooked, Math.min(8, cookedNow() + rawTotal))
+        const batch = cookBatchDecision({ raw: rawTotal, cooked: cookedNow(), target: cookTarget, force, msLeft: deadline - Date.now(), hungry: bot.food <= 8 })
+        if (!batch.cook) { if (globalThis.__bbHuntCookLog !== batch.reason) { globalThis.__bbHuntCookLog = batch.reason; log('[hunt] ' + batch.reason) } return } // 同因只报一次, 无生肉不每轮刷(19:28空转11915行)
         for (const raw of rawNames) {
-          if (cookedNow() >= targetCooked || gen !== generation) break
+          if (cookedNow() >= cookTarget || gen !== generation) break
           if (!invCount(raw)) continue
-          // 没熔炉且没圆石时先挖8圆石; 没燃料时 smelt 会明确报错, 不死磕
-          if (!invCount('furnace') && invCount('cobblestone') < 8) {
-            log('[hunt] 明确目标: 挖8圆石做熔炉烤肉, 不是乱挖')
-            const stoneId = bot.registry.blocksByName.stone && bot.registry.blocksByName.stone.id
-            if (stoneId != null && bot.findBlocks({ matching: stoneId, maxDistance: 32, count: 1 }).length) {
-              await impl.collect({ block: 'stone', count: 12 }, gen)
+          // 熔炉前置先补齐再烤(00:17合炉连败3次): 缺圆石挖石/缺台木砍原木,
+          // 补两轮仍缺带60秒冷却不派smelt, 不每轮hunt重复合炉失败
+          if (Date.now() < (globalThis.__bbCookPrereqFailUntil || 0)) break
+          for (let pr = 0; pr < 2; pr++) {
+            const invNow = Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+            const fp = furnacePrereqDecision({ inventory: invNow,
+              furnaceNear: !!bot.findBlock({ matching: b => b && b.name === 'furnace', maxDistance: 12 }),
+              tableNear: !!bot.findBlock({ matching: b => b && b.name === 'crafting_table', maxDistance: 32 }) })
+            if (fp.ready) break
+            log('[hunt] 熔炉前置: ' + fp.reason)
+            if (fp.action === 'collect_stone') await impl.collect({ block: 'stone', count: fp.count + 4 }, gen)
+            else if (fp.action === 'collect_log') await impl.collect_log({ count: fp.count }, gen)
+            if (pr === 1) {
+              const inv2 = Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+              const fp2 = furnacePrereqDecision({ inventory: inv2,
+                furnaceNear: !!bot.findBlock({ matching: b => b && b.name === 'furnace', maxDistance: 12 }),
+                tableNear: !!bot.findBlock({ matching: b => b && b.name === 'crafting_table', maxDistance: 32 }) })
+              if (!fp2.ready) { globalThis.__bbCookPrereqFailUntil = Date.now() + 60000
+                notes.push('熔炉前置未齐冷却60秒:' + fp2.reason); log('[hunt] 熔炉前置补两轮仍缺, 冷却60秒不派smelt连败: ' + fp2.reason); return }
             }
           }
           const r = await impl.smelt({ item: raw }, gen)
-          notes.push(`烤${raw}:${r.ok ? 'ok' : r.detail}`)
+          notes.push(`烤${raw}:${r.ok ? 'ok' : r.detail}`); log(`[hunt] 烤${raw} ${r.ok ? 'ok' : '失败:' + r.detail} 熟食${cookedNow()}`)
           if (!r.ok) break
         }
       }
@@ -5289,7 +7659,12 @@ function attach (bot, opts = {}) {
       async function foragePlants () {
         // 浆果/作物/苹果: 采到先充饥或做面包/烤土豆, 不采一口就收工
         let gained = false
-        for (const crop of ['sweet_berry_bush', 'carrots', 'potatoes', 'wheat', 'beetroots', 'kelp', 'oak_leaves']) { // 树叶最后且只紧急限量采苹果
+        const scanDec = forageScanDecision({ neg: globalThis.__bbForageNeg, pos: pos() })
+        if (!scanDec.scanCrops) log('[hunt] ' + scanDec.reason)
+        let anyCropFound = false
+        // 生海带不能直接吃(要烤成干海带), 采了不充饥白忙(2026-12-21隔离采15海带), 不采
+        for (const crop of ['sweet_berry_bush', 'carrots', 'potatoes', 'wheat', 'beetroots', 'oak_leaves']) { // 树叶最后且只紧急限量采苹果
+          if (crop !== 'oak_leaves' && !scanDec.scanCrops) continue
           if (gen !== generation || cookedNow() >= targetCooked) break
           if (forageTried.has(crop)) continue; forageTried.add(crop)
           let leafLimit = 0
@@ -5297,14 +7672,15 @@ function attach (bot, opts = {}) {
           if (cid == null) continue
           // hunt零收获>=3轮换食物来源: 浆果/作物搜索48->96格(树叶仍12格限量, 不乱砍叶)
           const cropRadius = crop === 'oak_leaves' ? 12 : (huntZeroStreakNow() >= 3 ? 96 : 48)
-          const found = bot.findBlocks({ matching: cid, maxDistance: cropRadius, count: 1 })
-          if (!found.length) continue
+          globalThis.__bbLastScan={type:'crop:'+crop,radius:cropRadius,at:Date.now()}; const found = bot.findBlocks({ matching: cid, maxDistance: cropRadius, count: 1 }) // Q5记同步扫描
+          if (!found.length) { log(`[hunt] ${cropRadius}格内没${crop}, 浆果/作物换源无目标`); continue }
+          if (crop !== 'oak_leaves') anyCropFound = true
           if (crop === 'oak_leaves') {
             const d = leafForageDecision({ food: bot.food, hp: bot.health, cooked: cookedNow(),
               raw: rawNames.reduce((n, r) => n + invCount(r), 0), apples: invCount('apple'),
               hasEdible: bot.inventory.items().some(i => FOODS.includes(i.name)),
               nearestLeafDist: found[0].distanceTo(pos()),
-              msSinceLeaf: globalThis.__bbLeafAt ? Date.now() - globalThis.__bbLeafAt : null })
+              msSinceLeaf: globalThis.__bbLeafAt ? Date.now() - globalThis.__bbLeafAt : null, huntZeroStreak: huntZeroStreakNow() })
             log('[hunt] 树叶采苹果判定: ' + d.reason)
             if (!d.ok) continue
             leafLimit = d.limit; globalThis.__bbLeafAt = Date.now()
@@ -5323,14 +7699,33 @@ function attach (bot, opts = {}) {
           if (invCount('potato')) await cookRaw()
           if (bot.food <= 12 && bot.inventory.items().some(i => FOODS.includes(i.name))) await impl.eat({}, gen)
         }
+        if (scanDec.scanCrops) {
+          if (anyCropFound) globalThis.__bbForageNeg = null
+          else globalThis.__bbForageNeg = { at: Date.now(), x: pos().x, z: pos().z }
+        }
         return gained
       }
       async function fishOnce () {
-        const rod = bot.inventory.items().find(i => i.name === 'fishing_rod')
-        if (!rod || typeof bot.fish !== 'function') return false
+        if (typeof bot.fish !== 'function') { log('[hunt] 钓鱼不可用: bot.fish缺失'); return false }
+        let rod = bot.inventory.items().find(i => i.name === 'fishing_rod')
+        if (!rod) { // 没鱼竿先凑线合竿, 不静默跳过钓鱼换源(17:30零收获循环)
+          if (invCount('string') < 2) {
+            const cobId = bot.registry.blocksByName.cobweb && bot.registry.blocksByName.cobweb.id
+            if (cobId != null && bot.findBlocks({ matching: cobId, maxDistance: 32, count: 1 }).length) {
+              await impl.collect({ block: 'cobweb', count: 2 }, gen).catch(() => {})
+            }
+          }
+          if (invCount('string') >= 2) {
+            if (invCount('stick') < 3) await impl.craft({ item: 'stick', count: 4 }, gen).catch(() => {})
+            const r = await impl.craft({ item: 'fishing_rod', count: 1 }, gen).catch(e => ({ ok: false, detail: e.message }))
+            notes.push('合鱼竿:' + r.detail); log('[hunt] 合鱼竿 ' + r.detail)
+          } else if (!globalThis.__bbHuntFishLogAt || Date.now() - globalThis.__bbHuntFishLogAt > 120000) { globalThis.__bbHuntFishLogAt = Date.now(); log('[hunt] 没鱼竿没线(线' + invCount('string') + '/2), 钓鱼换源暂不可行, 先浆果/作物') } // 2分钟只报一次不刷循环
+          rod = bot.inventory.items().find(i => i.name === 'fishing_rod')
+          if (!rod) return false
+        }
         const waterId = bot.registry.blocksByName.water && bot.registry.blocksByName.water.id
-        const waters = waterId != null ? bot.findBlocks({ matching: waterId, maxDistance: 24, count: 8 }) : []
-        if (!waters.length) return false
+        const waters = waterId != null ? bot.findBlocks({ matching: waterId, maxDistance: 64, count: 8 }) : []
+        if (!waters.length) { log('[hunt] 64格内没水, 钓鱼换源不可行'); return false }
         try {
           await gotoNear(waters[0].x, waters[0].y + 1, waters[0].z, 2, gen, 30000)
           await bot.equip(rod, 'hand')
@@ -5351,34 +7746,105 @@ function attach (bot, opts = {}) {
       const visited = globalThis.__bbHuntVisited
       const markVisited = (x, z) => { if (!visited.some(v => Math.hypot(v.x - x, v.z - z) < 12)) visited.push({ x, z, at: Date.now() }) }
       const memCamp = loadMemory()
-      const campPos = (memCamp.places || []).find(p => p && p.category === 'survival_base') ||
-        (memCamp.home && memCamp.home.x != null ? memCamp.home : null) ||
-        (memCamp.places || []).find(p => p && ['base', 'home'].includes(p.category)) || null
+      const campPos = storeAnchorOf(memCamp) || (memCamp.home && memCamp.home.x != null ? memCamp.home : null)
+      const relocateNow = () => huntRelocateDecision({ chestFood: campChestFoodOf(loadMemory(), pos()).chestFood,
+        camp: campPos, pos: pos(), hp: bot.health, food: bot.food,
+        isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) }).relocate // 就地迁搜时猎物不因离旧营远被拴绳挡掉
       const preyNear = () => Object.values(bot.entities || {}).some(e => e && e.position &&
         (needWool ? e.name === 'sheep' : ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name)) &&
         !preyBlacklist.has(e.id) && Math.abs(e.position.y - pos().y) <= 12 && e.position.distanceTo(pos()) < 44 &&
-        huntPreyAllowed(pos(), e.position, campPos, bot.food <= 6 ? 96 : 128))
-      let searchIdx = 0; let campFails = 0
+        (relocateNow() || huntPreyAllowed(pos(), e.position, campPos, 256)))
+      let searchIdx = 0; let campFails = 0; let terrainFails = 0; const terrainAvoid = []
+      let returnStuck = 0; let bestCampDist = null; let detourSide = 1; let huntLoopIter = 0 // 回营熔断计数(19:28水面停段紧循环)
       async function walkSearch (tx, tz, why, maxStep = 32) {
-        markVisited(pos().x, pos().z)
+        { const rs = rangedScan(); if (rs.length) { log(`[hunt] 换方向前扫24格远程怪${rs[0].name}${Math.round(rs[0].position.distanceTo(pos()))}格, 不进这段猎区`); recordRangedDanger(rs[0]); markVisited(rs[0].position.x, rs[0].position.z); for (const sp of (loadMemory().preySpots || [])) if (Math.hypot(sp.x - rs[0].position.x, sp.z - rs[0].position.z) < 64) markVisited(sp.x, sp.z); await sleep(400); return { ok: false, interrupted: true, ranged: true, detail: '进段前扫到远程怪' } } } // 瞬间返回带节流不堵保活
+        huntAttempted = true; markVisited(pos().x, pos().z)
         const step = huntStepTarget(pos(), { x: tx, z: tz }, maxStep)
+        { // 段前避水采样: 沿段方向每2格查脚下2格内水面, 有水停段换向(06:44进水氧气循环)
+          const p0 = pos(); const segDist = Math.hypot(step.x - p0.x, step.z - p0.z)
+          let waterAheadDist = null
+          for (let d = 2; d <= Math.min(24, segDist); d += 2) {
+            const sx = p0.x + (step.x - p0.x) * d / (segDist || 1)
+            const sz = p0.z + (step.z - p0.z) * d / (segDist || 1)
+            for (let dy = 0; dy >= -2; dy--) {
+              const b = bot.blockAt(new Vec3(Math.floor(sx), Math.floor(p0.y) + dy, Math.floor(sz)))
+              if (b && b.name === 'water') { waterAheadDist = d; break }
+            }
+            if (waterAheadDist != null) break
+          }
+          const feetB = bot.blockAt(p0.floored())
+          const wd = huntWaterSegmentDecision({ waterAheadDist, inWater: !!(feetB && feetB.name === 'water'),
+            hp: bot.health, food: bot.food })
+          if (wd.act === 'move_shore') { log('[hunt] ' + wd.reason + ' 真游上岸不只停段空转')
+            const sr = await moveToShore(gen).catch(e => ({ ok: false, detail: e.message }))
+            return { ok: false, interrupted: true, water: true, shore: sr.ok, detail: wd.reason + '; 上岸:' + sr.detail } }
+          if (wd.stopSegment) { log('[hunt] ' + wd.reason); markVisited(tx, tz); markVisited(step.x, step.z);
+            await sleep(400); return { ok: false, interrupted: true, water: true, detail: wd.reason } } // 水面停段瞬间返回带节流, 回营计数熔断见returnCampStep
+        }
+        const walkStart = pos().clone()
         log(`[hunt] ${why} -> ${Math.round(tx)},${Math.round(tz)} 本段步行到${Math.round(step.x)},${Math.round(step.z)} 途中见猎物立刻停`)
         applyMovements(10, true, false, false, { noSprint: true }) // 搜索真步行不疾跑省饱食度 + safe限下落1格防摔
-        const go = await gotoNearXZ(step.x, step.z, 3, gen, 45000, { shouldStop: preyNear, noSprint: true })
+        const inWaterNow = () => { const b = bot.blockAt(pos().floored()); return !!(b && b.name === 'water') }
+        const creeperNear16 = () => Object.values(bot.entities || {}).some(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(pos()) <= 16)
+        const go = await gotoNearXZ(step.x, step.z, 3, gen, 45000, { shouldStop: () => preyNear() || !!nearestHostile(12) || creeperNear16() || rangedScan().length > 0 || inWaterNow(), noSprint: true }) // 苦力怕16格停段: 步行不疾跑, 等它进12格再停会被追上贴脸(05:52死亡140)
         applyMovements()
-        if (go.interrupted) log('[hunt] 搜索途中发现猎物, 停下打猎')
-        else if (!go.ok) { markVisited(tx, tz); log(`[hunt] 搜索段走不到(${go.detail}), 标记该方向已搜换方向, 不反复撞`) }
+        if (go.interrupted && inWaterNow()) { markVisited(tx, tz); markVisited(step.x, step.z); log('[hunt] 搜索途中进水停段标记已搜换方向, 先上岸不氧气循环') }
+        else if (go.interrupted) log(nearestHostile(12) ? '[hunt] 搜索途中近战怪进12格, 停段先处理怪' : '[hunt] 搜索途中发现猎物, 停下打猎')
+        else if (!go.ok) { terrainFails++; terrainAvoid.push({ x: step.x, z: step.z }); markVisited(tx, tz); markVisited(step.x, step.z); log(`[hunt] 搜索段走不到(${go.detail})地形失败${terrainFails}次, 标记整片已搜${terrainFails >= 2 ? '换大方向避开64格' : '换方向'}, 不反复撞同片悬崖`) }
+        { const moved = Math.hypot(pos().x - walkStart.x, pos().z - walkStart.z)
+          const keep = forageTriedAfterMove([...forageTried], moved, Date.now() - (globalThis.__bbLeafAt || 0) < 1800000)
+          if (keep.length !== forageTried.size) { forageTried.clear(); for (const c of keep) forageTried.add(c); log(`[hunt] 已移动${Math.round(moved)}格换区, 浆果/作物/树叶采食重查新区域(作物仍受负结果缓存节流)`) } }
         return go
       }
-      const preyBlacklist = new Set() // 够不着/峡谷对面的猎物拉黑换目标, 不反复追掉坑
+      // 回营一步(19:28熔断): 直走遇水面停段->换方向垂直绕行20格避水->仍无进展熔断交develop取食
+      async function returnCampStep (why) {
+        if (!campPos) return { act: 'circuit_break', reason: '无营地坐标, 熔断交develop决策' }
+        const p0 = pos(); let tx = campPos.x; let tz = campPos.z; let label = why
+        const startCampDist = Math.hypot(campPos.x - p0.x, campPos.z - p0.z)
+        if (returnStuck >= 1) { // 已无进展过: 斜绕(横移+朝营)避水面, 纯横移离营更远
+          const dt = huntReturnDetourTarget(p0, campPos, detourSide); tx = dt.x; tz = dt.z
+          label = `${why}; 回营无进展换方向斜绕${detourSide > 0 ? '左' : '右'}避水面再回营取食`
+          detourSide = -detourSide
+        }
+        const go = await walkSearch(tx, tz, label, bot.food <= 6 ? 24 : 32)
+        const campDist = Math.hypot(campPos.x - pos().x, campPos.z - pos().z)
+        const d = huntReturnCampDecision({ stuckStreak: returnStuck, bestCampDist, startCampDist, campDist })
+        returnStuck = d.stuckStreak; bestCampDist = d.bestCampDist
+        if (!go.ok) campFails = returnStuck // interrupted水面停段也计数, 不再永远到不了熔断线
+        log(`[hunt] 回营判定 ${d.act}: ${d.reason}`)
+        if (d.act === 'circuit_break') { notes.push(d.reason)
+          globalThis.__bbCampFailUntil = Date.now() + 600000 // 回营熔断落campUnreachable10分钟, develop据此迁营/换任务不反复回旧营
+          await sleep(1500) } // 熔断节流交develop, 不紧循环
+        return d
+      }
+      if (!Array.isArray(globalThis.__bbPreyBlacklist)) globalThis.__bbPreyBlacklist = []
+      globalThis.__bbPreyBlacklist = preyBlacklistPrune(globalThis.__bbPreyBlacklist)
+      const preyBlacklist = { has: id => preyBlacklisted(globalThis.__bbPreyBlacklist, id),
+        add: id => { globalThis.__bbPreyBlacklist = preyBlacklistAdd(globalThis.__bbPreyBlacklist, id) } } // 跨轮次拉黑3分钟
       while (gen === generation && Date.now() < deadline && (needWool ? !woolNow().ok : cookedNow() < targetCooked)) {
+        if (++huntLoopIter > 60) { log('[hunt] 本轮循环60次熔断交develop回营取食/换任务, 不空转刷日志堵保活'); notes.push('hunt循环60次熔断'); await sleep(1500); break }
         await collectDueFurnace()
         await placeTorchIfDark(gen)
         const emergencyFood = bot.food <= 6 // 紧急食物最高优先: 附近有猎物先打猎, 怪不贴脸不逃跑打断采食
-        if (bot.health <= 8 && nearestHostile(16)) { log('[hunt] 残血有怪先撤退保命, 不采食硬扛'); await impl.flee({}, gen); return { ok: false, detail: `残血撤退保命, 熟食${cookedNow()}/${targetCooked}` } }
-        const hostile = nearestHostile(14)
-        if (hostile && bot.health >= 14 && bot.inventory.items().some(i => /sword|axe/.test(i.name))) { await impl.fight({}, gen); continue }
-        if (hostile && bot.health < 16 && (!emergencyFood || hostile.position.distanceTo(pos()) < 8)) { await impl.flee({}, gen); continue }
+        { const rangedNow = Object.values(bot.entities || {}).filter(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24)
+            .sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))
+          const rg = huntRangedGateDecision({ hp: bot.health, rangedDist: rangedNow.length ? rangedNow[0].position.distanceTo(pos()) : null, rangedCount: rangedNow.length })
+          if (rg.abort) { log('[hunt] ' + rg.reason); recordRangedDanger(rangedNow[0]); markVisited(pos().x, pos().z); if (rangedNow[0]) markVisited(rangedNow[0].position.x, rangedNow[0].position.z); for (const sp of (loadMemory().preySpots || [])) if (Math.hypot(sp.x - pos().x, sp.z - pos().z) < 64) markVisited(sp.x, sp.z); await impl.flee({}, gen); return { ok: false, detail: `远程怪撤退保命, 熟食${cookedNow()}/${targetCooked}` } } } // 守猎区远程怪标记已搜20分钟不回同一目击点(04:35真机)
+        { const nh8 = nearestHostile(24)
+          const preyD8 = Math.min(999, ...Object.values(bot.entities || {}).filter(e => e && e.position && ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) && !preyBlacklist.has(e.id)).map(e => e.position.distanceTo(pos())))
+          const ca8 = huntChaseAbortDecision({ hp: bot.health, preyDist: preyD8,
+            hostileDist: nh8 ? nh8.position.distanceTo(pos()) : null,
+            rangedPresent: Object.values(bot.entities || {}).some(e => e && e.position && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position.distanceTo(pos()) <= 24),
+            creeperNear: Object.values(bot.entities || {}).some(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(pos()) <= 16) })
+          if (bot.health <= 8 && nh8 && ca8.abort) { log('[hunt] 残血有怪先撤退保命, 不采食硬扛'); await impl.flee({}, gen); return { ok: false, detail: `残血撤退保命, 熟食${cookedNow()}/${targetCooked}` } } }
+        const hostile = nearestHostile(16)
+        if (hostile) {
+          const hg = huntHostileGateDecision({ hp: bot.health, hostileName: hostile.name, hostileDist: hostile.position.distanceTo(pos()),
+            hostileCount: Object.values(bot.entities || {}).filter(e => e && e.position && HOSTILES.has(e.name) && e.position.distanceTo(pos()) <= 16).length,
+            hasWeapon: bot.inventory.items().some(i => /sword|axe/.test(i.name)),
+            rangedPresent: Object.values(bot.entities || {}).some(e => e && e.position && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position.distanceTo(pos()) <= 24) })
+          if (hg.abort) { log('[hunt] ' + hg.reason); await impl[hg.action]({}, gen); if (hg.action === 'flee') return { ok: false, detail: `近战怪撤退保命, 熟食${cookedNow()}/${targetCooked}` }; continue }
+        }
         if (bot.food <= 12 && bot.inventory.items().some(i => FOODS.includes(i.name))) await impl.eat({}, gen)
         await cookRaw()
         if (!needWool && cookedNow() >= targetCooked) break
@@ -5387,7 +7853,7 @@ function attach (bot, opts = {}) {
         { // 记猎物目击点: 下次优先回有猎物平原, 不在营地山地无猎区漂移
           const seen = Object.values(bot.entities || {}).filter(e => e && e.position &&
             ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) && e.position.distanceTo(pos()) < 56)
-          if (seen.length && Date.now() - (globalThis.__bbPreySpotAt || 0) > 60000) {
+          if (seen.length && !Object.values(bot.entities || {}).some(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24) && Date.now() - (globalThis.__bbPreySpotAt || 0) > 60000) { // 远程怪守着的猎区不记目击点, 记了下轮又回送死
             globalThis.__bbPreySpotAt = Date.now()
             const mem = loadMemory(); const spots = Array.isArray(mem.preySpots) ? mem.preySpots : []
             const cx = Math.round(seen.reduce((s, e) => s + e.position.x, 0) / seen.length)
@@ -5402,10 +7868,10 @@ function attach (bot, opts = {}) {
         const prey = Object.values(bot.entities || {})
           .filter(e => e && e.position && (needWool ? e.name === 'sheep' : ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name)) &&
             !preyBlacklist.has(e.id) && Math.abs(e.position.y - pos().y) <= 12 &&
-            e.position.distanceTo(pos()) < 56 && huntPreyAllowed(pos(), e.position, campPos,
-              bot.food <= 6 ? 96 : (bot.health >= 16 && !(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) ? 192 : 128)))
+            e.position.distanceTo(pos()) < 56 && (e.position.distanceTo(pos()) <= 24 || relocateNow() || huntPreyAllowed(pos(), e.position, campPos,
+              bot.food <= 6 ? 96 : (bot.health >= 16 && !(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) ? 192 : 128))))
           .sort((x, y) => { const rank = n => wool < 3 && n === 'sheep' ? 0 : n === 'cow' ? 1 : n === 'pig' ? 2 : n === 'sheep' ? 3 : 4; return rank(x.name) - rank(y.name) || x.position.distanceTo(pos()) - y.position.distanceTo(pos()) })[0]
-        if (prey) {
+        if (prey) { huntAttempted = true
           log(`[hunt] 目标${prey.name}${prey.name === 'sheep' && wool < 3 ? '(剪羊毛/打羊做床)' : '(打猎食物)'}`)
           const shears = bot.inventory.items().find(i => i.name === 'shears')
           if (prey.name === 'sheep' && wool < 3 && shears) {
@@ -5422,16 +7888,22 @@ function attach (bot, opts = {}) {
           await equipWeapon(); applyMovements(10, true) // 追猎限下落绕坑
           const t0 = Date.now()
           while (gen === generation && Date.now() - t0 < 45000 && bot.entities[prey.id]) {
-            if (bot.health <= 8 && nearestHostile(12)) { log('[hunt] 追猎残血有怪, 放弃猎物撤退'); break }
             const cur = bot.entities[prey.id]
             if (!cur || !cur.position) break
             const d = cur.position.distanceTo(pos())
+            { const nh = nearestHostile(24)
+              const ca = huntChaseAbortDecision({ hp: bot.health, preyDist: d,
+                hostileDist: nh ? nh.position.distanceTo(pos()) : null,
+                rangedPresent: Object.values(bot.entities || {}).some(e => e && e.position && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position.distanceTo(pos()) <= 24),
+                creeperNear: Object.values(bot.entities || {}).some(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(pos()) <= 16) })
+              if (ca.abort) { preyBlacklist.add(prey.id); log('[hunt] ' + ca.reason + ', 猎物拉黑3分钟不0.5秒重选同一只循环'); break } }
             try { await bot.lookAt(cur.position.offset(0, 0.5, 0), true) } catch {}
             if (d > 2.8) {
               const go = await gotoNear(cur.position.x, cur.position.y, cur.position.z, 1, gen, 10000)
-              if (!go.ok && cur.position.distanceTo(pos()) > 7) { preyBlacklist.add(prey.id); log(`[hunt] 猎物${prey.name}够不着拉黑换目标`); break }
+              if (!go.ok && cur.position.distanceTo(pos()) > 7) { preyBlacklist.add(prey.id); terrainFails++; terrainAvoid.push({ x: cur.position.x, z: cur.position.z }); markVisited(cur.position.x, cur.position.z); log(`[hunt] 猎物${prey.name}够不着拉黑换目标, 地形失败${terrainFails}次${terrainFails >= 2 ? '下一段换大方向避开这片地形' : ''}`); break }
             } else {
-              await critAttack(cur, { knockOffLedge: false, crowded: false }) // 打猎求伤害跳劈, 不击退推远猎物(崖边保命仍击退)
+              const cr = await critAttack(cur, { knockOffLedge: false, crowded: false }) // 打猎求伤害跳劈, 不击退推远猎物(崖边保命仍击退)
+              if (cr && (cr.move === 'retreat' || cr.circuitOpen)) { preyBlacklist.add(prey.id); log(`[hunt] combat熔断/不出手, 猎物${prey.name}拉黑3分钟跨轮次换目标不重选`); break }
             }
           }
           bot.clearControlStates(); applyMovements()
@@ -5452,31 +7924,34 @@ function attach (bot, opts = {}) {
           notes.push('夜里没石核心件且猎物不在手边, 停止远搜先躲藏天亮再猎')
           break
         }
+        huntAttempted = true // 换源采食也是真搜食, 零到账才记零收获; 秒停不记
         if (!needWool && huntZeroStreakNow() >= 2 && await fishOnce()) continue // hunt两轮零收获换源: 先钓鱼不空猎(DeepSeek评审)
         if (!needWool && await foragePlants()) continue // 凑床不采树叶浆果, 只找羊
         // 农场: 收成熟作物补种+繁殖, 有收获就继续
         const farmR = needWool ? { ok: false, detail: '凑床跳过农场' } : await impl.farm({}, gen).catch(e => ({ ok: false, detail: e.message }))
         if (farmR.ok) { notes.push('农场:' + farmR.detail); await cookRaw(); continue }
         if (!needWool && await fishOnce()) continue
+        // 零收获换源无收获仍步行搜索换区(18:05删提前退出: hunt秒失败循环不移动)
         // hunt拴绳: 紧急<=4段/营地96格, 非紧急<=8段/营地128格; 超限回营地或停搜索交主线,
         // 不清已搜记忆扩大搜索, 不越走越远(11:39搜索12/14段远离营地摔血教训)
         {
           const plan = huntEmergencyPlan({ food: bot.food, hp: bot.health, pos: pos(),
             camp: campPos, anchor, searchIdx, hasCoreKit,
             huntZeroStreak: huntZeroStreakNow(),
+            ranged24: Object.values(bot.entities || {}).some(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24),
             timeOfDay: bot.time ? bot.time.timeOfDay : null,
             knownPreySpot: !!(loadMemory().preySpots || []).length,
+            dangerGuarded: (loadMemory().preySpots || []).some(sp => dangerSpotNear(loadMemory().dangerSpots || [], sp.x, sp.z, 48, Date.now(), true)), // 已知目击点被危险区守着: 撤后也强制换方向
+            chestFood: campChestFoodOf(loadMemory(), pos()).chestFood,
             isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) })
           if (plan.action !== 'search') {
             log(`[hunt] ${plan.reason} 熟食${cookedNow()}/${targetCooked} 血${Math.round(bot.health)} 饥饿${bot.food}`)
             notes.push(plan.reason)
             if (plan.action === 'return_camp' && campPos) {
-              const go = await walkSearch(campPos.x, campPos.z,
-                `${plan.reason}, 步行回营地找食/取箱`, bot.food <= 6 ? 24 : 32)
-              if (!go.ok && !go.interrupted) campFails++
-              // 回营地一段后若已到营地附近或回营失败2次, 结束本轮hunt交develop(取箱/营地闭环)
-              if (Math.hypot(campPos.x - pos().x, campPos.z - pos().z) <= 24 || campFails >= 2) break
-              searchIdx = plan.maxSegments // 保持到上限状态, 下轮继续回营地不恢复外搜
+              const rd = await returnCampStep(`${plan.reason}, 步行回营地找食/取箱`)
+              // 到营/熔断结束本轮hunt交develop取箱; 绕行/真进展保持上限状态继续回营不恢复外搜
+              if (rd.act === 'arrived' || rd.act === 'circuit_break') break
+              searchIdx = plan.maxSegments
               continue
             }
             break // stop_search: 交主线决策, 不原地等死也不扩大搜索
@@ -5485,33 +7960,44 @@ function attach (bot, opts = {}) {
           const emergency = bot.food <= 6
           const maxStep = emergency ? 24 : 32
           // 回营地优先: 紧急且离营地>24先朝营地搜, 营地方向走不到2次才在拴绳内换区域
-          if (emergency && campPos && campFails < 2 &&
-              Math.hypot(campPos.x - pos().x, campPos.z - pos().z) > 24) {
+          if (campPos && huntReturnCampFirstDecision({ emergency, returnStuck,
+              campDist: Math.hypot(campPos.x - pos().x, campPos.z - pos().z),
+              campFood: campChestFoodOf(loadMemory(), pos()).campFood }).returnFirst) {
             notes.push(`饥饿紧急步行回营地方向找食物第${searchIdx}/${plan.maxSegments}段`)
-            const go = await walkSearch(campPos.x, campPos.z,
-              `饥饿${bot.food}紧急附近无食物, 步行回营地方向找食物第${searchIdx}/${plan.maxSegments}段`, maxStep)
-            if (!go.ok && !go.interrupted) campFails++
+            const rd = await returnCampStep(`饥饿${bot.food}紧急附近无食物, 步行回营地方向找食物第${searchIdx}/${plan.maxSegments}段`)
+            if (rd.act === 'arrived' || rd.act === 'circuit_break') break
             continue
           }
           if (await collectDueFurnace()) continue
-          const spot = !emergency ? huntPreySpotPick(loadMemory().preySpots || [], pos(), campPos, visited, Date.now(), { maxCampDist: plan.maxCampDist, maxSpotDist: plan.explore && plan.explore.explore ? 256 : bot.food <= 12 ? 64 : bot.food < 18 ? 96 : 192 }) : null // 饥饿<18不追180格旧猎区烧粮
+          const spot = !emergency ? huntPreySpotPick(loadMemory().preySpots || [], pos(), campPos, visited, Date.now(), { maxCampDist: plan.maxCampDist, dangerSpots: loadMemory().dangerSpots || [], dangerActive: dangerActiveDecision({ huntZeroStreak: huntZeroStreakNow(), timeOfDay: bot.time ? bot.time.timeOfDay : null, hostileNear: !!nearestHostile(24), rangedNear: Object.values(bot.entities || {}).some(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24) }), huntZeroStreak: huntZeroStreakNow(), maxSpotDist: plan.explore && plan.explore.explore ? plan.maxCampDist : bot.food <= 12 ? 64 : bot.food < 18 ? 96 : 192 }) : null // 饥饿<18不追180格旧猎区烧粮
           if (spot) {
-            notes.push(`回已知猎区${spot.x},${spot.z}`)
+            notes.push('回已知猎区')
             await walkSearch(spot.x, spot.z,
               `回已知猎物目击点${spot.x},${spot.z}(曾见${spot.count || 1}只)打猎烤肉凑羊毛, 不在无猎区漂移`, maxStep)
             continue
           }
+          const waterRatioAt = (cx, cz) => { // Q4候选点9x9采样水面占比
+            let water = 0, total = 0
+            for (let dx = -4; dx <= 4; dx++) for (let dz = -4; dz <= 4; dz++) {
+              total++
+              for (let dy = -2; dy <= 1; dy++) {
+                const b = bot.blockAt(new Vec3(Math.floor(cx) + dx, Math.floor(pos().y) + dy, Math.floor(cz) + dz))
+                if (b && b.name === 'water') { water++; break }
+              }
+            }
+            return total ? water / total : 0
+          }
           const pick = huntSearchPick(
-            huntSearchCandidates(plan.explore && plan.explore.explore && campPos ? campPos : pos(),
-              plan.explore ? plan.explore.radii : undefined),
+            huntSearchCandidates(plan.explore && plan.explore.explore && campPos && !plan.relocate ? campPos : pos(),
+              plan.explore && !plan.relocate ? plan.explore.radii : undefined).map(c => ({ ...c, waterRatio: waterRatioAt(c.x, c.z) })),
             pos(), visited, Date.now(),
-            { camp: campPos, maxCampDist: plan.maxCampDist, anchor, maxAnchorDist: plan.maxCampDist,
-              explore: !!(plan.explore && plan.explore.explore) })
+            { camp: plan.relocate ? null : campPos, maxCampDist: plan.maxCampDist, anchor, maxAnchorDist: plan.maxCampDist,
+              explore: !!(plan.explore && plan.explore.explore && !plan.relocate), terrainFails, avoid: terrainAvoid, huntZeroStreak: huntZeroStreakNow(), dangerSpots: loadMemory().dangerSpots || [], dangerActive: dangerActiveDecision({ huntZeroStreak: huntZeroStreakNow(), timeOfDay: bot.time ? bot.time.timeOfDay : null, hostileNear: !!nearestHostile(24), rangedNear: Object.values(bot.entities || {}).some(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24) }) })
           if (!pick) {
-            log(`[hunt] 拴绳${plan.maxCampDist}格内未搜区域已走完, ${campPos ? '回营地' : '停搜索交主线'}, 不清记忆扩大搜索`)
-            notes.push('拴绳内搜完回营地/停搜索')
-            if (campPos && Math.hypot(campPos.x - pos().x, campPos.z - pos().z) > 24) {
-              await walkSearch(campPos.x, campPos.z, '拴绳内搜完, 步行回营地找食/取箱', maxStep)
+            log(`[hunt] 拴绳${plan.maxCampDist}格内未搜区域已走完, ${plan.relocate ? '旧营空箱就地交主线换新锚' : campPos ? '回营地' : '停搜索交主线'}, 不清记忆扩大搜索`)
+            notes.push(plan.relocate ? '就地迁搜区域搜完交主线换新锚, 不回空箱旧营' : '拴绳内搜完回营地/停搜索')
+            if (!plan.relocate && campPos && Math.hypot(campPos.x - pos().x, campPos.z - pos().z) > 24) {
+              await returnCampStep('拴绳内搜完, 步行回营地找食/取箱')
             }
             break
           }
@@ -5528,12 +8014,12 @@ function attach (bot, opts = {}) {
       }
       const cooked = cookedNow()
       // 跨轮次零收获记账: 打到猎/采到植物/熟食到账清零, 全零累计供门禁换挖石
-      if (killed > 0 || foraged > 0 || cooked > 0) setHuntZeroStreak(0)
-      else if (gen === generation) setHuntZeroStreak(huntZeroStreakNow() + 1) // 被保命打断gen失效不记零收获
+      if (killed > 0 || foraged > 0 || cooked > cookedStart) setHuntZeroStreak(0) // 存量熟食>0不清零(10:30零收获被存量/回营清掉换区不触发)
+      else if (gen === generation && huntAttempted) setHuntZeroStreak(huntZeroStreakNow() + 1) // 真搜真追零到账才记; 拴绳秒停/被保命打断不记
       if (needWool) { const w = woolNow(); return { ok: w.ok,
         detail: `凑床羊毛 ${w.name || '无'}x${w.count}/3${w.ok ? ' 同色够了回营地做床' : ` 还差${w.need}个同色羊毛`} 打羊${killed}只 饥饿${bot.food} 血量${Math.round(bot.health)}` } }
       return { ok: cooked >= targetCooked,
-        detail: `采食储备 熟食${cooked}/${targetCooked} 打猎${killed}只 采植物${foraged}次 饥饿${bot.food} 血量${Math.round(bot.health)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}${notes.length ? '; ' + notes.slice(-5).join('; ') : ''}` }
+        detail: `采食储备 熟食${cooked}/${targetCooked} ${huntAttempted || killed ? `打猎${killed}只` : '未实际搜猎(拴绳/段数/门禁秒停)'} 采植物${foraged}次 饥饿${bot.food} 血量${Math.round(bot.health)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}${notes.length ? '; ' + notes.slice(-5).join('; ') : ''}` }
     },
     async smelt (a, gen) {
       const inputName = a.item || 'raw_iron'
@@ -5597,8 +8083,26 @@ function attach (bot, opts = {}) {
       let win = null
       try {
         win = await bot.openFurnace(furnaceBlock)
+        const busyDec = furnaceBusyDecision(win.inputItem && win.inputItem(), win.outputItem && win.outputItem(), inputName)
+        if (busyDec.busy) {
+          let took = 0
+          if (busyDec.takeOutput) { try { const t = await win.takeOutput(); took = t ? t.count : 0 } catch {} }
+          const inpNow = win.inputItem && win.inputItem()
+          if (inpNow && inpNow.count > 0) { const memB = loadMemory(); const existB = (memB.furnaces || []).some(f => Math.abs(f.x - furnaceBlock.position.x) < 1 && Math.abs(f.z - furnaceBlock.position.z) < 1); if (!existB) { upsertFurnace(memB, furnaceRecord(furnaceBlock.position, inpNow.name, inpNow.count, Date.now(), !!placedFurnaceSpot)); saveMemory(memB) } } // 已有记录不重置readyAt, 否则炉子永远不到时(09:07 noop循环)
+          if (busyDec.takeOutput && !(inpNow && inpNow.count > 0)) {
+            log(`[smelt] 熔炉满先取输出${took}个, 输入格已空同炉继续烤${inputName}不合第二台`)
+          } else {
+            await closeChestWindow(win); win = null
+            return { ok: true, verdict: 'noop', detail: busyDec.reason + (took ? `, 已取成品${took}个` : ', 到时collect_furnace取') }
+          }
+        }
         const inputType = bot.registry.itemsByName[inputName].id
-        await win.putInput(inputType, null, count)
+        try { await win.putInput(inputType, null, count) } catch (e) {
+          if (!/full/i.test(e.message || '')) throw e
+          const t = await win.takeOutput().catch(() => null) // destination full先取输出再塞, 不连败不合第二台
+          log(`[smelt] destination full先取输出${t ? t.count : 0}个再重试放${inputName}`)
+          await win.putInput(inputType, null, count)
+        }
         const invObj = {}; for (const i of bot.inventory.items()) invObj[i.name] = (invObj[i.name] || 0) + i.count
         const fp = fuelPlan(invObj, count)
         for (const f of fp.plan) { const it = bot.inventory.items().find(i => i.name === f.name); if (it) await win.putFuel(it.type, null, f.count) }
@@ -5861,16 +8365,83 @@ function attach (bot, opts = {}) {
       return { ok: escY >= 60, verdict: escY >= 60 ? 'success' : escY > startY + 5 ? 'partial' : 'fail',
         detail: `上挖 y ${Math.round(startY)}->${Math.round(escY)}${escY >= 60 ? ' 已回地面' : ' 未回地面(y<60), 不报脱困成功'}` }
     },
+    async build_blueprint (a, gen) {
+      // 内置蓝图库: 材料预览->缺料先收集->逐层建造->实查验收; 大工程/固定家须确认
+      const list = blueprints.loadBlueprints()
+      const bp = list.find(b => b.id === (a && a.id)) || list[0]
+      const mem0 = loadMemory()
+      if (bp.id === 'cabin' && homeStatus(mem0).hasHome) return { ok: false, detail: '已有家不建第二个小屋' }
+      if (['cabin','mob_tower_core','iron_farm_core'].includes(bp.id) && !(a && a.confirmedByUser))
+        return { ok: false, detail: `${bp.name}须玩家确认选址再建, 材料清单:${JSON.stringify(blueprints.blueprintMaterials(bp))}` }
+      const invMap = () => mergeEquippedIntoMap(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])), bot.inventory.slots)
+      let missing = blueprints.blueprintMissing(bp, invMap())
+      const notes = [`蓝图${bp.name} ${bp.size.width}x${bp.size.depth}x${bp.size.height} 材料${JSON.stringify(blueprints.blueprintMaterials(bp))}`]
+      // 缺料先收集可收集项: 原木/圆石/木板合成, 其余如实报缺不半成品乱建
+      for (let round = 0; round < 2 && missing.length && gen === generation; round++) {
+        const m = missing[0]
+        if (/_log$/.test(m.name)) { const r = await impl.collect({ block: 'oak_log', count: m.missing }, gen); notes.push('收集原木:' + r.detail) }
+        else if (m.name === 'cobblestone') { const r = await impl.collect({ block: 'stone', count: m.missing }, gen); notes.push('收集圆石:' + r.detail) }
+        else if (/_planks$/.test(m.name)) {
+          const log = bot.inventory.items().find(i => /(_log|_wood)$/.test(i.name))
+          if (log) { const r = await impl.craft({ item: log.name.replace(/(_log|_wood)$/, '_planks'), count: m.missing }, gen); notes.push('合木板:' + r.detail) }
+          else { const r = await impl.collect({ block: 'oak_log', count: Math.ceil(m.missing / 4) }, gen); notes.push('砍树补木板:' + r.detail) }
+        } else break
+        missing = blueprints.blueprintMissing(bp, invMap())
+      }
+      if (missing.length) notes.push(`边收集边建: 先建手头材料部分, 还缺${missing.map(m => m.name + '缺' + m.missing).join(',')}后续补`)
+      const origin = pos().floored().offset(-Math.floor(bp.size.width / 2), 0, -Math.floor(bp.size.depth / 2))
+      const steps = blueprints.blueprintPlan(bp, origin)
+      let placed = 0; let existing = 0
+      for (const st of steps) {
+        if (gen !== generation) break
+        const target = new Vec3(st.x, st.y, st.z)
+        const cur = bot.blockAt(target)
+        if (cur && cur.name !== 'air') { placed++; existing++; continue }
+        if (target.distanceTo(pos()) > 4) await gotoNear(st.x, st.y, st.z, 3, gen, 30000)
+        const item = bot.inventory.items().find(i => i.name === st.name) ||
+          bot.inventory.items().find(i => blueprints.countFor({ [i.name]: 1 }, st.name) > 0)
+        if (!item) continue
+        const r = await placeBlockAt(target, item.name, 'blueprint')
+        if (r.ok) placed++
+      }
+      const ratio = steps.length ? placed / steps.length : 0
+      const mem = loadMemory(); if (!Array.isArray(mem.blueprintsBuilt)) mem.blueprintsBuilt = []
+      mem.blueprintsBuilt.push({ id: bp.id, at: new Date().toISOString(), placed, total: steps.length, ratio })
+      saveMemory(mem)
+      return { ok: ratio >= 0.9, verdict: ratio >= 0.9 ? 'success' : placed ? 'partial' : 'fail',
+        detail: notes.join('; ') + `; 逐层建造实查${placed}/${steps.length}(${(ratio * 100).toFixed(0)}% 已有${existing})` + (bp.requiresManual.length ? `; 还需玩家配合:${bp.requiresManual.join(',')}` : '') }
+    },
     async camp (a, gen) {
       // 安全营地: 标记生存基地+围墙+火把+分类箱存物+床; 夜里回营地睡觉
       // 已有生存基地就回原地维护, 不到处新建营地(死亡循环/多营地教训)
       const existing = campPlaceOf(loadMemory())
-      if (existing && Math.hypot(existing.x - pos().x, existing.z - pos().z) > 6) {
-        const back = await gotoNearXZ(existing.x, existing.z, 2, gen, 180000) // 坡地营地固定Y算不出路, 只定水平坐标
-        if (!back.ok && Math.hypot(existing.x - pos().x, existing.z - pos().z) > 24) return { ok: false, detail: `回已有生存基地 ${existing.x},${existing.z} 失败: ${back.detail}, 不另建营地` }
+      const campYDiff = existing && existing.y != null ? Math.abs(existing.y - pos().y) : 0
+      if (existing && (Math.hypot(existing.x - pos().x, existing.z - pos().z) > 6 || campYDiff > 2)) {
+        // 高差也算没到营地(14:41崖下水平8格高差5格假装到营地平整): 精确Y寻路, 脱困垫块上坡
+        const back = existing.y != null ? await gotoNear(existing.x, existing.y, existing.z, 2, gen, 180000) : await gotoNearXZ(existing.x, existing.z, 2, gen, 180000)
+        const stillY = existing.y != null ? Math.abs(existing.y - pos().y) : 0
+        if (!back.ok && (Math.hypot(existing.x - pos().x, existing.z - pos().z) > 12 || stillY > 2)) return { ok: false, detail: `回已有生存基地失败(高差${Math.round(stillY)}格): ${back.detail}, 不在崖下假装营地平整, 不另建营地` }
       }
+      // 乱搭清理只在已到营地、白天、血粮够时做, 黄昏回营路上不挖树耽误保命(13:55实证)
+      try { const tod = bot.time ? bot.time.timeOfDay : 0
+        if (tod < 11000 && bot.health > 12 && bot.food > 12) await cleanupScaffold(gen, { radius: 24 }) } catch {}
       const base = existing ? new Vec3(existing.x, existing.y == null ? Math.floor(pos().y) : existing.y, existing.z) : pos().floored()
       const notes = []
+      // 到营地饥饿没食物先取箱/开没标记箱找食吃回血, 不修围墙饿着来回hunt(14:29真机营地-hunt循环饥饿10->8)
+      if (bot.food < 14 && !bot.inventory.items().some(i => FOODS.includes(i.name))) {
+        for (const fn of ['bread', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken', 'baked_potato', 'apple', 'sweet_berries']) {
+          const r = await impl.retrieve({ item: fn, count: 8, anyCookedFood: /^(cooked_|bread$|baked_potato$)/.test(fn) }, gen).catch(() => null)
+          if (r && r.ok) { notes.push('营地取箱食物:' + r.detail); break }
+        }
+        if (!bot.inventory.items().some(i => FOODS.includes(i.name))) {
+          const rc = await impl.inspect_chest({}, gen).catch(e => ({ detail: e.message }))
+          notes.push('营地开箱找食:' + rc.detail)
+        }
+        if (bot.inventory.items().some(i => FOODS.includes(i.name))) {
+          const er = await impl.eat({}, gen).catch(e => ({ detail: e.message }))
+          notes.push('营地吃东西回血:' + er.detail)
+        }
+      }
       try { await impl.mark({ name: '生存基地', category: 'survival_base', x: base.x, y: base.y, z: base.z, note: '安全营地: 床/分类箱/火把/围墙, 夜里回来' }, gen); notes.push('标记生存基地') } catch {}
       let campBedBlock = await scanCampBed({ x: base.x, z: base.z })
       if (campBedBlock) notes.push(`营地床已识别 ${campBedBlock.position.x},${campBedBlock.position.y},${campBedBlock.position.z} 不凑羊毛`)
@@ -5881,7 +8452,10 @@ function attach (bot, opts = {}) {
           detail: `回营地 ${base.x},${base.y},${base.z} 夜里先睡营地床: ${r.detail}; ` + notes.join('; ') }
       }
       // 地形平整锁定一件事: 7x7挖高填低到同一地面(baseY-1), 坡地围墙不悬空不埋土, 床箱有平地放
-      let dugFlat = 0; let filledFlat = 0
+      const invAggCamp = Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+      const campMat = campMaterialPick(invAggCamp)
+      notes.push(`营地统一材质${campMat.name}x${campMat.count}, 不木板圆石泥土乱拼`)
+      let dugFlat = 0; let filledFlat = 0; let cleanedPads = 0
       for (let dx = -3; dx <= 3 && gen === generation; dx++) for (let dz = -3; dz <= 3 && gen === generation; dz++) {
         const colX = base.x + dx; const colZ = base.z + dz
         if (Math.hypot(colX - pos().x, colZ - pos().z) > 4) await gotoNearXZ(colX, colZ, 2, gen, 30000)
@@ -5889,18 +8463,20 @@ function attach (bot, opts = {}) {
           const target = base.offset(dx, dy, dz)
           const ex = bot.blockAt(target)
           if (!ex || /^(air|cave_air|short_grass|tall_grass|fern|snow)$/.test(ex.name) || CAMP_KEEP_RE.test(ex.name)) continue
-          if (!isNaturalDigBlock(ex.name) && !/_leaves$/.test(ex.name)) continue // 人造/玩家方块不拆
+          const strayPad = /^(dirt|cobblestone|grass_block)$/.test(ex.name) || /_planks$/.test(ex.name)
+          if (!isNaturalDigBlock(ex.name) && !/_leaves$/.test(ex.name) && !strayPad) continue // 人造/玩家方块不拆; 营地内乱垫块清理
+          if (strayPad && Math.abs(dx) < 3 && Math.abs(dz) < 3) cleanedPads++
           if (target.x === Math.floor(pos().x) && target.z === Math.floor(pos().z)) continue
           try { await digTimeout(ex, 'camp_flatten'); dugFlat++ } catch {}
         }
         const below = bot.blockAt(base.offset(dx, -1, dz))
         if (!below || /^(air|cave_air|water|lava)$/.test(below.name)) {
-          const mat = bot.inventory.items().find(i => /^(dirt|cobblestone|grass_block|.*_planks)$/.test(i.name))
-          if (mat) { const r = await placeBlockAt(base.offset(dx, -1, dz), mat.name); if (r.ok) filledFlat++ }
+          const mat = bot.inventory.items().find(i => i.name === campMat.name)
+          if (mat) { const r = await placeBlockAt(base.offset(dx, -1, dz), mat.name, 'camp'); if (r.ok) filledFlat++ }
         }
       }
-      notes.push(`地形平整挖${dugFlat}填${filledFlat}`)
-      // 围墙一圈2高(留门洞), 平整地面上放, 材料用圆石/泥土/木板
+      notes.push(`地形平整挖${dugFlat}填${filledFlat}清理乱垫块${cleanedPads}`)
+      // 围墙一圈2高(留门洞), 平整地面上放, 只用统一材质不乱拼
       let wall = 0
       for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) {
         if (Math.abs(dx) !== 3 && Math.abs(dz) !== 3) continue
@@ -5909,7 +8485,7 @@ function attach (bot, opts = {}) {
           const target = base.offset(dx, dy, dz)
           const ex = bot.blockAt(target)
           if (ex && ex.name !== 'air') continue
-          const mat = bot.inventory.items().find(i => /^(cobblestone|dirt|.*_planks)$/.test(i.name))
+          const mat = bot.inventory.items().find(i => i.name === campMat.name)
           const ref = bot.blockAt(target.offset(0, -1, 0))
           if (!mat || !ref || ref.name === 'air') continue
           try {
@@ -5956,8 +8532,7 @@ function attach (bot, opts = {}) {
         // 凑床循环: 灰2+白1这种混色不算够, 一轮轮只打羊凑同色3个, 最多3轮不无限耗
         const woolGate = campWoolHuntDecision({ food: bot.food, hp: bot.health,
           cooked: cookedFoodCount(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))),
-          hasCoreKit: bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_pickaxe$/.test(i.name)) &&
-            bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_sword$/.test(i.name)) })
+          hasCoreKit: bot.inventory.items().some(i => /_(sword|axe)$/.test(i.name) || ['bow','crossbow','trident'].includes(i.name)) })
         if (!bedItem && !wool && !woolGate.allow) notes.push('凑床门禁: ' + woolGate.reason)
         for (let round = 0; !bedItem && !wool && woolGate.allow && round < 3 && gen === generation; round++) {
           const w0 = woolForBed(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])))
@@ -5970,14 +8545,19 @@ function attach (bot, opts = {}) {
       }
       if (!bedItem && !campBedBlock && !wool && bot.food <= 12) notes.push(`饥饿${bot.food}低, 营地没扫到床也不凑羊毛, 先找食储备天亮再补床`)
       if (!bedItem && wool) {
-        const planksNow = bot.inventory.items().filter(i => /_planks$/.test(i.name)).reduce((x, i) => x + i.count, 0)
-        if (planksNow < 3) { const logItem = bot.inventory.items().find(i => /(_log|_wood)$/.test(i.name)); if (logItem) await impl.craft({ item: logItem.name.replace(/(_log|_wood)$/, '_planks'), count: 4 }, gen) }
-        const r = await impl.craft({ item: wool.name.replace(/_wool$/, '_bed'), count: 1 }, gen); notes.push('床:' + r.detail)
+        // 合床统一口径: 同种木板3+没台再4, 混色总量够不算够, 材料不够不反复合床失败
+        let bpCamp = bedCraftPlan(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])),
+          { tableNear: !!bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 32 }) })
+        if (bpCamp.action === 'craft_planks') { await impl.craft({ item: bpCamp.planksItem, count: 4 }, gen)
+          bpCamp = bedCraftPlan(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])),
+            { tableNear: !!bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 32 }) }) }
+        if (bpCamp.action === 'craft_bed') { const r = await impl.craft({ item: bpCamp.item, count: 1 }, gen); notes.push('床:' + r.detail) }
+        else notes.push('床材料不够先补: ' + bpCamp.reason)
       }
       bedItem = bot.inventory.items().find(i => /_bed$/.test(i.name))
       if (!campBedBlock && bedItem && !(bot.time && bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500)) {
         // 白天把床真正放进营地记坐标, 不带在身上走人后营地又没床
-        for (const [dx, dz] of [[1, 1], [-1, 1], [1, -1], [-1, -1], [2, 0], [-2, 0], [0, 2], [0, -2]]) {
+        for (const [dx, dz] of [[2, -2], [-2, -2], [2, 2], [-2, 2], [2, 0], [-2, 0], [0, -2]]) { // 靠边成排不放中间
           const spot = base.offset(dx, 0, dz)
           const here = bot.blockAt(spot); const below = bot.blockAt(spot.offset(0, -1, 0))
           if (!here || !['air', 'cave_air', 'short_grass', 'tall_grass', 'fern', 'snow'].includes(here.name)) continue
@@ -6007,7 +8587,21 @@ function attach (bot, opts = {}) {
         const nameAt = dy => { const b = bot.blockAt(base.offset(dx, dy, dz)); return b ? b.name : 'air' }
         if (campColumnFlat({ below: nameAt(-1), at: nameAt(0), above: nameAt(1) })) flatColumns++
       }
-      const verdict = campBuiltDecision({ flatColumns, perimeter, chestNear, bedOk })
+      const floorNames = []; const wallNames = []; const functionalPositions = []; const torchPositions = []; let strayPads = 0
+      for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) {
+        const belowB = bot.blockAt(base.offset(dx, -1, dz)); if (belowB) floorNames.push(belowB.name)
+        for (let dy = 0; dy < 2; dy++) {
+          const b = bot.blockAt(base.offset(dx, dy, dz)); if (!b || b.name === 'air') continue
+          if (Math.abs(dx) === 3 || Math.abs(dz) === 3) wallNames.push(b.name)
+          else if (CAMP_KEEP_RE.test(b.name)) {
+            if (/torch$/.test(b.name)) torchPositions.push({ dx, dz })
+            else functionalPositions.push({ dx, dz, name: b.name })
+          } else if (/^(dirt|cobblestone|grass_block)$/.test(b.name) || /_planks$/.test(b.name)) strayPads++
+        }
+      }
+      const aesthetic = campAestheticDecision({ floorNames, wallNames, functionalPositions, torchPositions, strayPads })
+      notes.push(aesthetic.reason)
+      const verdict = campBuiltDecision({ flatColumns, perimeter, chestNear, bedOk, aesthetic })
       const built = verdict.built
       if (built) {
         try { await impl.mark({ name: '生存基地', category: 'survival_base', x: base.x, y: base.y, z: base.z, note: '安全营地建成: 地形平整/围墙/分类箱/床, 夜里回来' }, gen) } catch {}
@@ -6096,14 +8690,15 @@ function attach (bot, opts = {}) {
       const target = a.target || 'diamond'
       const minutes = Math.min(a.minutes || 5, 5.5)
       const t0 = Date.now(); const steps = []; let okSteps = 0; let failSteps = 0; let failKey = ''; let failStreak = 0
-      let retrieveFail = null; let storeSurplusFailAt = 0 // 取箱/存箱失败冷却, 防够不着箱子反复派卡死主线
-      let huntZeroStreak = 0; let stoneFailStreak = 0 // hunt零收获换挖石/挖石连败换回找食, 两边都不死循环
-      const invMap = () => Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
+      let retrieveFail = globalThis.__bbRetrieveFail || null; let storeSurplusFailAt = 0 // 取箱失败冷却跨develop轮次(血<=6每轮break清本地变量致同一够不着箱反复派死循环, 03:14真机)
+      let huntZeroStreak = huntZeroStreakNow(); let stoneFailStreak = 0 // 本地计数接续持久计数(2026-12-21: 每轮develop清零致远程怪撤退永远第1轮); hunt零收获换挖石/挖石连败换回找食, 两边都不死循环
+      let zeroPrev = globalThis.__bbZeroPrev || null; let zeroCircuit = false // 零进展熔断跨develop轮次, 同上每轮清零永远第1次不熔断
+      const invMap = () => mergeEquippedIntoMap(Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])), bot.inventory.slots)
       while (gen === generation && Date.now() - t0 < minutes * 60000) {
         const plan = developPlan({
           inventory: invMap(), hp: bot.health, food: bot.food, target, y: pos().y,
           isNight: bot.time ? (bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) : false,
-          hostileNear: !!nearestHostile(14),
+          hostileNear: !!nearestHostile(14), hostile16: !!nearestHostile(16), ranged24: Object.values(bot.entities || {}).some(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24), // 名实一致24格: 32格触发flee又说24内没怪原地站稳死循环(22:16真机55连flee零进展), 26格外正常发育怪进24再撤
           sheepNear: Object.values(bot.entities || {}).some(e => e && e.name === 'sheep' && e.position && e.position.distanceTo(pos()) < 56),
           preyNear: Object.values(bot.entities || {}).some(e => e && e.position &&
             ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) &&
@@ -6117,26 +8712,69 @@ function attach (bot, opts = {}) {
           hasHome: homeStatus(loadMemory()).hasHome,
           homeDist: (() => { const h = homeStatus(loadMemory()); return h.hasHome ? Math.hypot(h.x - pos().x, h.z - pos().z) : 999 })(),
           timeOfDay: bot.time ? bot.time.timeOfDay : null,
-          emptySlots: typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 99,
+          emptySlots: typeof bot.inventory.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : 99, freeSlots: freeSlots(), pickDurabilityPct: pickDurabilityPct(),
           valuable: Object.entries(invMap()).filter(([n]) => /^(diamond|netherite_ingot|emerald|ancient_debris)$/.test(n)).reduce((x, [, c]) => x + c, 0),
           goHomeFail: loadMemory().goHomeFail,
           hasCamp: hasCampPlace(loadMemory()),
           campBuilt: campBuiltOf(loadMemory()),
-          campBedKnown: !!campBedOf(loadMemory()), playersOnline: Object.keys(bot.players || {}).some(n => n !== bot.username), sleepCooldown: Date.now() - (globalThis.__bbSleepAttemptAt || 0) < 600000,
-          campDist: (() => { const c = campPlaceOf(loadMemory()); return c ? Math.hypot(c.x - pos().x, c.z - pos().z) : 999 })(),
+          campBedKnown: !!campBedOf(loadMemory()), bedKnown: (() => { const m = loadMemory(); return !!(m.wildBed || (m.places || []).some(p => p && p.category === 'bed')) })(), playersOnline: Object.keys(bot.players || {}).some(n => n !== bot.username), sleepCooldown: Date.now() - (globalThis.__bbSleepAttemptAt || 0) < 600000 || Date.now() < (globalThis.__bbSleepFailUntil || 0),
+          campDist: (() => { const c = storeAnchorOf(loadMemory()); return c ? Math.hypot(c.x - pos().x, c.z - pos().z) : 999 })(),
           furnaceDue: furnaceDue(loadMemory(), Date.now(), pos()),
+          furnaceBusy: (() => { const fs = (loadMemory().furnaces || []).filter(f => f && Math.hypot(f.x - pos().x, f.z - pos().z) <= 48); return fs.length ? fs.sort((a, b) => Math.hypot(a.x - pos().x, a.z - pos().z) - Math.hypot(b.x - pos().x, b.z - pos().z))[0] : null })(),
           furnaceDist: (() => { const f = furnaceDue(loadMemory(), Date.now(), pos()); return f ? Math.hypot(f.x - pos().x, f.z - pos().z) : null })(),
-          chestFood: chestSummary().filter(c => c.category === 'food')
-            .reduce((sum, c) => sum + Object.entries(c.items || {})
-              .filter(([n]) => /^(cooked_|bread|baked_potato)/.test(n)).reduce((x, [, v]) => x + v, 0), 0),
+          chestKnown: chestSummary().some(c => Math.hypot(c.x - pos().x, c.z - pos().z) <= 64), // 远处旧箱不算有箱, 就地建安全箱
+          chestFood: campChestFoodOf(loadMemory(), pos()).chestFood,
+          chestFoodDist: campChestFoodOf(loadMemory(), pos()).chestFoodDist,
+          bedsideChest: campChestFoodOf(loadMemory(), pos()).bedsideChest,
           // 箱内全部材料汇总: 主线先取用已收集材料转成品, 不重复收集
-          chestItems: chestSummary().reduce((acc, c) => {
-            for (const [n, v] of Object.entries(c.items || {})) acc[n] = (acc[n] || 0) + v
-            return acc
-          }, {}),
+          chestItems: chestItemsForPlan(bedsideChestList(loadMemory()).chests, pos(), campBedOf(loadMemory())),
           retrieveFail, storeSurplusFailAt, campUnreachable: Date.now() < (globalThis.__bbCampFailUntil || 0), huntZeroStreak: Math.max(huntZeroStreak, huntZeroStreakNow()), now: Date.now(), thresholds: refreshAdaptive('develop读教训'),
           campUnsafeUntil: (loadMemory().deathStreak || {}).campUnsafeUntil || 0,
-          deathStreak: (loadMemory().deathStreak || {}).count || 0
+          deathStreak: (loadMemory().deathStreak || {}).count || 0,
+          hostileDist: nearestHostile(32) ? nearestHostile(32).position.distanceTo(pos()) : null,
+          justRespawned: Date.now() - (globalThis.__bbLastDeathAt || 0) < 180000,
+          hasWeapon: bot.inventory.items().some(i => /_(sword|axe)$/.test(i.name)),
+          dangerNear: dangerSpotNear(loadMemory().dangerSpots || [], pos().x, pos().z, 24, Date.now(), true),
+          surfaceIronNear: (() => { // Q3露头铁: 24格内有铁矿且邻空气暴露, 不深挖
+            const spots = bot.findBlocks({ matching: b => b && /^(iron_ore|deepslate_iron_ore)$/.test(b.name || ''), maxDistance: 24, count: 8 })
+            return spots.some(p2 => [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].some(([dx,dy,dz]) => {
+              const nb = bot.blockAt(p2.offset(dx, dy, dz)); return nb && /^(air|cave_air)$/.test(nb.name || '') }))
+          })(),
+          relocateCamp: (() => { // Q1迁营判定: 猎区旁三信号齐才立新床
+            const memR = loadMemory(); const oldBed = campBedOf(memR)
+            if (!oldBed) return false
+            const anchorR = storeAnchorOf(memR)
+            const forceR = campUnreachableRelocateDecision({
+              campUnreachable: Date.now() < (globalThis.__bbCampFailUntil || 0),
+              campDist: anchorR ? Math.hypot(anchorR.x - pos().x, anchorR.z - pos().z) : null,
+              isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000),
+              hostileDist: nearestHostile(32) ? nearestHostile(32).position.distanceTo(pos()) : null })
+            if (forceR.relocate) {
+              if (Date.now() - (globalThis.__bbRelocateLogAt || 0) > 60000) {
+                globalThis.__bbRelocateLogAt = Date.now(); log('[relocate] ' + forceR.reason) }
+              return true }
+            const spots = (memR.preySpots || []).filter(sp => sp && Date.now() - (sp.at || 0) < 7200000)
+            if (!spots.length) return false
+            const spot = spots.sort((x, y) => Math.hypot(x.x - pos().x, x.z - pos().z) - Math.hypot(y.x - pos().x, y.z - pos().z))[0]
+            const here = bot.blockAt(pos().floored())
+            const flatPts = [[4,0],[-4,0],[0,4],[0,-4]].filter(([dx,dz]) => {
+              for (let dy = 2; dy >= -2; dy--) { const b = bot.blockAt(pos().floored().offset(dx, dy - 1, dz))
+                if (b && b.boundingBox === 'block') return Math.abs(dy) <= 2 } return false }).length
+            const dec = relocateCampDecision({ oldBedKnown: true,
+              oldBedDistToHunt: Math.hypot(oldBed.x - spot.x, oldBed.z - spot.z),
+              huntDist: Math.hypot(spot.x - pos().x, spot.z - pos().z),
+              isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000),
+              hostileDist: nearestHostile(32) ? nearestHostile(32).position.distanceTo(pos()) : null,
+              signals: {
+                open: !!(here && here.skyLight >= 14) && !!bot.findBlock({ matching: b => b && b.name === 'grass_block', maxDistance: 16 }),
+                prey: Object.values(bot.entities || {}).some(e => e && e.position &&
+                  ['pig','cow','sheep','chicken','rabbit'].includes(e.name) && e.position.distanceTo(pos()) <= 32),
+                flat: flatPts >= 3 } })
+            if (dec.relocate && Date.now() - (globalThis.__bbRelocateLogAt || 0) > 60000) {
+              globalThis.__bbRelocateLogAt = Date.now(); log('[relocate] ' + dec.reason)
+            }
+            return dec.relocate
+          })()
         })
         // 死亡掉落回收优先: 5分钟消失, 重生后先回去捡, 危险先保命
         let dd = loadMemory().deathDrop
@@ -6150,10 +8788,21 @@ function attach (bot, opts = {}) {
           const mem0 = loadMemory(); mem0.deathDrop = null; saveMemory(mem0); dd = null
           log('[death-drop] 掉落在地下且没镐, 放弃不卡死掉坑, 继续发育(监测教训)')
         }
-        if (dd && Math.hypot(dd.x - pos().x, dd.z - pos().z) > 128) {
-          const mem0 = loadMemory(); mem0.deathDrop = null; saveMemory(mem0)
-          log(`[death-drop] 掉落距${Math.round(Math.hypot(dd.x - pos().x, dd.z - pos().z))}格太远, 5分钟捡不回还送死, 放弃重新发育(用户: 找不到就放弃)`)
-          dd = null
+        if (dd) {
+          const ddDist = Math.hypot(dd.x - pos().x, dd.z - pos().z)
+          const ddGate = deathDropRecoverDecision({ dist: ddDist, hp: bot.health,
+            hasWeapon: bot.inventory.items().some(i => /_(sword|axe)$/.test(i.name)),
+            isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000),
+            hostileNearDrop: Object.values(bot.entities || {}).some(e => e && HOSTILES.has(e.name) && e.position && Math.hypot(e.position.x - dd.x, e.position.z - dd.z) < 24),
+            rangedNearDrop: Object.values(bot.entities || {}).some(e => e && /^(skeleton|stray|pillager)$/.test(e.name || '') && e.position && Math.hypot(e.position.x - dd.x, e.position.z - dd.z) < 24),
+            dangerNearDrop: dangerSpotNear(loadMemory().dangerSpots || [], dd.x, dd.z, 24, Date.now(), true) })
+          if (!ddGate.recover && ddGate.abandon) {
+            const mem0 = loadMemory(); mem0.deathDrop = null; saveMemory(mem0)
+            log('[death-drop] ' + ddGate.reason); dd = null
+          } else if (!ddGate.recover) {
+            const mem2 = loadMemory(); if (mem2.deathDrop) { mem2.deathDrop.lastTryAt = Date.now(); saveMemory(mem2) }
+            log('[death-drop] ' + ddGate.reason + ', 先主线发育'); dd = null
+          }
         }
         const campUnsafeNow = ((loadMemory().deathStreak || {}).campUnsafeUntil || 0) > Date.now()
         if (dd && campUnsafeNow && bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) {
@@ -6161,14 +8810,14 @@ function attach (bot, opts = {}) {
         } else if (dd && Date.now() - dd.at < 270000 && bot.health > 6 && !(dd.lastTryAt && Date.now() - dd.lastTryAt < 30000)) {
           const dist = Math.hypot(dd.x - pos().x, dd.z - pos().z)
           const nightNow = bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000
-          if (dist > 32 && (nightNow || bot.food <= 14)) {
+          if ((nightNow && dist > 8) || (dist > 32 && bot.food <= 14)) {
             // 夜里/饥饿低远掉落不耗粮送死(11:48距68格夜里反复去捡, 饥饿20->17): 记录保留, 先食物/主线
             const mem2 = loadMemory(); if (mem2.deathDrop) { mem2.deathDrop.lastTryAt = Date.now(); saveMemory(mem2) }
             log(`[death-drop] 掉落距${Math.round(dist)}格且${nightNow ? '夜里' : ''}饥饿${bot.food}, 先食物优先不远捡耗粮`)
           } else
-          if (dist > 3 && dist <= 128) {
+          if (dist > 3 && dist <= 64) {
             const armedAtDrop = Object.values(bot.entities || {}).some(e => e && HOSTILES.has(e.name) && e.position &&
-              e.heldItem && /(_sword|_axe|bow|crossbow|trident)$/.test(e.heldItem.name || '') &&
+              e.heldItem && armedHeldItem(e.heldItem.name) &&
               Math.hypot(e.position.x - dd.x, e.position.z - dd.z) < 20)
             const dangerAtDrop = Object.values(bot.entities || {}).some(e => e && HOSTILES.has(e.name) && e.position &&
               Math.hypot(e.position.x - dd.x, e.position.z - dd.z) < 12)
@@ -6202,18 +8851,23 @@ function attach (bot, opts = {}) {
           const nearChest = chestId != null && bot.findBlocks({ matching: chestId, maxDistance: 14, count: 8 }).some(p2 => !knownC.has(`${p2.x},${p2.y},${p2.z}`))
           if (nearChest) { const rc = await impl.inspect_chest({}, gen); log('[develop] 检查没标记箱子: ' + rc.detail) }
         }
-        // 白天路过/醒来先回收自己野外临时床(记录在记忆), 不把床丢在野外
-        const wildBedRec = loadMemory().wildBed
-        if (['sleep', 'camp', 'hide', 'go_home'].includes(plan.action) && wildBedRec && !(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) &&
-            !bot.inventory.items().some(i => /_bed$/.test(i.name)) &&
-            Math.hypot(wildBedRec.x - pos().x, wildBedRec.z - pos().z) <= 64 && bot.health > 8) {
-          log(`[sleep] 白天回收野外临时床 ${wildBedRec.x},${wildBedRec.y},${wildBedRec.z}`)
-          await reclaimWildBed(new Vec3(wildBedRec.x, wildBedRec.y, wildBedRec.z), gen)
-          continue
+        // 自有床禁回收(DeepSeek 2026-12-19): 旧wildBed记录若是自有床, 转记campBed不清床
+        if (loadMemory().wildBed && !campBedOf(loadMemory())) {
+          const wb = loadMemory().wildBed; const memB = loadMemory()
+          recordCampBed(memB, wb, 'white_bed'); memB.wildBed = null; saveMemory(memB)
+          log('[bed] 旧野床记录转campBed禁回收')
+        }
+        if (globalThis.__bbZeroCooldown && globalThis.__bbZeroCooldown.until > Date.now() &&
+            zeroProgressKey(plan) === globalThis.__bbZeroCooldown.key && !['flee', 'eat', 'hide', 'respawn_safe', 'store_food'].includes(plan.action)) { // store_food保命底座不改砍树循环, 槽位清格后立刻重试存
+          const repl = zeroCooldownReplacement(plan, invMap(), !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000), { food: bot.food, hp: bot.health })
+          log(`[zero-progress] ${plan.action}熔断冷却中, 本轮改${repl.action}换候选不空转`)
+          plan.action = repl.action; plan.count = repl.count; plan.reason = repl.reason
         }
         currentPlan = { action: plan.action, item: plan.item || null, reason: plan.reason, at: Date.now() }
+        const stPreyChase = Object.values(bot.entities || {}).some(e => e && e.position && ['pig','cow','sheep','chicken','rabbit'].includes(e.name) && e.position.distanceTo(pos()) <= 32) // Q7追猎判定
+        const snapBefore = { inv: invMap(), invTotal: Object.values(invMap()).reduce((x, v) => x + v, 0), hp: Math.round(bot.health), food: bot.food, x: pos().x, z: pos().z }
         await placeTorchIfDark(gen)
-        const chestFoodNow = chestSummary().filter(c => c.category === 'food').reduce((sum, c) => sum + Object.entries(c.items || {}).filter(([n]) => /^(cooked_|bread|baked_potato)/.test(n)).reduce((x, [, v]) => x + v, 0), 0)
+        const chestFoodNow = campChestFoodOf(loadMemory(), pos()).campFood
         log(`[主线] ${mainlineProgress({ inventory: invMap(), hasCamp: campBuiltOf(loadMemory()), chestFood: chestFoodNow }).text}`)
         const scoreNow = progressScore({ inventory: invMap(), hp: bot.health, food: bot.food,
           hasCamp: hasCampPlace(loadMemory()), campBed: !!campBedOf(loadMemory()), chestFood: chestFoodNow })
@@ -6237,6 +8891,10 @@ function attach (bot, opts = {}) {
             if (!orePickable(ore, pickTier)) continue
             // 有目的挖矿: 煤/铜够用不抢当前计划; 只挖露头且视线可见的近矿, 隔墙埋着的不绕不乱挖
             const coalHave = invCount('coal') + invCount('charcoal')
+            const oreGate = orePreemptDecision({ ore, hp: bot.health,
+              rawFood: ['beef','porkchop','chicken','mutton','rabbit','cod','salmon','potato'].reduce((n, r) => n + invCount(r), 0),
+              cooked: cookedFoodCount(invMap()) })
+            if (!oreGate.preempt) { if (globalThis.__bbOreGateLog !== oreGate.reason) { globalThis.__bbOreGateLog = oreGate.reason; log('[develop] 露头矿不劫持: ' + oreGate.reason) } continue }
             if (/coal_ore/.test(ore) && coalHave >= 8) continue
             if (/copper_ore/.test(ore) && invCount('raw_copper') >= 16) continue
             const oid = bot.registry.blocksByName[ore] && bot.registry.blocksByName[ore].id
@@ -6259,10 +8917,33 @@ function attach (bot, opts = {}) {
         }
         let r = { ok: true, detail: '' }
         try {
-          if (plan.action === 'respawn_safe') {
+          const dropsNow = [[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dz]) => { let d = 0; while (d < 8) { const b = bot.blockAt(pos().offset(dx, -1 - d, dz)); if (b && b.boundingBox === 'block') break; d++ } return d })
+          const feetBlkDev = bot.blockAt(pos().floored()); const headBlkDev = bot.blockAt(pos().floored().offset(0, 1, 0))
+          const belowBlkDev = bot.blockAt(pos().floored().offset(0, -1, 0)); const inWaterDev = inWaterDecision(feetBlkDev && feetBlkDev.name, headBlkDev && headBlkDev.name, belowBlkDev && belowBlkDev.name)
+          if (inWaterDev && !['hide','respawn_safe','flee'].includes(plan.action)) {
+            log('[develop] 已在水里先真上岸干地再发育, 不误判柱顶descend回水里氧气循环')
+            const shoreR = await moveToShore(gen).catch(e => ({ ok: false, detail: e.message }))
+            log('[develop] 上岸结果: ' + shoreR.detail)
+            // 上岸只是保命前置, 不是原计划(sleep/camp等)完成: 记失败触发
+            // sleep失败冷却就地躲藏, 不记成功后下一轮又派隔水远目标跳回水里
+            r = { ok: false, detail: `已上岸干地(${shoreR.detail}), 原计划${plan.action}未执行, 就地重决策不立刻回水` }
+          } else if (pillarTopDecision(dropsNow).pillar && !(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) && !['hide','respawn_safe','flee'].includes(plan.action)) {
+            log('[develop] 白天站在高柱上先受控下降再发育, 不在柱顶 hunt/collect 卡死')
+            r = await impl.descend({}, gen).catch(e => ({ ok: false, detail: e.message }))
+            log('[develop] 下降结果: ' + r.detail)
+          } else if (plan.action === 'respawn_safe') {
             // 远离危险点+垫高/躲藏等天亮: 怪近先flee(方向避开危险点), 没怪也离营地32格外等, 有方块垫3格防僵尸
             const danger = loadMemory().respawnDanger || {}
-            if (nearestHostile(16)) r = await impl.flee({}, gen)
+            if (nearestHostile(16) && bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000) {
+              // 21:52真机空背包夜里骷髅守重生连死: flee躲掩体被箭穿, 正常玩家空手下洞封顶, 失败再逃
+              r = await impl.burrow({ emergency: true }, gen).catch(e => ({ ok: false, detail: e.message }))
+              log('[respawn-safe] 夜里怪近先地洞封顶: ' + r.detail)
+              if (!r.ok) { // 挖洞挖到的土够垫块先垫高, 不在骷髅射程里裸跑挨箭(05:17血20->2)
+                const padsFb = bot.inventory.items().filter(i => /^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(i.name)).reduce((x, i) => x + i.count, 0)
+                if (padsFb >= 3 && !nearestHostile(4)) { const pr = await impl.pillar({ height: 3 }, gen).catch(e => ({ ok: false, detail: e.message })); log('[respawn-safe] 挖洞未封顶改垫高: ' + pr.detail); r = pr.ok ? { ok: true, detail: '挖洞未封顶改垫高3格庇护 ' + pr.detail } : await impl.flee({}, gen) }
+                else r = await impl.flee({}, gen)
+              }
+            } else if (nearestHostile(16)) r = await impl.flee({}, gen)
             else if (danger.x != null && Math.hypot(danger.x - pos().x, danger.z - pos().z) < 32) {
               const ang = Math.atan2(pos().z - danger.z, pos().x - danger.x)
               const tx = Math.round(pos().x + Math.cos(ang) * 24), tz = Math.round(pos().z + Math.sin(ang) * 24)
@@ -6270,37 +8951,152 @@ function attach (bot, opts = {}) {
               const go = await gotoNearXZ(tx, tz, 3, gen, 30000)
               r = { ok: go.ok, detail: `远离不安全重生点到${Math.round(pos().x)},${Math.round(pos().z)} ${go.detail || ''}` }
             } else {
-              const pads = bot.inventory.items().filter(i => /^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(i.name)).reduce((x, i) => x + i.count, 0)
-              if (pads >= 3 && bot.time && bot.time.timeOfDay > 13000) { const pr = await impl.pillar({ height: 3 }, gen); log('[respawn-safe] 垫高3格防僵尸等天亮: ' + pr.detail) }
-              await sleep(8000)
-              r = { ok: !nearestHostile(12), detail: `重生点不安全夜里躲藏等待天亮/怪散 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)} 血${Math.round(bot.health)}` }
+              const pads = bot.inventory.items().filter(i => /^(dirt|grass_block|netherrack|gravel|sand)$/.test(i.name)).reduce((x, i) => x + i.count, 0)
+              const shelterMark = globalThis.__bbRespawnShelter || {}
+              const nearMark = Math.hypot((shelterMark.x || 0) - pos().x, (shelterMark.z || 0) - pos().z) < 8 && Date.now() - (shelterMark.at || 0) < 10 * 60 * 1000
+              const isNightNow = !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000)
+              const shelterDec = respawnShelterDecision({ isNight: isNightNow, pads,
+                alreadyPillared: nearMark && shelterMark.kind === 'pillar',
+                alreadyBurrowed: nearMark && shelterMark.kind === 'burrow' })
+              log('[respawn-safe] ' + shelterDec.reason)
+              if (shelterDec.act === 'pillar') {
+                const pr = await impl.pillar({ height: 3 }, gen)
+                if (pr.ok) { globalThis.__bbRespawnShelter = { x: Math.round(pos().x), z: Math.round(pos().z), at: Date.now(), kind: 'pillar' }; globalThis.__bbNightShelter = globalThis.__bbRespawnShelter }
+                log('[respawn-safe] 垫高3格防僵尸等天亮: ' + pr.detail)
+                if (!pr.ok) { const br = await impl.burrow({ emergency: true }, gen).catch(e => ({ ok: false, detail: e.message })); log('[respawn-safe] 垫高失败换挖洞: ' + br.detail); if (br.ok) globalThis.__bbRespawnShelter = { x: Math.round(pos().x), z: Math.round(pos().z), at: Date.now(), kind: 'burrow' }; else r = await impl.flee({}, gen) }
+              } else if (shelterDec.act === 'burrow') {
+                const br = await impl.burrow({ emergency: true }, gen).catch(e => ({ ok: false, detail: e.message }))
+                log('[respawn-safe] 没垫块挖洞封顶: ' + br.detail)
+                if (br.ok) globalThis.__bbRespawnShelter = { x: Math.round(pos().x), z: Math.round(pos().z), at: Date.now(), kind: 'burrow' }
+                else { // 挖洞挖到的土够垫块先垫高, 不裸跑挨箭(05:17血20->2)
+                  const padsFb = bot.inventory.items().filter(i => /^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(i.name)).reduce((x, i) => x + i.count, 0)
+                  if (padsFb >= 3 && !nearestHostile(4)) { const pr = await impl.pillar({ height: 3 }, gen).catch(e => ({ ok: false, detail: e.message })); log('[respawn-safe] 挖洞未封顶改垫高: ' + pr.detail); if (pr.ok) { globalThis.__bbRespawnShelter = { x: Math.round(pos().x), z: Math.round(pos().z), at: Date.now(), kind: 'pillar' }; globalThis.__bbNightShelter = globalThis.__bbRespawnShelter } else r = await impl.flee({}, gen) }
+                  else r = await impl.flee({}, gen)
+                }
+              }
+              if (!r.detail) {
+                // 监测等待: 每秒查怪/掉血, 怪进16格或掉血立刻打断交下一轮保命, 不睡死8秒被僵尸贴脸
+                const hpWait = bot.health; let interrupted = false
+                for (let i = 0; i < 8 && gen === generation; i++) {
+                  if (nearestHostile(16) || bot.health < hpWait) { interrupted = true; break }
+                  await sleep(1000)
+                }
+                r = { ok: !interrupted && !nearestHostile(12), detail: `重生点不安全夜里${shelterDec.act === 'monitored_wait' ? '已庇护监测' : '庇护后监测'}等待天亮/怪散${interrupted ? '(怪靠近/掉血打断)' : ''} 血${Math.round(bot.health)}` }
+              }
             }
+          }
+          else if (plan.action === 'leave_danger') {
+            const spots = (loadMemory().dangerSpots || []).filter(d => d && d.kind !== 'player' && Math.hypot(d.x - pos().x, d.z - pos().z) <= 48)
+              .sort((a, b) => Math.hypot(a.x - pos().x, a.z - pos().z) - Math.hypot(b.x - pos().x, b.z - pos().z))
+            const d0 = spots[0]
+            if (d0) {
+              const ang = Math.atan2(pos().z - d0.z, pos().x - d0.x)
+              const tx = Math.round(pos().x + Math.cos(ang) * 32), tz = Math.round(pos().z + Math.sin(ang) * 32)
+              log('[leave-danger] 撤离危险区换区域找食')
+              const go = await gotoNearXZ(tx, tz, 3, gen, 60000)
+              r = { ok: go.ok, detail: `撤离危险区 ${go.detail || ''} 血${Math.round(bot.health)}饥饿${bot.food}` }
+            } else r = { ok: true, detail: '已不在危险区, 继续发育' }
           }
           else if (plan.action === 'eat') r = await impl.eat({}, gen)
           else if (plan.action === 'sleep') r = await impl.sleep({}, gen)
           else if (plan.action === 'fight') r = await impl.fight({}, gen)
           else if (plan.action === 'hide') {
             const nightHide = bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000
-            if (nightHide && !bot.findBlock({ matching: b => b && /_bed$/.test(b.name), maxDistance: 32 })) {
+            if (nightHide) {
+              // 附近有床先试睡设重生点(有玩家不指望跳夜), 睡不成垫高, 不因有床落到没食物拒绝空转(10:36真机)
+              if (bot.findBlock({ matching: b => b && /_bed$/.test(b.name), maxDistance: 32 })) {
+                const sr = await impl.sleep({}, gen).catch(e => ({ ok: false, detail: e.message }))
+                log('[night-hide] 附近有床试睡: ' + sr.detail)
+                if (sr.ok) r = sr
+              }
+              if (!r.detail) {
               // 夜里没床躲藏: 有垫块垫高3格防僵尸, 分段等天亮; 怪贴脸才逃, 不远猎不乱跑耗饥饿
               let sheltered = false
               const lastShelter = globalThis.__bbNightShelter || {}
               const pads = bot.inventory.items()
                 .filter(i => /^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(i.name) || /(_planks|_log|_wood)$/.test(i.name))
                 .reduce((x, i) => x + i.count, 0)
-              if (pads >= 3 && !nearestHostile(6) &&
-                  !(Date.now() - (lastShelter.at || 0) < 600000 &&
-                    Math.hypot((lastShelter.x || 0) - pos().x, (lastShelter.z || 0) - pos().z) < 12)) {
+              const dropsPre = [[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dz]) => { let d = 0; while (d < 8) { const b = bot.blockAt(pos().offset(dx, -1 - d, dz)); if (b && b.boundingBox === 'block') break; d++ } return d })
+              const feetBlk0 = bot.blockAt(pos().floored()); const headBlk0 = bot.blockAt(pos().floored().offset(0, 1, 0))
+              const shelterDec = nightShelterDecision({ pads, drops: dropsPre, inWater: !!(feetBlk0 && feetBlk0.name === 'water'),
+                headInWater: !!(headBlk0 && headBlk0.name === 'water'),
+                hostileDist: nearestHostile(16) ? nearestHostile(16).position.distanceTo(pos()) : null })
+              if (shelterDec.act === 'move_shore' && gen === generation) {
+                log('[night-hide] ' + shelterDec.reason)
+                // 扫20格内最近干地: 实心顶+上方空气且脚层不是水, 游过去再垫高
+                let shore = null
+                const fp = pos().floored()
+                for (let dx = -24; dx <= 24; dx++) for (let dz = -24; dz <= 24; dz++) {
+                  const d2 = dx * dx + dz * dz; if (d2 > 576 || (shore && d2 >= shore.d2)) continue
+                  for (let dy = 6; dy >= -4; dy--) {
+                    const top = bot.blockAt(fp.offset(dx, dy, dz)); const above = bot.blockAt(fp.offset(dx, dy + 1, dz))
+                    if (top && top.boundingBox === 'block' && !/water|lava|magma/.test(top.name) &&
+                        above && (above.name === 'air' || above.name === 'cave_air')) { shore = { x: fp.x + dx, z: fp.z + dz, d2 }; break }
+                  }
+                }
+                const sr = await moveToShore(gen).catch(e => ({ ok: false, detail: e.message }))
+                log('[night-hide] 上岸结果: ' + sr.detail + (sr.ok ? ' 脚下干才垫高' : ' 未到干地不垫高不挖洞'))
+              }
+              if (shelterDec.act === 'collect_pads' && gen === generation) {
+                log('[night-hide] ' + shelterDec.reason)
+                // 必须带purpose:'pillar'过collect无目的挖土门禁; 先挖地表grass_block(掉dirt),
+                // 埋在草下的dirt寻路/视线常被挡, 不够再补挖dirt, 不夜里四方向乱搜耗血
+                try { await impl.collect({ block: 'grass_block', count: shelterDec.need + 2, purpose: 'pillar' }, gen) } catch {}
+                const padsMid = bot.inventory.items()
+                  .filter(i => /^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(i.name) || /(_planks|_log|_wood)$/.test(i.name))
+                  .reduce((x, i) => x + i.count, 0)
+                if (padsMid < 3 && gen === generation) {
+                  try { await impl.collect({ block: 'dirt', count: 5 - padsMid, purpose: 'pillar' }, gen) } catch {}
+                }
+              }
+              const padsNow = bot.inventory.items()
+                .filter(i => /^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(i.name) || /(_planks|_log|_wood)$/.test(i.name))
+                .reduce((x, i) => x + i.count, 0)
+              const dropsNow = [[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dz]) => { let d = 0; while (d < 8) { const b = bot.blockAt(pos().offset(dx, -1 - d, dz)); if (b && b.boundingBox === 'block') break; d++ } return d })
+              const belowSolid = pillarTopDecision(dropsNow).pillar
+              const headAboveBlk = bot.blockAt(pos().floored().offset(0, 2, 0))
+              const sealedAbove = [2,3,4].some(dy => { const b = bot.blockAt(pos().floored().offset(0, dy, 0)); return !!(b && b.boundingBox === 'block') })
+              const shelteredDec = hideShelteredDecision({ belowSolid, sealedAbove,
+                headAboveSolid: !!(headAboveBlk && headAboveBlk.boundingBox === 'block'),
+                markAgeMs: lastShelter.at ? Date.now() - lastShelter.at : null,
+                markDist: lastShelter.at ? Math.hypot((lastShelter.x || 0) - pos().x, (lastShelter.z || 0) - pos().z) : null })
+              if (shelteredDec.sheltered) { sheltered = true; log('[night-hide] ' + shelteredDec.reason) }
+              const wetHide = (() => { const f = bot.blockAt(pos().floored()); const b = bot.blockAt(pos().floored().offset(0,-1,0)); return inWaterDecision(f && f.name, null, b && b.name) })()
+              if (wetHide) log('[night-hide] 仍在水里不垫高不挖洞, 等上岸/天亮重决策')
+              if (padsNow >= 3 && !sheltered && !wetHide && !nearestHostile(6)) { // 已庇护(柱顶/封顶洞)不重复垫; 掉下柱出洞标记再新也重新垫, 不被旧标记挡10分钟露天等
                 const pr = await impl.pillar({ height: 3 }, gen)
                 sheltered = !!pr.ok
+                globalThis.__bbPillarFail = sheltered ? 0 : (globalThis.__bbPillarFail || 0) + 1
+                if (!sheltered && gen === generation && !nearestHostile(6)) {
+                  // 垫高失败1次立刻紧急挖洞(带emergency过无肉门禁), 不地面露天等60秒(02:25死亡116)
+                  const br = await impl.burrow({ emergency: true }, gen).catch(e => ({ ok:false, detail:e.message }))
+                  sheltered = !!br.ok; log('[night-hide] 垫高失败立刻挖洞庇护: ' + br.detail)
+                  if (sheltered) globalThis.__bbPillarFail = 0
+                }
                 if (sheltered) globalThis.__bbNightShelter = { x: Math.round(pos().x), z: Math.round(pos().z), at: Date.now() }
                 log('[night-hide] 夜里没床垫高躲藏: ' + pr.detail)
               }
+              // 营地内轻活: 垫高/营地内血饥饿够就整理+烤生肉, 不整夜不动挂机
+              const campNow = campPlaceOf(loadMemory())
+              const lightDec = nightShelterDecision({ pads: padsNow, sheltered: sheltered || !!(campNow && Math.hypot(campNow.x - pos().x, campNow.z - pos().z) <= 32),
+                hp: bot.health, food: bot.food, burrowSheltered: sheltered && sealedAbove, campDist: campNow ? Math.hypot(campNow.x - pos().x, campNow.z - pos().z) : null,
+                hostileDist: nearestHostile(16) ? nearestHostile(16).position.distanceTo(pos()) : null })
+              if (lightDec.act === 'light_work' && gen === generation) {
+                log('[night-hide] ' + lightDec.reason)
+                try { await impl.organize({}, gen) } catch {}
+                const rawMeat = bot.inventory.items().find(i => /^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/.test(i.name))
+                if (rawMeat && gen === generation) { try { await impl.smelt({ item: rawMeat.name, count: rawMeat.count }, gen) } catch {} }
+              }
               const tNight = Date.now()
+              let starveBreak = false
               while (gen === generation && bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000 &&
                      Date.now() - tNight < 60000) {
+                // 等待中饥饿掉到<=2且离天亮还远: 立刻结束hide交develop紧急夜猎,
+                // 不在庇护里等到饥饿0掉血(2026-12-21 12:08真机)
+                if (bot.food <= 2 && bot.time.timeOfDay < 21500 &&
+                    !bot.inventory.items().some(i => FOODS.includes(i.name))) { starveBreak = true; break }
                 const h = nearestHostile(10)
-                if (h && h.position.distanceTo(pos()) < (sheltered ? 4 : 8)) { r = await impl.flee({}, gen); break }
+                if (h && h.position.distanceTo(pos()) < (sheltered ? 4 : 12)) { r = await impl.flee({}, gen); break } // 未庇护怪进12格就逃, 不等贴脸8格才跑卡水边
                 if (bot.food < 18 && bot.inventory.items().some(i => FOODS.includes(i.name))) await impl.eat({}, gen)
                 await sleep(2000)
               }
@@ -6309,8 +9105,10 @@ function attach (bot, opts = {}) {
                 const dr = await impl.descend({}, gen).catch(e => ({ ok: false, detail: e.message }))
                 log('[night-hide] 天亮受控下降: ' + dr.detail)
               }
-              if (!r.detail) r = { ok: bot.health > 6,
-                detail: `夜里没床${sheltered ? '垫高3格' : '就地'}躲藏${dawn ? '到天亮' : '60秒分段等待'} 血${Math.round(bot.health)} 饥饿${bot.food} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` }
+              if (!r.detail) r = { ok: !starveBreak && sheltered && bot.health > 6, // 未垫高未挖洞露天等不报hide成功, 交develop重决策
+                detail: starveBreak ? `夜里饥饿${bot.food}<=2离天亮还远, 结束hide交紧急夜猎不饿死在庇护里 血${Math.round(bot.health)}`
+                  : `夜里${sheltered ? '已庇护(柱顶/封顶洞)' : '就地'}躲藏${dawn ? '到天亮' : '60秒分段等待'} 血${Math.round(bot.health)} 饥饿${bot.food} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` }
+              }
             } else if (bot.food < 18 && !bot.inventory.items().some(i => FOODS.includes(i.name))) {
               // 饥饿<18且没吃的回不了血(2026-12-18真机hide两轮252秒砍47原木血卡3):
               // 不做砍树轻活空转, 短等后交回develop重决策合石件/近猎补食物
@@ -6348,7 +9146,10 @@ function attach (bot, opts = {}) {
               if (r.ok) break
               log(`[develop] 砍 ${lt} 失败(${r.detail}), 换下一种树目标, 不乱逛`)
             }
-            if (!r.ok) r = await impl.wander({ purpose: '找树砍原木' }, gen)
+            if (!r.ok) { const w = await impl.wander({ purpose: '找树砍原木' }, gen)
+              // wander到达不算砍树成功(07:10真机ok=true到达距目标2.6格却原木零到账,
+              // develop立刻重派collect_log翻崖耗粮): 零到账如实报失败进熔断, 白天改hunt
+              r = { ok: false, detail: `砍树零到账: 附近树砍不到, 换地方搜索${w.ok ? '已到达' : '也失败'}仍无原木到账` } }
           } else if (plan.action === 'collect_stone') r = await impl.collect({ block: 'stone', count: plan.count || 24 }, gen)
           else if (plan.action === 'craft') {
             r = await impl.craft({ item: plan.item, count: plan.count || 1 }, gen)
@@ -6367,13 +9168,16 @@ function attach (bot, opts = {}) {
           else if (plan.action === 'smelt') r = await impl.smelt({ item: plan.item }, gen)
           else if (plan.action === 'collect_furnace') r = await impl.collect_furnace({}, gen)
           else if (plan.action === 'retrieve_food') {
-            const knownFood = ['bread','cooked_beef','cooked_porkchop','cooked_mutton','cooked_chicken','baked_potato']
-              .filter(fn => findChestsForItem(loadMemory(), fn).length)
-            r = { ok: false, detail: '食物箱记忆里没找到熟食' }
-            for (const fn of knownFood) { const rr = await impl.retrieve({ item: fn, count: 18 }, gen); if (rr.ok) { r = rr; break } r = rr }
+            // 按最近箱取, 床边64/顺路32统一口径(Q6), 与develop门禁同口径
+            const knownFood = retrieveFoodOrder(loadMemory(), pos()).filter(retrieveFoodReachable)
+            r = { ok: false, detail: '可达范围(床边箱64/顺路箱32)内没找到熟食, 旧远箱不专门跑先回床边' }
+            for (const f of knownFood) { const rr = await impl.retrieve({ item: f.item, count: 2, anyCookedFood: true, maxDist: f.camp ? BEDSIDE_CHEST_RADIUS : 32, campOnly: f.camp }, gen); if (rr.ok) { r = rr; break } r = rr }
           }
           else if (plan.action === 'retrieve_material') {
-            r = await impl.retrieve({ item: plan.item, count: plan.count || 16 }, gen)
+            // 取的是熟食就不锁品种: 计划锁cooked_mutton、箱里只有熟牛肉也取牛肉
+            r = await impl.retrieve({ item: plan.item, count: plan.count || 16,
+              anyCookedFood: /^(cooked_|bread$|baked_potato$)/.test(plan.item || ''),
+              maxDist: /^(cooked_|bread$|baked_potato$)/.test(plan.item || '') ? 128 : undefined }, gen)
           }
           else if (plan.action === 'store_surplus') {
             r = await impl.store({ allMaterials: true }, gen)
@@ -6381,30 +9185,54 @@ function attach (bot, opts = {}) {
           else if (plan.action === 'store_food') {
             const cookedItems = aggregateItems(bot.inventory.items()).filter(i => COOKED_RE.test(i.name))
               .sort((x, y) => y.count - x.count)
-            const excess = cookedItems.reduce((sum, i) => sum + i.count, 0) - 16
-            r = cookedItems.length && excess > 0
-              ? await impl.store({ item: cookedItems[0].name, count: Math.min(excess, cookedItems[0].count) }, gen)
-              : { ok: false, detail: '熟食没有超出随身16的余量可存' }
+            let excess = cookedItems.reduce((sum, i) => sum + i.count, 0) - 2 // 留2常备
+            r = { ok: false, detail: '熟食<4不触发存箱' }
+            for (const ci of cookedItems) {
+              if (excess <= 0) break
+              const n = Math.min(excess, ci.count)
+              const rr = await impl.store({ item: ci.name, count: n }, gen)
+              r = rr; excess -= n
+              if (!rr.ok) break
+            }
           }
+          else if (plan.action === 'place_bed') r = await impl.place_bed({ relocate: !!plan.relocate }, gen)
+          else if (plan.action === 'organize') r = await impl.organize({}, gen) // 去重派发真执行, 无分支时秒ok空转(21:42真机)
           else if (plan.action === 'mine_diamond') {
             r = await impl.mine({ ore: 'deepslate_diamond_ore', count: 4 }, gen)
             if (!r.ok) r = await impl.mine({ ore: 'diamond_ore', count: 4 }, gen)
           }
-        } catch (e) { r = { ok: false, detail: e.message } }
+        } catch (e) { logCoreCatch(plan.action, e); r = { ok: false, detail: e.message } } // Q5六核心路径计数节流
         if (r.ok) okSteps++; else failSteps++
-        if (plan.action === 'retrieve_material') retrieveFail = r.ok ? null : { item: plan.item, at: Date.now() }
+        if (plan.action === 'retrieve_material') { retrieveFail = retrieveFailRecord(retrieveFail, plan.item, r.ok); globalThis.__bbRetrieveFail = retrieveFail }
+        if (plan.action === 'sleep' && !r.ok) { globalThis.__bbSleepFailUntil = Date.now() + 300000
+          log('[develop] sleep失败冷却5分钟改躲藏, 不反复派sleep走不到空转送死') }
         if (plan.action === 'store_surplus' && !r.ok) storeSurplusFailAt = Date.now()
         log(`[develop] ${plan.action} 结果 ok=${r.ok} ${r.detail}`)
+        { const curr = { key: zeroProgressKey(plan), ok: r.ok, detail: r.detail,
+            invTotal: Object.values(invMap()).reduce((x, v) => x + v, 0), hp: Math.round(bot.health), food: bot.food, x: pos().x, z: pos().z }
+          // 位置/背包与步前比: 动了/到账了不算零进展
+          const movedOrGained = zeroProgressGain(plan, snapBefore.inv || {}, invMap(), { chasing: plan.action === 'hunt' && !!stPreyChase, dist: Math.hypot(pos().x - snapBefore.x, pos().z - snapBefore.z) }) // 只认目标物到账: 挖土/丢垃圾/补墙吃圆石不算进展(2026-12-20 collect_stone连败被清熔断)
+          // 收集/合成类只认目标物到账: 报ok但零到账(wander到达冒充砍树)照样计零进展熔断;
+          // 躲藏/逃跑/睡觉等无到账口径的动作不传gain, 沿旧判定不误熔断
+          const gainTracked = ['collect_log', 'collect_stone', 'hunt', 'smelt', 'craft'].includes(plan.action) || /^mine/.test(plan.action)
+          if (gainTracked) curr.gain = movedOrGained
+          const zd = zeroProgressDecision(zeroPrev, curr)
+          zeroCircuit = zd.circuitOpen
+          zeroPrev = { ...curr, streak: zd.streak }; globalThis.__bbZeroPrev = zeroPrev
+          if (!r.ok || curr.gain === false) log(`[zero-progress] ${zd.reason}`)
+          if (zeroCircuit) { globalThis.__bbZeroCooldown = { key: curr.key, until: Date.now() + 300000 }; zeroPrev = null; globalThis.__bbZeroPrev = null } }
         if (plan.action === 'camp') {
-          if (r.ok) globalThis.__bbCampFailUntil = 0
+          if (r.ok) { globalThis.__bbCampFailUntil = 0 } // 2026-12-21 10:30真机: 回营成功清hunt零收获使零收获2轮换区永不触发, 回营不是食物证据只清营地冷却, 零收获只认猎到/采到/烤到
           else if (/卡住|脱困|算不出路|失败/.test(r.detail || '')) {
             globalThis.__bbCampFailUntil = Date.now() + 600000
             log('[develop] 回营地寻路走不通, 营地闭环冷却10分钟, 先就地合成挖石发育不空转')
           }
         }
         if (plan.action === 'hunt') {
-          if (r.ok) huntZeroStreak = 0
-          else if (/打猎0只|熟食0\//.test(r.detail || '') && !/残血撤退|被新技能打断|被打断/.test(r.detail || '')) { huntZeroStreak++ // 被flee打断不算零收获证据
+          const hz = huntZeroIncrementDecision(r.detail || '')
+          if (r.ok || hz.clear) { if (hz.clear) log('[develop] ' + hz.reason + ', hunt零收获计数清零'); huntZeroStreak = 0; setHuntZeroStreak(0) }
+          else if (/远程怪撤退|进猎区前扫到远程怪/.test(r.detail || '')) huntZeroStreak = Math.max(huntZeroStreak, huntZeroStreakNow()) // 远程怪撤退已在recordRangedDanger记持久计数, 本地只同步不重复记
+          else if (hz.increment) { huntZeroStreak = Math.max(huntZeroStreak, huntZeroStreakNow()); if (huntZeroStreak === huntZeroStreakNow() && !/打猎0只/.test(r.detail || '')) huntZeroStreak++; setHuntZeroStreak(huntZeroStreak) // 单一计数源: hunt末尾已记的不重复记, hunt未记的早退由develop补记落持久
             const coreNow = bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_pickaxe$/.test(i.name)) &&
               bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_sword$/.test(i.name))
             log(`[develop] hunt零收获第${huntZeroStreak}轮, ${coreNow ? '石核心件齐, 下一步步行扩圈/换食物来源' : '没石核心件下一步先挖石合成再猎'}, 不空猎耗粮`) }
@@ -6420,14 +9248,29 @@ function attach (bot, opts = {}) {
           log(`[develop] ${key} 连续失败${failStreak}次, 退避${wait / 1000}秒再决策, 不空转`)
           await sleep(wait)
           // 同一收集连败2次=这地方没目标, 换地方再找, 不原地重试死循环(树冠找石教训)
-          if (failStreak >= 2 && ['collect_stone', 'collect_log', 'collect'].includes(plan.action) && gen === generation) {
-            if (plan.action === 'collect_stone') {
-              // collect内部已换矿洞/楼梯下探, 再wander只耗饥饿; 回主线重新决策(找食/回营地优先)
-              log(`[develop] collect_stone连败${failStreak}次且已换方法仍失败, 不wander耗粮, 回主线决策保命/找食`)
-            } else {
-              log(`[develop] ${key} 连败${failStreak}次, 换地方搜索, 不原地死循环`)
-              await impl.wander({ purpose: '换地方找目标' }, gen)
-            }
+          const fb = zeroCircuit ? (skillFallbackDecision(plan.action, 3, r.detail) || { action: 'wander', reason: '零进展熔断无专用阶梯, 换地方交develop重决策' }) : null
+          if (fb && gen === generation) {
+            log(`[develop] ${plan.action}连败${failStreak}次, 失败阶梯换法->${fb.action}: ${fb.reason}`)
+            if (plan.action === 'camp') globalThis.__bbCampFailUntil = Date.now() + 600000
+            if (plan.action === 'collect_stone') { huntZeroStreak = 0; setHuntZeroStreak(0) }
+            try { // 阶梯动作映射真实impl: collect_log/collect_stone走collect, hide靠营地冷却后主线决策垫高
+              if (fb.action === 'hunt') await impl.hunt({ count: 3, force: true, fromDevelop: true }, gen)
+              else if (fb.action === 'collect_stone') await impl.collect({ block: 'stone', count: 4 }, gen)
+              else if (fb.action === 'collect_log') {
+                const nearLog = bot.findBlocks({ matching: b => b && /(_log|_wood)$/.test(b.name), maxDistance: 48, count: 4 })
+                  .sort((a, b) => a.distanceTo(pos()) - b.distanceTo(pos()))[0]
+                const lt = nearLog && bot.blockAt(nearLog) && bot.blockAt(nearLog).name
+                if (lt) await impl.collect({ block: lt, count: 2 }, gen)
+                else await impl.wander({ purpose: '找树砍原木当燃料/补木板' }, gen)
+              }
+              else if (fb.action === 'wander') await impl.wander({ purpose: '换地方再试' }, gen)
+              else if (fb.action === 'organize') await impl.organize({}, gen)
+              // hide: 营地已冷却, 下一轮developPlan垫高庇护
+            } catch (e) { log(`[develop] 阶梯兜底${fb.action}异常: ${e.message}`) }
+            failStreak = 0; failKey = ''
+          } else if (zeroCircuit && ['collect_log', 'collect'].includes(plan.action) && gen === generation) {
+            log(`[develop] ${key} 连败${failStreak}次, 换地方搜索, 不原地死循环`)
+            await impl.wander({ purpose: '换地方找目标' }, gen)
             failStreak = 0; failKey = ''
           }
         } else { failKey = ''; failStreak = 0 }
@@ -6671,7 +9514,7 @@ function attach (bot, opts = {}) {
             try { await bot.lookAt(supportPos.offset(0.5 + dx * 0.5, 0.5, 0.5 + dz * 0.5), true) } catch {}
             await bot.placeBlock(ref, dir); await sleep(200)
             const bridgeBlk = bot.blockAt(targetPos)
-            if (bridgeBlk && bridgeBlk.name !== 'air') placed++
+            if (bridgeBlk && bridgeBlk.name !== 'air') { placed++; recordScaffold(targetPos, bridgeBlk.name, 'bridge') }
             else throw new Error('放后实查仍是空气')
           } catch (e) {
             bot.clearControlStates()
@@ -6700,7 +9543,7 @@ function attach (bot, opts = {}) {
     },
     async pillar (a, gen) {
       // 垫脚上高: 看脚下, 跳起瞬间在脚下放方块, 逐格升高
-      const height = Math.min(Math.max(a.height || 3, 1), 16)
+      const height = Math.min(Math.max(a.height || 3, 1), 32) // 高树整树垫高可达20+, 16封顶砍不到树顶
       const startY = Math.floor(pos().y)
       let placed = 0
       for (let i = 0; i < height && gen === generation; i++) {
@@ -6713,18 +9556,38 @@ function attach (bot, opts = {}) {
         const supportPos = pos().floored().offset(0, -1, 0)
         const ref = bot.blockAt(supportPos)
         if (!ref || ref.name === 'air') return { ok: false, detail: '脚下没支撑, 不能垫脚' }
-        try {
-          await bot.equip(blockItem, 'hand')
-          try { await bot.lookAt(supportPos.offset(0.5, 1, 0.5), true) } catch {}
-          bot.setControlState('jump', true)
-          await sleep(280)
-          await bot.placeBlock(ref, new Vec3(0, 1, 0))
-          bot.setControlState('jump', false)
-          placed++
-          await sleep(450)
-        } catch (e) {
+        // 10:41真机: 跳起固定280ms就放块, 经ViaProxy服务器端位置还没升起,
+        // 方块与身体相交被拒(Server refused...still air)且整段放弃。
+        // 改: 先站方块中心, 等身体升过脚下格(y>=脚层+0.55)再放, 被拒重试3次实查。
+        let lastErr = null
+        for (let attempt = 0; attempt < 5 && gen === generation; attempt++) {
+          try {
+            const cx = supportPos.x + 0.5, cz = supportPos.z + 0.5
+            if (Math.hypot(pos().x - cx, pos().z - cz) > 0.25) {
+              try { await gotoNearXZ(cx, cz, 0, gen, 4000) } catch {}
+            }
+            await bot.equip(blockItem, 'hand')
+            try { await bot.lookAt(supportPos.offset(0.5, 1, 0.5), true) } catch {}
+            const feetY = Math.floor(pos().y)
+            bot.setControlState('jump', true)
+            const tJump = Date.now()
+            const pd = pillarPlaceDecision({ attempt }); while (gen === generation && Date.now() - tJump < 700 && pos().y < feetY + pd.threshold) await sleep(30)
+            await bot.placeBlock(ref, new Vec3(0, 1, 0))
+            bot.setControlState('jump', false)
+            await sleep(350)
+            const placedBlock = bot.blockAt(supportPos.offset(0, 1, 0))
+            if (!placedBlock || placedBlock.name === 'air') throw new Error('放后实查仍是空气')
+            placed++; recordScaffold(supportPos.offset(0, 1, 0), placedBlock.name, 'pillar'); lastErr = null
+            break
+          } catch (e) {
+            lastErr = e
+            bot.clearControlStates()
+            await sleep(400)
+          }
+        }
+        if (lastErr) {
           bot.clearControlStates()
-          return { ok: false, verdict: placed > 0 ? 'partial' : 'fail', placed, column: pos().floored(), detail: `垫脚第${i + 1}格失败: ${e.message}, 已放${placed}/${height}格 y ${startY}->${Math.floor(pos().y)}` }
+          return { ok: false, verdict: placed > 0 ? 'partial' : 'fail', placed, column: pos().floored(), detail: `垫脚第${i + 1}格重试5次失败: ${lastErr.message}, 已放${placed}/${height}格 y ${startY}->${Math.floor(pos().y)}` }
         }
       }
       bot.clearControlStates()
@@ -6733,7 +9596,86 @@ function attach (bot, opts = {}) {
       return { ok: pillarV.ok, verdict: pillarV.verdict, placed, column: pos().floored(),
         detail: `垫脚实升${pillarGain}/${height}格(放块${placed}) y ${startY}->${Math.floor(pos().y)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}${pillarV.ok ? '' : ' 未升满不报垫脚完成'}` }
     },
-    async descend (a, gen) {
+    async burrow (a, gen) {
+      // 地下发育点(业主): 楼梯下挖3层封顶, 放工作台熔炉烧肉/木炭/铁, 挖煤铁石凑盾, 记位置复用
+      const start = pos().floored(); const startY = start.y
+      const below = bot.blockAt(start.offset(0,-1,0))
+      const adjWater = [[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dz]) => { const b = bot.blockAt(start.offset(dx,-1,dz)); const f = bot.blockAt(start.offset(dx,0,dz)); return (b && b.name === 'water') || (f && f.name === 'water') }).length
+      const shoreDec = shoreShelterDecision({ inWater: !!(bot.blockAt(start) && bot.blockAt(start).name === 'water'), belowWater: !!(below && below.name === 'water'), adjacentWater: adjWater })
+      if (shoreDec.act !== 'shelter') return { ok: false, detail: shoreDec.reason }
+      const rawCount = bot.inventory.items().filter(i=>/^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/.test(i.name)).reduce((x,i)=>x+i.count,0)
+      const gate = burrowGateDecision({ food: bot.food, raw: rawCount, cooked: cookedFoodCount(invMap()), emergencyShelter: !!(a && a.emergency) })
+      if (!gate.ok) return { ok: false, detail: gate.reason }
+      const dec = burrowShelterDecision({ groundName: below && below.name, preferBurrow: true,
+        hostileDist: nearestHostile(16) ? nearestHostile(16).position.distanceTo(pos()) : null })
+      if (dec.act !== 'burrow') return { ok: false, detail: dec.reason }
+      const dirs = [[1,0],[0,1],[-1,0],[0,-1]]
+      let dir = null
+      for (const d of dirs) {
+        let safe = true
+        for (let i=1;i<=3;i++) for (const dy of [-i,-i+1,-i+2]) {
+          const b = bot.blockAt(start.offset(d[0]*i, dy, d[1]*i))
+          if (b && /water|lava|sand|gravel|bedrock|obsidian|pale_moss/.test(b.name)) safe = false
+          if (b && b.boundingBox === 'block' && MAN_MADE_BLOCK_RE.test(b.name)) safe = false // 玩家建筑区不挖洞, 换方向/换地面(23:25 pale_moss保护区连败)
+        }
+        if (safe) { dir = d; break }
+      }
+      if (!dir) return { ok: false, detail: '四周下挖有水岩浆沙砾或人造方块, 不挖洞换地面远离建筑区' }
+      const notes = []
+      { // 天然洞穴预检: 下挖方向大面积洞穴空气就封口不下
+        let caveAir=0, airVol=0
+        for (let i=1;i<=4;i++) for (let dy=-3;dy<=1;dy++) { const b=bot.blockAt(start.offset(dir[0]*i,dy,dir[1]*i)); if(b&&b.name==='cave_air')caveAir++; if(b&&/^(air|cave_air)$/.test(b.name))airVol++ }
+        const cd=naturalCaveDecision({caveAirCount:caveAir, airVolume:airVol})
+        if (cd.act==='seal_return' && caveAir>=6) return { ok:false, detail: cd.reason }
+      }
+      // 楼梯下挖3层: 每步挖前方脚/头层, 走下台阶
+      for (let step=0; step<3 && gen===generation; step++) {
+        const p = pos().floored(); const front = p.offset(dir[0],0,dir[1])
+        for (const bp of [front.offset(0,1,0), front, front.offset(0,-1,0)]) {
+          const blk = bot.blockAt(bp)
+          if (blk && blk.boundingBox==='block' && !/water|lava|sand|gravel|bedrock/.test(blk.name)) {
+            await equipBestTool(blk); try { await digTimeout(blk,'burrow') } catch(e){ notes.push('挖洞拦截:'+e.message) }
+          }
+        }
+        await gotoNear(front.x, front.y-1, front.z, 0, gen, 8000).catch(()=>{})
+        await sleep(300)
+      }
+      const depth = startY - Math.floor(pos().y)
+      if (depth < 2) return { ok: false, verdict:'partial', detail:`挖洞只下${depth}层未封顶, 不报庇护成功 ${notes.join(';')}` }
+      // 封顶: 入口最高一层填上(原地面脚层), 留火把
+      const seal = start.offset(dir[0],0,dir[1])
+      const sealMat = bot.inventory.items().find(i=>/^(dirt|cobblestone|stone|.*_planks)$/.test(i.name))
+      let sealed=false
+      if (sealMat) { const r=await placeBlockAt(seal, sealMat.name).catch(e=>({ok:false,detail:e.message})); sealed=!!r.ok; notes.push('封顶:'+r.detail) }
+      if (invCount('torch')) { const spot=pos().floored().offset(-dir[0],0,-dir[1]); await placeBlockAt(spot,'torch').catch(()=>{}) }
+      // 记地洞位置本机复用(坐标只存本机记忆)
+      try { const mem=loadMemory(); mem.burrows=(mem.burrows||[]).filter(b=>Math.hypot(b.x-start.x,b.z-start.z)>8);
+        mem.burrows=mem.burrows.filter(b=>Date.now()-(b.at||0)<86400000); mem.burrows.push({x:start.x,y:start.y,z:start.z,dir,at:Date.now(),temporary:true,expiresAt:Date.now()+86400000}); mem.burrows=mem.burrows.slice(-4); saveMemory(mem) } catch {} // 临时点1天过期, 不是家/营地不存贵重
+      // 地下发育: 挖露头煤/铁/石
+      for (const ore of ['coal_ore','deepslate_coal_ore','iron_ore','deepslate_iron_ore','stone']) {
+        if (gen!==generation) break
+        const found = bot.findBlocks({matching:b=>b&&b.name===ore,maxDistance:8,count:4})
+        for (const q of found.slice(0,4)) { const blk=bot.blockAt(q); if(blk){ await equipBestTool(blk); try{await digTimeout(blk,'burrow'); notes.push('地下挖'+ore)}catch(e){ notes.push('地下挖拦截'+ore+':'+e.message) } } }
+      }
+      await pickupNearbyDrops(gen).catch(()=>{})
+      // 烧制: 生肉/原木木炭/raw_iron, 熔炉复用smelt
+      const rawMeat = bot.inventory.items().find(i=>/^(beef|porkchop|chicken|mutton|rabbit|cod|salmon)$/.test(i.name))
+      if (rawMeat) { const r=await impl.smelt({item:rawMeat.name,count:rawMeat.count},gen).catch(e=>({detail:e.message})); notes.push('地洞烤肉:'+r.detail) }
+      if (invCount('raw_iron')) { const r=await impl.smelt({item:'raw_iron',count:invCount('raw_iron')},gen).catch(e=>({detail:e.message})); notes.push('地洞冶铁:'+r.detail) }
+      // 凑盾: 铁锭>=1木板>=6合盾
+      { const planks = bot.inventory.items().filter(i=>/_planks$/.test(i.name)).reduce((x,i)=>x+i.count,0)
+        const sd = burrowShieldDecision({ cooked: cookedFoodCount(invMap()), ironIngot: invCount('iron_ingot'), hasShield: invCount('shield')>0, planks })
+        notes.push('地洞盾判定:'+sd.reason)
+        if (sd.craft) { const r=await impl.craft({item:'shield',count:1},gen).catch(e=>({detail:e.message})); notes.push('地洞合盾:'+r.detail) } }
+      // 临时发育完带走熔炉/工作台成品, 不留家当
+      try { const cf=await impl.collect_furnace({},gen); if(cf&&cf.detail) notes.push('带走熔炉:'+cf.detail) } catch {}
+      const tableBlk=bot.findBlock({matching:b=>b&&b.name==='crafting_table',maxDistance:6})
+      if(tableBlk){ try{await equipBestTool(tableBlk); await digTimeout(tableBlk,'repair'); await pickupNearbyDrops(gen); notes.push('带走工作台')}catch{} }
+      const brd = burrowResultDecision({ emergency: !!(a && a.emergency), sealed, depth })
+      return { ok: brd.ok, sealed, depth, detail:`临时挖洞庇护下${depth}层${sealed?'已封顶':'封顶未成'}${brd.ok?'':'('+brd.reason+')'}地下发育带走成品回营地 ${notes.join('; ')} 血${Math.round(bot.health)}饥饿${bot.food}` }
+    },
+    async descend (a, gen) { descendActive = true; try { return await impl.descendInner(a, gen) } finally { descendActive = false } },
+    async descendInner (a, gen) {
       // 受控下降: 会摔伤优先落地水, 没水桶挖柱/搭台阶缓降或绕路, 绝不硬跳(用户2026-12-17)
       const hp0 = bot.health
       const feet0 = pos().floored()
@@ -6777,7 +9719,7 @@ function attach (bot, opts = {}) {
         ? evaluated[0] : evaluated[0]
       const { dx, dz, scan, decision } = pick
       const groundFeetY = scan.heightDiff == null ? null : feet0.y - scan.heightDiff // 地面脚层, 防台阶旁误判已到地面
-      log(`[descend] 方向${dx},${dz} 下落${scan.heightDiff}格 落点${scan.landing} 决策=${decision.action}: ${decision.reason}`)
+      log(`[descend] 方向${dx},${dz} 下落${scan.heightDiff}格 落点${scan.landing} 脚下${(bot.blockAt(feet0.offset(0,-1,0))||{}).name} 可挖柱=${canDigDownColumn()} 垫块=${scaffoldCount()} 决策=${decision.action}: ${decision.reason}`)
       const waitLand = async (ms = 12000) => {
         const t0 = Date.now(); let airborne = false
         while (Date.now() - t0 < ms && gen === generation) {
@@ -6788,19 +9730,22 @@ function attach (bot, opts = {}) {
         return bot.entity.onGround
       }
       const walkOff = async () => {
+        const startXZ = pos().clone()
         for (let t = 0; t < 3 && gen === generation; t++) {
           bot.clearControlStates()
-          try { await bot.lookAt(pos().offset(dx * 4, 1.62, dz * 4), true) } catch {}
+          try { await bot.lookAt(pos().offset(dx * 4, 0, dz * 4), true) } catch {}
+          bot.setControlState('sneak', false); bot.setControlState('sprint', false)
           await sleep(150)
           bot.setControlState('forward', true)
           const t0 = Date.now()
-          while (Date.now() - t0 < 2000 && gen === generation && bot.entity.onGround) await sleep(80)
+          while (Date.now() - t0 < 2000 && gen === generation && bot.entity.onGround &&
+            Math.hypot(pos().x - startXZ.x, pos().z - startXZ.z) < 0.9) await sleep(80)
           bot.clearControlStates()
-          if (!bot.entity.onGround) return true
+          if (!bot.entity.onGround || Math.hypot(pos().x - startXZ.x, pos().z - startXZ.z) >= 0.9) return true
           log(`[descend] 走出边缘第${t + 1}次没动, 重试`)
           await sleep(400)
         }
-        return !bot.entity.onGround
+        return !bot.entity.onGround || Math.hypot(pos().x - startXZ.x, pos().z - startXZ.z) >= 0.9
       }
       if (decision.action === 'direct' && a.y != null && pos().y - a.y > (scan.heightDiff || 0) + 1) {
         log(`[descend] 相邻落点只降${scan.heightDiff}格, 离目标层y=${a.y}还远, 不冒充下降完成, 寻路绕行`)
@@ -6808,8 +9753,20 @@ function attach (bot, opts = {}) {
         return { ok: go.ok && bot.health >= hp0, detail: `绕路下降${go.ok ? '到达' : '未到达'}: ${go.detail || ''} 血${Math.round(hp0)}->${Math.round(bot.health)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` }
       }
       if (decision.action === 'direct') {
-        await walkOff(); await waitLand()
-        return { ok: bot.health >= hp0, detail: `直接下${scan.heightDiff}格无摔伤, 血${Math.round(hp0)}->${Math.round(bot.health)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` }
+        let moved = await walkOff(); await waitLand()
+        if (!moved && canDigDownColumn()) {
+          log('[descend] 走出边缘没动, 改挖自己脚下柱缓降不空转')
+          let dug = 0
+          while (gen === generation && dug < 6 && canDigDownColumn()) {
+            const feet = pos().floored(); const under = bot.blockAt(feet.offset(0, -1, 0))
+            try { await equipBestTool(under); await digTimeout(under, 8000, 'repair') } catch { break }
+            dug++; await sleep(400)
+            if (pos().y < feet0.y) { moved = true; break }
+          }
+          await waitLand(4000)
+        }
+        const progressed = moved && (Math.hypot(pos().x - feet0.x - 0.5, pos().z - feet0.z - 0.5) >= 0.9 || pos().y < feet0.y)
+        return { ok: progressed && bot.health >= hp0, detail: progressed ? `直接下${scan.heightDiff}格无摔伤, 血${Math.round(hp0)}->${Math.round(bot.health)} 位置${Math.round(pos().x)},${Math.round(pos().y)},${Math.round(pos().z)}` : `下降没移动不冒充成功(落点${scan.landing}下落${scan.heightDiff}格), 交develop失败阶梯换法 血${Math.round(bot.health)}` }
       }
       if (decision.action === 'waterdrop') {
         // 跳前确认: 水桶装到手(快捷栏), 落点两列非危险, 才走出去; 反射负责下落中放水
@@ -6991,24 +9948,40 @@ function attach (bot, opts = {}) {
       let detail = `背包整理实查(移动${r.moves}次 合并${r.mergedOk ? '完' : '未完'} 错位${r.misplaced}格): ${r.summary.text}`
       let autoStoreOk = true
       // 背包满(空位<=1)自动把材料存进箱子腾地方, 工具/食物/火把留随身
-      if (r.summary.freeSlots <= 1 && a.autoStore !== false && !loadMemory().packedForTravel && gen === generation) {
+      if ((r.summary.freeSlots <= 1 || duplicateToolPlan(bot.inventory.items()).length) && a.autoStore !== false && a.playerCommand && a.explicitChest && !loadMemory().packedForTravel && gen === generation) {
         const plan = depositPlan(bot.inventory.items(), { allMaterials: true })
         if (plan.length) {
-          const s = await impl.store({ allMaterials: true }, gen)
+          const s = await impl.store({ allMaterials: true, playerCommand: true, explicitChest: true }, gen)
           autoStoreOk = s.ok
-          detail += `; 背包满自动存材料: ${s.detail}`
+          detail += `; 自动存多余工具/材料: ${s.detail}`
         }
       }
       const orgOk = r.verified && autoStoreOk
       return { ok: orgOk, verdict: orgOk ? 'success' : 'partial', detail, summary: r.summary }
     },
     async store (a, gen) {
+      { const cd = chestAccessDecision({ action: 'store', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
       // 分类箱只放营地: 没营地/回不了营地/已打包赶路一律不沿途放箱子; 一类一箱固定槽位, 空箱复用收编
       if (loadMemory().packedForTravel && !a.force) {
         return { ok: false, detail: '已打包赶路, 不存箱也不沿途乱放箱子; 到达安家后再存' }
       }
-      const camp0 = campPlaceOf(loadMemory())
-      if (!camp0) return { ok: false, detail: '还没营地/家, 分类箱只放营地, 不四处放箱子不用; 先建营地再存物' }
+      let camp0 = storeAnchorOf(loadMemory())
+      // 床箱同址: 床锚128格内回床边存(收拢), 超128不跨图送死才就地安全箱; 无床旧营地>64就地(19:56教训)
+      const anchorDist0 = camp0 ? Math.hypot(camp0.x - pos().x, camp0.z - pos().z) : 999
+      if (camp0 && a.item && /^(cooked_|bread|baked_potato)/.test(a.item)) {
+        const choice = storeAnchorChoice({ dist: anchorDist0, source: camp0.source,
+          isNight: !!(bot.time && bot.time.timeOfDay > 12500 && bot.time.timeOfDay < 23500), hp: bot.health })
+        log(`[store] 锚点判定: ${choice.reason}`)
+        if (!choice.useAnchor) camp0 = null
+      }
+      if (camp0 && camp0.source === 'campBed') { // 安全箱锚点向床收拢落盘, 不再随位置漂移
+        const m0 = loadMemory()
+        if (!m0.safeChest || Math.hypot(m0.safeChest.x - camp0.x, m0.safeChest.z - camp0.z) > 16) {
+          m0.safeChest = { x: camp0.x, y: camp0.y, z: camp0.z, at: new Date().toISOString() }; saveMemory(m0)
+          log('[store] 存粮锚点向campBed收拢, 床箱同址')
+        }
+      }
+      if (!camp0) { const m0 = loadMemory(); if (!m0.safeChest || Math.hypot(m0.safeChest.x - pos().x, m0.safeChest.z - pos().z) > 64) { m0.safeChest = { x: Math.floor(pos().x), y: Math.floor(pos().y), z: Math.floor(pos().z), at: new Date().toISOString() }; saveMemory(m0); log('[store] 就地一个安全箱全存, 锚点记记忆清单') } camp0 = { name: '安全箱', x: m0.safeChest.x, y: m0.safeChest.y, z: m0.safeChest.z } }
       const baseArgs = a.item ? { item: a.item, count: a.count } : { allMaterials: true }
       const plan0 = depositPlan(bot.inventory.items(), a.category ? { ...baseArgs, category: a.category } : baseArgs)
       if (!plan0.length) {
@@ -7018,7 +9991,7 @@ function attach (bot, opts = {}) {
       }
       const campDist = Math.hypot(camp0.x - pos().x, camp0.z - pos().z)
       if (campDist > 12) {
-        const go = await gotoNear(camp0.x, camp0.y == null ? Math.round(pos().y) : camp0.y, camp0.z, 3, gen, 180000)
+        const go = await gotoNear(camp0.x, camp0.y == null ? Math.round(pos().y) : camp0.y, camp0.z, 3, gen, campDist > 128 ? 420000 : 180000)
         if (!go.ok) return { ok: false, detail: `回营地存箱失败(${go.detail}), 不沿途乱放箱子, 东西先带身上稍后再存` }
       }
       const cats = a.category ? [a.category]
@@ -7027,11 +10000,11 @@ function attach (bot, opts = {}) {
       const results = []; let catsOk = 0; const usedKeys = new Set()
       for (const cat of cats) {
         if (gen !== generation) break
-        const args = { ...baseArgs, category: cat }
+        const args = { ...baseArgs, category: cat } // 锚点已选定(camp0: 床边或本地安全箱), 分类槽位全程同锚
         if (!depositPlan(bot.inventory.items(), args).length) continue
         let chestPos = null
         for (let attempt = 0; attempt < 2 && !chestPos; attempt++) {
-          const decision = chestStoreDecision(loadMemory(), cat)
+          const decision = chestStoreDecision(loadMemory(), cat, camp0)
           if (!decision.ok) { results.push(decision.reason); break }
           log(`[store] ${decision.reason}`)
           if (decision.action === 'reuse') {
@@ -7052,6 +10025,8 @@ function attach (bot, opts = {}) {
             if (!depositPlan(bot.inventory.items(), args).length) break
             const spot = campChestSpot(decision.camp, cat)
             if (!spot) { results.push(`${CHEST_CATEGORIES[cat]}营地固定槽位附近没空位, 不到营地外乱放`); break }
+            if (Math.hypot(spot.x - pos().x, spot.z - pos().z) > 3) await gotoNear(spot.x, spot.y, spot.z, 2, gen, 60000)
+            if (spot.clearName) { const cb = bot.blockAt(spot); if (cb && cb.name === spot.clearName) { await equipBestTool(cb); await digTimeout(cb, 'camp_flatten').catch(e => log('[store] 清箱位失败: ' + e.message)); log(`[store] 清一格${spot.clearName}放床边箱`) } }
             const placed = await placeBlockAt(spot, 'chest')
             if (!placed.ok) { results.push(`${CHEST_CATEGORIES[cat]}营地槽位放不下: ${placed.detail}, 不换地方乱放`); break }
             chestPos = spot
@@ -7067,13 +10042,14 @@ function attach (bot, opts = {}) {
       // 存完顺手回收营地空重复箱(自己放的空箱, 开箱验空才挖), 地上不留一排空箱
       let reclaimed = 0
       if (catsOk > 0 && gen === generation && bot.health >= 10) {
-        try { reclaimed = await reclaimEmptyCampChests(campPlaceOf(loadMemory()), usedKeys, gen) } catch (e) { log('[store] 回收空箱失败: ' + e.message) }
+        try { reclaimed = await reclaimEmptyCampChests(camp0, usedKeys, gen) } catch (e) { log('[store] 回收空箱失败: ' + e.message) }
       }
       const ok = catsOk === cats.length && cats.length > 0
       return { ok, verdict: ok ? 'success' : catsOk > 0 ? 'partial' : 'fail',
         detail: (results.join(' | ') || '没存进去') + ` [分类存好${catsOk}/${cats.length}]` + (reclaimed ? ` 回收营地空箱x${reclaimed}` : '') }
     },
     async inspect_chest (a, gen) {
+      { const cd = chestAccessDecision({ action: 'inspect_chest', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
       // 没标记箱子打开看: 有用基础物拿, 贵重不拿, 标记记录坐标+剩余清单
       const mem0 = loadMemory()
       const known = new Set((mem0.chests || []).map(c => `${c.x},${c.y},${c.z}`))
@@ -7116,9 +10092,29 @@ function attach (bot, opts = {}) {
       } catch (e) { await closeChestWindow(win); return { ok: false, detail: '打开没标记箱子失败: ' + e.message } }
     },
     async retrieve (a, gen) {
+      { const cd = chestAccessDecision({ action: 'retrieve', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
       if (!a.item) return { ok: false, detail: 'retrieve 要指定 item, 如 {"item":"oak_log","count":16}' }
       const mem = loadMemory()
-      const candidates = findChestsForItem(mem, a.item, pos())
+      let candidates = findChestsForItem(mem, a.item, pos())
+      // 取食不锁品种: 记忆里没记指定品种、或记的品种已吃完换了别的熟食,
+      // 也把可达范围内的已知箱子列为候选开箱按实有取, 不因记忆品种对不上就放弃
+      if (a.anyCookedFood) {
+        const seen = new Set(candidates.map(c => `${c.x},${c.y},${c.z}`))
+        const rest = (Array.isArray(mem.chests) ? mem.chests : [])
+          .filter(c => c && c.x != null && !seen.has(`${c.x},${c.y},${c.z}`) &&
+            Object.entries(c.items || {}).some(([n, v]) => v > 0 && /^(cooked_|bread$|baked_potato$)/.test(n)))
+          .sort((x, y) => Math.hypot(x.x - pos().x, x.z - pos().z) - Math.hypot(y.x - pos().x, y.z - pos().z))
+        candidates = candidates.concat(rest)
+      }
+      if (a.maxDist != null || a.campOnly) {
+        const bed2 = campBedOf(mem); const camp2 = bed2 || campPlaceOf(mem)
+        candidates = candidates.filter(c => {
+          const d = Math.hypot(c.x - pos().x, c.z - pos().z)
+          // 床边口径与retrieveFoodOrder统一64格(旧16格会把床边17-64格的存粮箱滤掉取不到)
+          const isCamp = !!(camp2 && Math.hypot(c.x - camp2.x, c.z - camp2.z) <= BEDSIDE_CHEST_RADIUS)
+          return (a.maxDist == null || d <= a.maxDist) && (!a.campOnly || isCamp)
+        })
+      }
       if (!candidates.length) {
         const known = (Array.isArray(mem.chests) ? mem.chests : [])
           .map(c => `(${c.x},${c.y},${c.z}): ${itemsText(c.items, 6)}`).join('; ')
@@ -7129,7 +10125,7 @@ function attach (bot, opts = {}) {
       for (const c of candidates) {
         if (gen !== generation) return { ok: false, detail: '被新技能打断' }
         const chestPos = new Vec3(c.x, c.y, c.z)
-        const go = await gotoNear(chestPos.x, chestPos.y, chestPos.z, 2, gen, 180000)
+        const go = await gotoChestApproach(chestPos, gen)
         if (!go.ok) { lastDetail = `走不到箱子(${c.x},${c.y},${c.z}): ${go.detail}`; continue }
         const blk = bot.blockAt(chestPos)
         if (!blk || !/chest|barrel/.test(blk.name)) {
@@ -7144,27 +10140,37 @@ function attach (bot, opts = {}) {
         try {
           win = await openChestWindow(blk)
           const inside = readContainerItems(win)
-          const actual = inside.filter(i => i.name === a.item).reduce((s, i) => s + i.count, 0)
-          if (!actual) {
-            updateChestMemory(chestPos, aggregateToMap(inside))
-            lastDetail = `箱子(${c.x},${c.y},${c.z})里实际没有 ${a.item}, 已按实际内容更新记忆`
+          const insideMapRet = aggregateToMap(inside)
+          // 取食按箱实有品种: 锁cooked_mutton但箱里是熟牛肉就取牛肉, 指定品种不够其它熟食补满
+          const picks = a.anyCookedFood
+            ? retrieveFoodPick(insideMapRet, a.item, want)
+            : (insideMapRet[a.item] > 0 ? [{ item: a.item, count: Math.min(want, insideMapRet[a.item]) }] : [])
+          if (!picks.length) {
+            updateChestMemory(chestPos, insideMapRet)
+            lastDetail = `箱子(${c.x},${c.y},${c.z})里实际没有 ${a.item}${a.anyCookedFood ? '也没有其它熟食' : ''}, 已按实际内容更新记忆`
             continue
           }
-          const take = Math.min(want, actual, inventorySpaceFor(a.item))
-          const type = (inside.find(i => i.name === a.item) || {}).type ??
-            (bot.registry.itemsByName[a.item] && bot.registry.itemsByName[a.item].id)
-          const insideMapRet = aggregateToMap(inside)
           const invBeforeRet = windowInvMap(win)
-          await win.withdraw(type, null, take)
+          const takenNames = []
+          for (const pick of picks) {
+            const take = Math.min(pick.count, inventorySpaceFor(pick.item))
+            if (take <= 0) continue
+            const type = (inside.find(i => i.name === pick.item) || {}).type ??
+              (bot.registry.itemsByName[pick.item] && bot.registry.itemsByName[pick.item].id)
+            await win.withdraw(type, null, take)
+            takenNames.push(`${pick.item}x${take}`)
+            await sleep(200)
+          }
+          if (!takenNames.length) return { ok: false, detail: '背包满了塞不下熟食, 先 store 把材料存进箱子再 retrieve' }
           await sleep(300)
           const after = readContainerItems(win)
           updateChestMemory(chestPos, aggregateToMap(after))
           const retTransfer = judgeTransfer(invBeforeRet, windowInvMap(win),
-            insideMapRet, aggregateToMap(after), a.item)
+            insideMapRet, aggregateToMap(after), a.anyCookedFood ? null : a.item)
           const gainedRet = retTransfer.verified
           const retV = verdictCount(want, gainedRet)
           return { ok: retV.ok, verdict: retV.verdict,
-            detail: `从${CHEST_CATEGORIES[c.category || chestCategory(a.item)]}(${c.x},${c.y},${c.z})取出 ${a.item} 背包到账${gainedRet}/${want}(双向${retTransfer.evidence}); 箱内剩余: ${itemsText(aggregateToMap(after))}${retV.ok ? '' : ' 未取满不报取物完成'}` }
+            detail: `从${CHEST_CATEGORIES[c.category || chestCategory(a.item)]}(${c.x},${c.y},${c.z})按箱实有取出 ${takenNames.join(',')} 背包到账${gainedRet}/${want}(双向${retTransfer.evidence}); 箱内剩余: ${itemsText(aggregateToMap(after))}${retV.ok ? '' : ' 未取满不报取物完成'}` }
         } catch (e) {
           lastDetail = `从箱子(${c.x},${c.y},${c.z})取 ${a.item} 失败: ${e.message}`
         } finally { await closeChestWindow(win) }
@@ -7172,6 +10178,7 @@ function attach (bot, opts = {}) {
       return { ok: false, detail: lastDetail || `没能取出 ${a.item}` }
     },
     async pack (a, gen) {
+      { const cd = chestAccessDecision({ action: 'pack', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
       // 收拾营地全部家当出发: 营地周边分类箱逐件取回(食物/装备/铁锭优先, 杂物有空位才带), 穿甲带盾整理
       const mem = loadMemory(); mem.packedForTravel = true; saveMemory(mem)
       const base = findPlaces(mem).find(x => ['survival_base', 'base', 'home'].includes(x.category) && x.x != null)
@@ -7217,7 +10224,8 @@ function attach (bot, opts = {}) {
     return map
   }
   function invCount (name) {
-    return bot.inventory.items().filter(i => i.name === name).reduce((s, i) => s + i.count, 0)
+    return bot.inventory.items().filter(i => i.name === name).reduce((s, i) => s + i.count, 0) +
+      equippedItems(bot.inventory.slots).filter(i => i.name === name).reduce((s, i) => s + (i.count || 1), 0)
   }
   function moveSlot (from, to) {
     const fn = bot.moveSlotItem || bot.moveSlot // mineflayer 正式名 moveSlotItem
@@ -7380,14 +10388,68 @@ function attach (bot, opts = {}) {
     spot = safeSpotNear(exclude)
     return spot
   }
-  async function placeBlockAt (target, itemName) {
+
+  // 放方块记账: 临时块进memory.scaffoldLedger落盘, 重启不忘; 清理只拆账上+孤柱
+  function recordScaffold (target, name, kind) {
+    const d = scaffoldRecordDecision({ name, kind }); if (!d.record) return false
+    try { const mem = loadMemory(); if (!Array.isArray(mem.scaffoldLedger)) mem.scaffoldLedger = []
+      const key = `${target.x},${target.y},${target.z}`
+      if (!mem.scaffoldLedger.some(e => `${e.x},${e.y},${e.z}` === key))
+        mem.scaffoldLedger.push({ x: target.x, y: target.y, z: target.z, name, kind: kind || 'temp', at: Date.now() })
+      if (mem.scaffoldLedger.length > 500) mem.scaffoldLedger = mem.scaffoldLedger.slice(-500)
+      saveMemory(mem); return true } catch { return false }
+  }
+  function unrecordScaffold (target) {
+    try { const mem = loadMemory(); if (!Array.isArray(mem.scaffoldLedger)) return
+      mem.scaffoldLedger = mem.scaffoldLedger.filter(e => !(e.x === target.x && e.y === target.y && e.z === target.z)); saveMemory(mem) } catch {}
+  }
+  async function cleanupScaffold (gen, opts = {}) {
+    const camp = campPlaceOf(loadMemory()); const center = opts.center || camp || pos().floored()
+    const mem = loadMemory(); const dec = scaffoldCleanupDecision(mem.scaffoldLedger || [],
+      { center, radius: opts.radius || 24, botPos: pos(), force: !!opts.force, limit: 32 })
+    let cleaned = 0
+    for (const e of dec.list) {
+      if (gen !== generation) break
+      const t = new Vec3(e.x, e.y, e.z); const blk = bot.blockAt(t)
+      if (!blk || blk.name === 'air') { unrecordScaffold(t); continue }
+      if (blk.name !== e.name) { unrecordScaffold(t); continue } // 块已变(玩家改过)不拆
+      try { if (pos().distanceTo(t) > 4.5) await gotoNearXZ(t.x, t.z, 2, gen, 6000).catch(() => {})
+        const b2 = bot.blockAt(t); if (b2 && b2.name === e.name) { await equipBestTool(b2); await bot.dig(b2); cleaned++ }
+        unrecordScaffold(t) } catch { /* 够不着留下轮 */ }
+    }
+    // 孤柱扫描(营地周边16格): 记账前的旧乱搭
+    let heuristic = 0
+    if (camp && opts.heuristic !== false) {
+      const baseY = camp.y == null ? Math.floor(pos().y) : camp.y
+      outer: for (let dx = -16; dx <= 16 && heuristic < 12; dx++) for (let dz = -16; dz <= 16; dz++) {
+        if (gen !== generation) break outer
+        if (Math.abs(dx) <= 3 && Math.abs(dz) <= 3) continue // 营地本体不动
+        const col = []; let topY = null
+        for (let y = baseY + 4; y >= baseY; y--) { const b = bot.blockAt(new Vec3(camp.x + dx, y, camp.z + dz))
+          if (b && b.name !== 'air') { if (topY == null) topY = y; col.push(b.name) } else if (topY != null) break }
+        if (!col.length || topY == null) continue
+        let adj = 0; let func = false
+        for (const [ax, az] of [[1,0],[-1,0],[0,1],[0,-1]]) { const b = bot.blockAt(new Vec3(camp.x + dx + ax, topY, camp.z + dz + az))
+          if (b && b.name !== 'air') { adj++; if (CAMP_KEEP_RE.test(b.name)) func = true } }
+        const hd = scaffoldHeuristicDecision({ column: col, adjacentStructure: adj, hasFunctional: func, inCampStructure: false })
+        if (!hd.clean) continue
+        log(`[scaffold] ${hd.reason} @${camp.x + dx},${topY},${camp.z + dz}`)
+        for (let y = topY; y > topY - col.length; y--) { const t = new Vec3(camp.x + dx, y, camp.z + dz); const b = bot.blockAt(t)
+          if (!b || b.name === 'air') continue
+          try { if (pos().distanceTo(t) > 4.5) await gotoNearXZ(t.x, t.z, 2, gen, 6000).catch(() => {})
+            const b2 = bot.blockAt(t); if (b2 && SCAFFOLD_MAT_RE.test(b2.name)) { await equipBestTool(b2); await bot.dig(b2); heuristic++ } } catch {} }
+      }
+    }
+    if (cleaned || heuristic) log(`[scaffold] 乱搭清理完成: 记账拆${cleaned}块 孤柱拆${heuristic}块, 只拆自己放的没碰玩家建筑`)
+    return { cleaned, heuristic }
+  }
+  async function placeBlockAt (target, itemName, kind) {
     const item = bot.inventory.items().find(i => i.name === itemName)
     if (!item) return { ok: false, detail: `背包里没有 ${itemName}` }
     const ref = bot.blockAt(target.offset(0, -1, 0))
     if (!ref) return { ok: false, detail: '下面没有实地垫着' } // 下面是空气也能贴侧面方块放(树冠悬空放台)
     try {
-      await bot.equip(item, 'hand')
-      bot.setControlState('sneak', true)
+      await bot.equip(item, 'hand') // 放方块不潜行(莫名下蹲源)
       const faces = [
         [ref, new Vec3(0, 1, 0)],
         [bot.blockAt(target.offset(1, 0, 0)), new Vec3(-1, 0, 0)],
@@ -7403,15 +10465,14 @@ function attach (bot, opts = {}) {
           await bot.placeBlock(refBlock, face)
           await sleep(250)
           if (blockNameAt(target) === itemName) {
-            bot.setControlState('sneak', false)
+            recordScaffold(target, itemName, kind)
             return { ok: true, detail: `已放在 ${target.x},${target.y},${target.z}` }
           }
           lastErr = `放完检查是 ${blockNameAt(target) || '未知'}`
         } catch (e) { lastErr = e.message }
       }
-      bot.setControlState('sneak', false)
       return { ok: false, detail: lastErr || '所有面都放不上' }
-    } catch (e) { bot.setControlState('sneak', false); return { ok: false, detail: e.message } }
+    } catch (e) { return { ok: false, detail: e.message } }
   }
   // 没箱子时合成: 8 木板(缺木板有原木先锯木板; 没工作台先做一个放旁边), 材料不够明确报错
   async function ensureChestItem (gen) {
@@ -7471,24 +10532,30 @@ function attach (bot, opts = {}) {
   }
   // 营地固定槽位找空位: 槽位优先, 其次营地内圈(-2..2)离槽位近的空地; 不贴已有箱子(防并成大箱子), 不出营地
   function campChestSpot (camp, category) {
-    const [sx, sz] = CAMP_CHEST_SLOTS[category] || [2, -2]
-    const offsets = []
-    for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) {
-      if (dx === 0 && dz === 0) continue
-      offsets.push([dx, dz, Math.hypot(dx - sx, dz - sz)])
-    }
-    offsets.sort((a, b) => a[2] - b[2])
+    const offsets = campChestOffsets(category, 6)
     const baseY = camp.y == null ? Math.floor(pos().y) : camp.y
+    const adjacentChestAt = target => [[1,0],[-1,0],[0,1],[0,-1]].some(([ax, az]) => {
+      const b = bot.blockAt(target.offset(ax, 0, az)); return b && /^(chest|barrel)$/.test(b.name)
+    })
+    for (const dy of [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5]) {
+      for (const [dx, dz] of offsets) {
+        const target = new Vec3(camp.x + dx, baseY + dy, camp.z + dz)
+        const blk = bot.blockAt(target)
+        const below = bot.blockAt(target.offset(0, -1, 0))
+        if (!blk || !below || !chestSpotCandidateOk(blk.name, below.name)) continue
+        if (adjacentChestAt(target)) continue
+        return target
+      }
+    }
+    // 没现成空位: 清一格天然软方块(树叶/土)同址放箱, 不无限连败改砍树
     for (const dy of [0, -1, 1, -2, 2]) {
       for (const [dx, dz] of offsets) {
         const target = new Vec3(camp.x + dx, baseY + dy, camp.z + dz)
         const blk = bot.blockAt(target)
         const below = bot.blockAt(target.offset(0, -1, 0))
-        if (!blk || blk.name !== 'air' || !below || below.name === 'air' || LIQUIDS.has(below.name)) continue
-        const adjacentChest = [[1,0],[-1,0],[0,1],[0,-1]].some(([ax, az]) => {
-          const b = bot.blockAt(target.offset(ax, 0, az)); return b && /^(chest|barrel)$/.test(b.name)
-        })
-        if (adjacentChest) continue
+        if (!blk || !below || !chestSpotClearableOk(blk.name, below.name)) continue
+        if (adjacentChestAt(target)) continue
+        target.clearName = blk.name
         return target
       }
     }
@@ -7589,12 +10656,13 @@ function attach (bot, opts = {}) {
     // 中央硬门禁: 所有入口(collect/mine/escape/repair/farm/砍树/拆垫)挖前统一过 digCheck
     const ownShelter = purpose === 'repair' && (loadMemory().shelters || []).some(sh => sh && !sh.dismantled &&
       (sh.blocks || []).some(b => b.x === blk.position.x && b.y === blk.position.y && b.z === blk.position.z))
-    const campFlatOwn = purpose === 'camp_flatten' && isNaturalDigBlock(blk.name) &&
-      (() => { const c = campPlaceOf(loadMemory()); return c && Math.hypot(blk.position.x - c.x, blk.position.z - c.z) <= 4 })()
+    const campFlatOwn = purpose === 'camp_flatten' && (isNaturalDigBlock(blk.name) || /_planks$/.test(blk.name)) &&
+      (() => { const c = campPlaceOf(loadMemory()); return c && Math.hypot(blk.position.x - c.x, blk.position.z - c.z) <= 5 })() // 7x7营地对角4.24格+乱垫木板清理, 不被自家保护区拦(13:35真机)
     // 脱困挖天然方块(原木/树叶/土石)豁免保护区半径/密集拦截: 05:39真机卡树冠, escapeDiggable已筛天然+非人造, digTimeout再拦等于永远出不去; 人造方块本身仍禁挖
     const escapeNatural = purpose === 'escape' && !isManMadeBlock(blk.name) &&
       (isNaturalDigBlock(blk.name) || (/(_log|_wood|_stem|_hyphae)$/.test(blk.name) && !/^stripped_/.test(blk.name)))
-    const ownTemp = escapeNatural || campFlatOwn || (purpose === 'repair' && (['crafting_table','furnace','torch','wall_torch'].includes(blk.name) || /_bed$/.test(blk.name) || ownShelter)) || (purpose === 'reclaim_chest' && /^(chest|barrel)$/.test(blk.name))
+    const ownPillar = purpose === 'repair' && blk.position.x === Math.floor(pos().x) && blk.position.z === Math.floor(pos().z) && blk.position.y === Math.floor(pos().y) - 1 && (/^(dirt|grass_block|cobblestone|stone|netherrack|gravel|sand)$/.test(blk.name) || /_planks$/.test(blk.name))
+    const ownTemp = escapeNatural || campFlatOwn || ownPillar || (purpose === 'repair' && (['crafting_table','furnace','torch','wall_torch'].includes(blk.name) || /_bed$/.test(blk.name) || ownShelter)) || (purpose === 'reclaim_chest' && /^(chest|barrel)$/.test(blk.name))
     const pr = isProtected(blk.position, ownTemp ? null : blk.name)
     const eye = pos().offset(0, bot.entity.eyeHeight || 1.62, 0)
     const center = blk.position.offset(0.5, 0.5, 0.5)
@@ -7658,6 +10726,8 @@ function attach (bot, opts = {}) {
     return null
   }
   async function reclaimWildBed (spot, gen) {
+    const cb = campBedOf(loadMemory())
+    if (cb && Math.abs(cb.x - spot.x) <= 1 && Math.abs(cb.z - spot.z) <= 1) { log('[bed] campBed禁回收拦截'); return false }
     // 野外临时床回收带走并验证到账: 两半都扫, 挖完捡掉落, 背包有床才清记录(睡完床丢地上教训)
     if (!spot) return false
     const bedCount = () => bot.inventory.items().filter(i => /_bed$/.test(i.name)).reduce((x, i) => x + i.count, 0)
@@ -7764,6 +10834,7 @@ function attach (bot, opts = {}) {
     const w = bot.inventory.items().filter(i => /_(sword|axe)$/.test(i.name))
       .sort((a, b) => rank(b.name) - rank(a.name))[0]
     if (w) {
+      if (bot.heldItem && bot.heldItem.name === w.name) return w.name // 已握最强武器不重复equip刷屏
       try { await bot.equip(w, 'hand'); log(`[combat] 装备最强武器 ${w.name}`) } catch {}
       return w.name
     }
@@ -7777,7 +10848,8 @@ function attach (bot, opts = {}) {
     return attackCharge(weapon, Date.now() - lastAttackAt)
   }
   async function waitCharge (weapon, targetCharge = 0.9) {
-    if (weapon !== lastAttackWeapon && lastAttackAt) lastAttackAt = Date.now() // 换武器重置充能
+    const cs = chargeSwitchDecision({ at: lastAttackAt, weapon: lastAttackWeapon }, weapon, Date.now())
+    lastAttackAt = cs.at; lastAttackWeapon = cs.weapon // 换武器重置充能且更新武器名, 防充能永远4%
     const wait = attackChargeWaitMs(weapon, Date.now() - lastAttackAt, targetCharge)
     if (wait > 0) await sleep(wait)
   }
@@ -7841,12 +10913,19 @@ function attach (bot, opts = {}) {
     bot.clearControlStates()
     return { ok: true, move: 'sprint_knockback', detail: '疾跑击退后撤' }
   }
+  let combatNoAttackStreak = 0
   async function critAttack (target, ctx = {}) {
-    const weapon = await equipWeapon()
-    // 选招: 需拉开/保命/暴击环境不成立 -> 疾跑击退; 苦力怕/血低 -> 不出手交回上层撤退
+    // 先选招再装备: 残血不出手时不equip刷屏; 不出手节流600ms+连续3次熔断
     const decision = attackMoveDecision({ ...attackContext(target), charge: 1, ...ctx })
-    if (decision.move === 'sprint_knockback') return sprintKnockbackAttack(target, decision.reason)
-    if (decision.move === 'retreat') { log(`[combat] 不出手: ${decision.reason}`); return { ok: false, move: 'retreat', detail: decision.reason } }
+    if (decision.move === 'retreat') {
+      combatNoAttackStreak++
+      const th = combatThrottleDecision({ consecutiveNoAttack: combatNoAttackStreak })
+      if (combatNoAttackStreak === 1 || th.circuitOpen) log(`[combat] 不出手(${combatNoAttackStreak}次${th.circuitOpen ? ', 熔断交上层撤退/换目标' : ''}): ${decision.reason}`)
+      await sleep(th.waitMs)
+      return { ok: false, move: 'retreat', circuitOpen: th.circuitOpen, detail: decision.reason }
+    }
+    const weapon = await equipWeapon()
+    if (decision.move === 'sprint_knockback') { const r = await sprintKnockbackAttack(target, decision.reason); if (r.ok) combatNoAttackStreak = 0; else { combatNoAttackStreak++; await sleep(600); r.circuitOpen = combatNoAttackStreak >= 3 } return r }
     await waitCharge(weapon, 0.9) // 起跳前充能>=90%, 下落出手时满充能(>=84.8%下限)
     if (!target.position || target.isValid === false) return { ok: false, move: 'crit', detail: '目标已消失' }
     try { bot.pathfinder.setGoal(null) } catch {}
@@ -7869,12 +10948,13 @@ function attach (bot, opts = {}) {
     }
     if (!gate || !gate.ok) {
       // 等不到下落/环境不成立: 不普通砍糊弄, 侧移拉开等下一轮(充能保持满)
-      log(`[combat] 跳劈取消不出手: ${gate ? gate.reasons.join('/') : '无状态'} weapon=${weapon || '空手'}`)
-      bot.clearControlStates()
-      return { ok: false, move: 'crit', detail: `暴击条件不满足未出手: ${gate ? gate.reasons.join('/') : ''}` }
+      combatNoAttackStreak++
+      if (combatNoAttackStreak === 1 || combatNoAttackStreak >= 3) log(`[combat] 跳劈取消不出手(${combatNoAttackStreak}次): ${gate ? gate.reasons.join('/') : '无状态'} weapon=${weapon || '空手'}`)
+      bot.clearControlStates(); await sleep(600)
+      return { ok: false, move: 'crit', circuitOpen: combatNoAttackStreak >= 3, detail: `暴击条件不满足未出手: ${gate ? gate.reasons.join('/') : ''}` }
     }
     const chargeAtHit = currentCharge(weapon)
-    bot.attack(target)
+    bot.attack(target); combatNoAttackStreak = 0
     lastAttackAt = Date.now(); lastAttackWeapon = weapon
     log(`[combat] 下落暴击 weapon=${weapon || '空手'} vy=${bot.entity.velocity ? bot.entity.velocity.y.toFixed(2) : '?'} 充能${Math.round(chargeAtHit * 100)}%`)
     let dir = Math.random() < 0.5 ? 'left' : 'right'
@@ -8011,14 +11091,14 @@ function attach (bot, opts = {}) {
     }
     return out
   }
-  async function swimToward (target, gen, timeoutMs) {
+  async function swimToward (target, gen, timeoutMs, opts = {}) {
     const t0 = Date.now(); let lastPos = pos().clone(); let lastMoveAt = Date.now()
     while (gen === generation && Date.now() - t0 < timeoutMs) {
       const p = pos()
       const d = p.distanceTo(target)
       if (d < 0.6) break
       if (d < 1.1 && headBlockName() !== 'water') break // 头还在水里不算到达, 继续跳着把头顶出水面
-      if (headBlockName() !== 'water' && (bot.oxygenLevel == null || bot.oxygenLevel >= OXYGEN_RECOVER)) break
+      if (!opts.toShore && headBlockName() !== 'water' && (bot.oxygenLevel == null || bot.oxygenLevel >= OXYGEN_RECOVER)) break // 上岸模式头出水不算到, 游到岸才停(08:45真机岸距4游一半停)
       try { await bot.lookAt(target, true) } catch {}
       bot.setControlState('forward', Math.hypot(target.x - p.x, target.z - p.z) > 0.4) // 已在目标列正下方只跳不上墙
       sprintKey(true) // 水下换气保命疾跑豁免
@@ -8116,6 +11196,87 @@ function attach (bot, opts = {}) {
     const ok = bot.oxygenLevel != null && bot.oxygenLevel >= 16
     return { ok, detail: ok ? `氧气恢复${bot.oxygenLevel}` : `上浮换气未完成氧气${bot.oxygenLevel}` }
   }
+  // 2026-12-20 06:44真机: 白天hunt掉进水里, 氧气保命上浮补满就恢复develop,
+  // develop又下降回水里, 氧气0-18循环空转猎获零。换气成功后先游上岸干地再恢复原技能。
+  async function moveToShore (gen) {
+    const feet = bot.blockAt(pos().floored()); const below = bot.blockAt(pos().floored().offset(0, -1, 0))
+    const head = bot.blockAt(pos().floored().offset(0, 1, 0))
+    // 08:34真机: develop判水含头部、这里不含, 头在水里时上岸秒回已在干地,
+    // 计划永不执行craft/hunt零进展紧循环10次/秒。两处判水必须同口径含头部。
+    const wet = inWaterDecision(feet && feet.name, head && head.name, below && below.name)
+    // 可站立面: 实心顶+头顶两格空, 非水岩浆树叶; 连通面积认真陆地
+    const standableAt = (x, y, z) => {
+      const top = bot.blockAt(new Vec3(x, y, z)); const a1 = bot.blockAt(new Vec3(x, y + 1, z)); const a2 = bot.blockAt(new Vec3(x, y + 2, z))
+      return !!(top && top.boundingBox === 'block' && !/water|lava|magma|leaves|vine|lily/.test(top.name) &&
+        a1 && (a1.name === 'air' || a1.name === 'cave_air') && a2 && (a2.name === 'air' || a2.name === 'cave_air'))
+    }
+    const ownScaffoldAt = (x, y, z) => {
+      try { return (loadMemory().scaffoldLedger || []).some(e => e.x === x && e.y === y && e.z === z) } catch { return false }
+    }
+    const landSizeAt = (x, y, z) => landComponentSize({ x, y, z }, standableAt, 64)
+    if (!wet) {
+      // 站悬空单块/自己垫的泥土上脚下干也不算上岸, 周围是水就继续找连通陆地
+      const fp0 = pos().floored(); const groundY = fp0.y - 1
+      const size = landSizeAt(fp0.x, groundY, fp0.z)
+      const nearWater = [[2, 0], [-2, 0], [0, 2], [0, -2]].some(([dx, dz]) => {
+        const b = bot.blockAt(new Vec3(fp0.x + dx, groundY, fp0.z + dz)); return b && b.name === 'water'
+      })
+      if (shoreLandDecision({ landSize: size, ownScaffold: ownScaffoldAt(fp0.x, groundY, fp0.z) }).ok || !nearWater)
+        return { ok: true, detail: '已在干地' }
+      log(`[氧气保命] 站悬空块连通面积${size}格不算岸, 继续找连通陆地`)
+    }
+    const fp = pos().floored(); const shores = []
+    // 先找水面高度再扫岸: 脚在水下数格时按脚扫+2格扫不到水面以上的岸(2026-12-20 08:43真机y57氧气循环上岸连败)
+    let surfY = fp.y
+    while (surfY < fp.y + 24) { const b = bot.blockAt(new Vec3(fp.x, surfY, fp.z)); if (!b || b.name !== 'water') break; surfY++ }
+    for (let dx = -48; dx <= 48; dx++) for (let dz = -48; dz <= 48; dz++) {
+      const d2 = dx * dx + dz * dz; if (d2 > 2304) continue
+      for (let dy = 2; dy >= -3; dy--) {
+        const top = bot.blockAt(new Vec3(fp.x + dx, surfY + dy, fp.z + dz)); const above = bot.blockAt(new Vec3(fp.x + dx, surfY + dy + 1, fp.z + dz)); const above2 = bot.blockAt(new Vec3(fp.x + dx, surfY + dy + 2, fp.z + dz))
+        if (top && top.boundingBox === 'block' && !/water|lava|magma|leaves|vine|lily/.test(top.name) &&
+            above && (above.name === 'air' || above.name === 'cave_air') && above2 && (above2.name === 'air' || above2.name === 'cave_air')) {
+          const score = d2 + dy * dy * 25 // 岸选贴水面低岸, 不选6格高崖游不到
+          if (!(dx === 0 && dz === 0)) shores.push({ x: fp.x + dx, y: surfY + dy, z: fp.z + dz, d2, score })
+          break }
+      }
+    }
+    if (!shores.length) return { ok: false, detail: '48格内没扫到贴水面干地岸边' }
+    shores.sort((a, b) => a.score - b.score)
+    // 候选岸过连通陆地门禁: 悬空单块/自己垫的泥土排除, 只留真陆地
+    const landShores = []
+    for (const s of shores.slice(0, 60)) {
+      s.landSize = landSizeAt(s.x, s.y, s.z)
+      const dec = shoreLandDecision({ landSize: s.landSize, ownScaffold: ownScaffoldAt(s.x, s.y, s.z) })
+      if (dec.ok) landShores.push(s)
+      if (landShores.length >= 6) break
+    }
+    if (!landShores.length) return { ok: false, detail: '48格内只有悬空单块/小岛, 没扫到连通陆地岸边' }
+    shores.length = 0; shores.push(...landShores)
+    // 2026-12-20 11:50真机溺水死亡80: 只走到距岸0.8格就停、脚仍在水里,
+    // 同一岸反复重试3分钟。必须精确踩上岸块中心, 脚下干才算上岸, 失败换下一个候选岸。
+    const isDry = () => { const fp2 = pos().floored(); const f = bot.blockAt(fp2); const b = bot.blockAt(fp2.offset(0, -1, 0))
+      if (inWaterDecision(f && f.name, null, b && b.name)) return false
+      // 脚下干+连通陆地>=12才算上岸, 站悬空泥土不算
+      return shoreLandDecision({ landSize: landSizeAt(fp2.x, fp2.y - 1, fp2.z),
+        ownScaffold: ownScaffoldAt(fp2.x, fp2.y - 1, fp2.z) }).ok }
+    let lastDetail = ''
+    for (const shore of shores.slice(0, 6)) {
+      if (gen !== generation || !(bot.health > 0)) break
+      log(`[氧气保命] 换气后先上岸干地再恢复, 岸距${Math.sqrt(shore.d2).toFixed(0)}格 精确踩上岸块中心失败换岸`)
+      await swimToward(new Vec3(shore.x + 0.5, shore.y + 1, shore.z + 0.5), gen, 15000, { toShore: true }).catch(() => {})
+      const go = await gotoNear(shore.x + 0.5, shore.y + 1, shore.z + 0.5, 0.45, gen, 12000, { shoreGoto: true }).catch(e => ({ ok: false, detail: e.message }))
+      lastDetail = go.detail || String(go.ok)
+      if (!isDry()) { // 贴岸边跳不上时手动朝岸块中心跳游2.5秒再验干
+        try { await bot.lookAt(new Vec3(shore.x + 0.5, shore.y + 1.6, shore.z + 0.5), true) } catch {}
+        bot.setControlState('forward', true); bot.setControlState('jump', true); sprintKey(true)
+        await sleep(2500); try { bot.clearControlStates() } catch {}
+      }
+      const dry = isDry()
+      log(`[氧气保命] 上岸结果 dry=${dry} ${lastDetail}`)
+      if (dry) { lastShoreAt = Date.now(); return { ok: true, detail: '已上岸干地' } }
+    }
+    return { ok: false, detail: '上岸未到干地(6个候选岸都试过): ' + lastDetail }
+  }
   function startOxygenRescue (decision) {
     oxygenBusy = true; oxygenMode = 'surfacing'
     const resume = current ? { name: current.name, args: current.args } : null
@@ -8129,6 +11290,7 @@ function attach (bot, opts = {}) {
       try {
         const r = await surfaceForAir(gen)
         log(`[氧气保命] ${r.ok ? '换气成功' : '换气未完成'}: ${r.detail}`)
+        if (r.ok && gen === generation) await moveToShore(gen).catch(e => log('[氧气保命] 上岸出错: ' + e.message))
       } catch (e) { log('[氧气保命] 出错: ' + e.message) }
       oxygenBusy = false; oxygenMode = 'normal'
       oxygenCooldownUntil = Date.now() + 4000
@@ -8142,58 +11304,87 @@ function attach (bot, opts = {}) {
   }
   // 300ms保命反射: 不等技能/AI决策, 危险立刻中断当前动作逃跑/进食, 安全后恢复原技能
   let lastReflexAt = 0; let reflexPromise = null // reflexBusy/reflexAct 在 current 旁声明, state() 要报
-  let hpTrack = { hp: 20, at: Date.now() } // 掉血速率: 夜里僵尸11秒打掉16血, 只看血量阈值太晚
+  let hpTrack = { hp: 20, at: Date.now() }; let hpSamples = [] // 掉血速率样本队列4秒滑动窗口
   const reflexTimer = setInterval(async () => {
     try {
       if (!bot.entity || !(bot.health > 0)) return // 出生/死亡血量0不误触发
       // 氧气保命最高优先, 不受下面5秒反射冷却门挡(旧版<=6才跳2.5秒且不打断挖掘/封堵顶天花板):
       // 剩1/3(<=7/20)或深水预测不够上浮时抢占一切水下作业, 补到>=18才恢复(迟滞防抖动)
+      const nowMs0 = Date.now() // 必须在氧气块外: 块内const块外引用ReferenceError被catch吞, 300ms保命反射全失效(08:17夜里smelt连挨6+6+6死亡74)
       if (!oxygenBusy) {
-        const nowMs0 = Date.now()
         const od = oxygenDecision({ oxygen: bot.oxygenLevel, headInWater: headBlockName() === 'water',
           mode: oxygenMode, now: nowMs0, cooldownUntil: oxygenCooldownUntil,
           prevOxygen: oxygenSample.oxygen, prevAt: oxygenSample.at, depthToAir: depthToAirAbove(), trigger: adaptive.oxygenTrigger })
         if (nowMs0 - oxygenSample.at >= 2000) oxygenSample = { oxygen: bot.oxygenLevel, at: nowMs0 }
         if (od.act === 'surface') { startOxygenRescue(od); return }
       } else return // 上浮换气中, 其他反射不抢方向盘
-      if (reflexBusy || Date.now() - lastReflexAt < 5000) return
+      hpSamples.push({ hp: bot.health, at: nowMs0 }); hpSamples = hpSamples.filter(x => nowMs0 - x.at <= 4000)
+      const hpDropEarly = hpDropWindow(hpSamples, nowMs0, bot.health)
+      const hitFresh = lastAttacker && reflexHitFreshDecision({ hitAt: lastAttacker.at, lastDeathAt, now: nowMs0 }).fresh
+      const unknownHit = hitFresh && lastAttacker.reaction === 'flee_unknown'
+      const playerHit = hitFresh && lastAttacker.type === 'player' &&
+        playerFleeDecision({ severity: lastAttacker.severity, hp: bot.health, windowDamage: lastAttacker.windowDamage }).act === 'flee'
+      const nearHostileDist = (() => { const h = nearestHostile(10); return h ? h.position.distanceTo(pos()) : null })()
+      if (reflexBusy || reflexCooldownDecision({ sinceMs: Date.now() - lastReflexAt, hpDrop: hpDropEarly, hostileDist: nearHostileDist, unknownHit, playerHit }).blocked) return
       if (current && ['flee','fight','eat','sleep','hide'].includes(current.name)) return
       const rangedNear = Object.values(bot.entities || {}).filter(e => e && /^(skeleton|stray|pillager|blaze|witch)$/.test(e.name || '') && e.position && e.position.distanceTo(pos()) <= 24)
         .sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))
       const hostile = nearestHostile(10) || rangedNear[0] || null
-      const rangedReflex = rangedNear.length ? rangedReflexDecision({ name: rangedNear[0].name,
-        dist: rangedNear[0].position.distanceTo(pos()), hp: bot.health, count: rangedNear.length, hpDrop: (nowMs0 - hpTrack.at <= 4000) ? hpTrack.hp - bot.health : 0 }) : { act: null }
+      const rangedSky = rangedNear.length ? (() => { try { const b = bot.blockAt(rangedNear[0].position.floored()); return b ? b.skyLight : null } catch { return null } })() : null
+      const rangedShade = shadeDecision({ skyLight: rangedSky, timeOfDay: bot.time ? bot.time.timeOfDay : null })
+      const rangedReflex = rangedNear.length ? rangedReflexDecision({ name: rangedNear[0].name, shaded: rangedShade.shaded,
+        dist: rangedNear[0].position.distanceTo(pos()), hp: bot.health, count: rangedNear.length, hpDrop: hpDropWindow(hpSamples, nowMs0, bot.health) }) : { act: null }
       const isNight = bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000
       const hasStoneSword = bot.inventory.items().some(i => /^(stone|iron|diamond|netherite)_sword$/.test(i.name))
       const inLava = (() => { const b = bot.blockAt(pos().floored()); return b && b.name === 'lava' })()
+      const onFire = !!(bot.entity && bot.entity.metadata && (bot.entity.metadata[0] & 1))
       let act = null; let why = ''
       const nowMs = Date.now()
-      const hpDrop = (nowMs - hpTrack.at <= 4000) ? hpTrack.hp - bot.health : 0
+      const hpDrop = hpDropWindow(hpSamples, nowMs, bot.health)
       if (nowMs - hpTrack.at > 4000 || bot.health > hpTrack.hp) hpTrack = { hp: bot.health, at: nowMs }
       const hostileDist = hostile ? hostile.position.distanceTo(pos()) : 999
       const creeperEnt = Object.values(bot.entities || {}).filter(e => e && e.name === 'creeper' && e.position)
         .sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
       const creeperReflex = creeperReflexDecision({ creeperDist: creeperEnt ? creeperEnt.position.distanceTo(pos()) : null, oxygenBusy })
+      { // 危险点记忆: 远程怪/持械怪/苦力怕近身就记本机, hunt选点排除; 60秒节流防刷盘
+        const armedEnt = Object.values(bot.entities || {}).find(e => e && e !== bot.entity && e.position && e.heldItem &&
+          dangerArmedDecision({ name: e.name, heldItemName: e.heldItem.name, dist: e.position.distanceTo(pos()) }))
+        const dangerEnt = rangedNear[0] || armedEnt || (creeperEnt && creeperEnt.position.distanceTo(pos()) <= 16 ? creeperEnt : null)
+        if (dangerEnt && Date.now() - (globalThis.__bbDangerSpotAt || 0) > 60000) {
+          globalThis.__bbDangerSpotAt = Date.now()
+          const mem = loadMemory()
+          mem.dangerSpots = dangerSpotRecord(mem.dangerSpots || [],
+            { x: dangerEnt.position.x, z: dangerEnt.position.z, kind: dangerEnt.name }, Date.now())
+          saveMemory(mem); log(`[danger] 记危险点 ${dangerEnt.name} 附近, hunt/探索选点排除48格90分钟`)
+        }
+      }
       const campUnsafeR = ((loadMemory().deathStreak || {}).campUnsafeUntil || 0) > nowMs
       const respawnGrace = campUnsafeR || (lastDeathAt && nowMs - lastDeathAt < 90000)
-      if (inLava || creeperReflex.act || rangedReflex.act || (respawnGrace && hostile && (hostileDist < 8 || bot.health < 16 || isNight)) || (bot.health <= adaptive.fleeHp && hostile) || hpDrop >= 3.5 || (hostile && bot.health < adaptive.fightMinHp) || // 重生保命只防贴脸/残血/夜里: 白天满血僵尸9格不打断捡掉落主线(23:41真机); 血低无怪不逃; 苦力怕7格内例外满血也退
+      if (inLava || onFire || unknownHit || playerHit || creeperReflex.act || rangedReflex.act || (respawnGrace && hostile && (hostileDist < 8 || bot.health < 16 || isNight)) || (bot.health <= adaptive.fleeHp && hostile) || hpDrop >= 3.5 || (hostile && bot.health < adaptive.fightMinHp) || // 重生保命只防贴脸/残血/夜里: 白天满血僵尸9格不打断捡掉落主线(23:41真机); 血低无怪不逃(玩家重打例外playerHit); 苦力怕7格内例外满血也退
         (isNight && hostile && (hostileDist < 8 || !hasStoneSword || bot.health < adaptive.fightMinHp + 2))) {
         // 夜里怪贴脸(<8格)不管血满不满先拉开, 有石剑血>=16改战斗不怂跑
         const hsAll = Object.values(bot.entities || {}).filter(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(pos()) <= 16)
           .map(e => ({ name: e.name, dist: e.position.distanceTo(pos()) }))
-        const cd = combatDecision({ hostiles: hsAll, hp: bot.health, fightMinHp: adaptive.fightMinHp, hasSword: hasStoneSword,
+        const wetReflex = (() => { const f = bot.blockAt(pos().floored()); const b = bot.blockAt(pos().floored().offset(0, -1, 0)); return inWaterDecision(f && f.name, null, b && b.name) })()
+        const cd = combatDecision({ hostiles: hsAll, hp: bot.health, fightMinHp: adaptive.fightMinHp, hasSword: hasStoneSword, inWater: wetReflex,
           hasBow: bot.inventory.items().some(i => i.name === 'bow') && bot.inventory.items().some(i => i.name === 'arrow'),
           hasShield: bot.inventory.items().some(i => i.name === 'shield') })
-        act = (!creeperReflex.act && !respawnGrace && cd.act === 'fight' && hpDrop < 3.5 && hostileDist < 10) ? 'fight' : 'flee' // 重生连杀期/苦力怕7格内不打, 先退7格外
-        why = inLava ? '岩浆' : creeperReflex.act ? creeperReflex.reason : rangedReflex.act ? rangedReflex.reason
+        act = (() => { const pd = combatPillarDecision({ hostiles: hsAll, pads: scaffoldCount(), hasSword: hasStoneSword, inWater: wetReflex })
+          if (pd.act === 'pillar_fight' && !rangedReflex.act) { why = pd.reason; return 'fight' }
+          return (!playerHit && !creeperReflex.act && !respawnGrace && cd.act === 'fight' && hpDrop < 3.5 && hostileDist < 10) ? 'fight' : 'flee' })() // 玩家重打只跑不还手; 重生连杀期/苦力怕7格内不打, 先退7格外
+        why = inLava ? '岩浆' : onFire ? '着火立刻离火找水/安全方块' : playerHit ? `玩家${lastAttacker.username}重打保命跑开不还手 血${Math.round(bot.health)}` : unknownHit ? lastAttacker.reason : creeperReflex.act ? creeperReflex.reason : rangedReflex.act ? rangedReflex.reason
           : `怪${hostile ? hostile.name : ''}${hostileDist.toFixed(1)}格/血${Math.round(bot.health)}/4秒掉${Math.round(hpDrop)}${hasStoneSword ? '' : '/没石剑'} | ${cd.reason}`
       }
-      else if (bot.food <= 6) { // 紧急食物最高优先, 中断一切: 有食物吃任何食物, 没食物立刻打猎采食
-        act = bot.inventory.items().some(i => FOODS.includes(i.name) || EMERGENCY_FOODS.includes(i.name)) ? 'eat' : 'hunt'
-        why = `饥饿${bot.food}紧急, ${act === 'eat' ? '吃任何食物保命' : '没食物立刻打猎采食'}`
+      else if (bot.food <= 6) { // 紧急食物: 有食物吃任何食物; 白天没食物打猎; 夜里没猎物在手边先垫高庇护(09:35夜猎被骷髅射死清零)
+        const hasFoodNow = bot.inventory.items().some(i => FOODS.includes(i.name) || EMERGENCY_FOODS.includes(i.name))
+        const preyNearReflex = Object.values(bot.entities || {}).some(e => e && e.position &&
+          ['pig', 'cow', 'sheep', 'chicken', 'rabbit'].includes(e.name) && e.position.distanceTo(pos()) <= 24)
+        act = hasFoodNow ? 'eat' : (isNight && !preyNearReflex ? 'hide' : 'hunt')
+        why = `饥饿${bot.food}紧急, ${act === 'eat' ? '吃任何食物保命' : act === 'hide' ? '夜里没猎物先垫高庇护天亮找食' : '没食物立刻打猎采食'}`
       }
-      else if (bot.food <= adaptive.eatFood && bot.inventory.items().some(i => FOODS.includes(i.name))) { act = 'eat'; why = `饥饿${bot.food}<=${adaptive.eatFood}, 本地反射立刻吃不走大模型等待` }
-      else if (bot.health < 16 && bot.food < 18 && bot.inventory.items().some(i => FOODS.includes(i.name))) { act = 'eat'; why = `残血${Math.round(bot.health)}/饥饿${bot.food}, 吃熟食顶到18+回血` }
+      else { const erd = eatReflexDecision({ hp: bot.health, food: bot.food, eatFood: adaptive.eatFood,
+          inventory: Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count])) })
+        if (erd.eat) { act = 'eat'; why = erd.reason } } // 只有生肉不触发: eat拒吃生肉, 反射打断只会把挖石合炉打断空转(01:06真机)
       // flee已卡住冷却(悬崖/树冠移不动)且怪不贴脸没掉血: 反射不再反复派flee占主线, 让develop脱困/发育
       if (act === 'flee' && !creeperReflex.act && fleeStuck && Date.now() < fleeStuck.until &&
           Math.hypot(pos().x - fleeStuck.x, pos().z - fleeStuck.z) < 4 &&
@@ -8202,7 +11393,9 @@ function attach (bot, opts = {}) {
       }
       if (!act) return
       const gate = reflexInterruptDecision({ currentName: current && current.name, currentPlanAction: currentPlan && currentPlan.action,
-        y: pos().y, hp: bot.health, inLava, hostileDist, hpDrop, rangedDist: rangedNear.length ? rangedNear[0].position.distanceTo(pos()) : null })
+        y: pos().y, hp: bot.health, inLava, hostileDist, hpDrop, unknownHit, playerHit,
+        creeperDist: creeperEnt ? creeperEnt.position.distanceTo(pos()) : null,
+        rangedDist: rangedNear.length ? rangedNear[0].position.distanceTo(pos()) : null })
       if (!gate.interrupt) { lastReflexAt = Date.now(); log('[保命反射] 不打断: ' + gate.reason); return }
       lastReflexAt = Date.now(); reflexBusy = true; reflexStartedAt = Date.now()
       const resume = current ? { name: current.name, args: current.args } : null
@@ -8216,7 +11409,7 @@ function attach (bot, opts = {}) {
       reflexPromise = (async () => {
         try {
           let reflexTimedOut = false
-          const r = await Promise.race([impl[act]({}, gen),
+          const r = await Promise.race([impl[act](act === 'flee' && playerHit ? { fromPlayer: lastAttacker.username } : {}, gen),
             sleep(reflexTimeoutMs(act)).then(() => { reflexTimedOut = true; return { ok: false, detail: `保命反射${act}超时${reflexTimeoutMs(act) / 1000}秒, 清寻路释放锁重评估` } })])
           if (reflexTimedOut && gen === generation) {
             generation++ // 旧反射gen失效, 迟到结果不回写不抢方向盘
@@ -8231,7 +11424,7 @@ function attach (bot, opts = {}) {
             else log('[回血] 怪还贴脸, 先不吃, 继续拉开距离')
           }
           return result(act, r.ok, r.detail)
-        } catch (e) { return result(act, false, '保命反射出错: ' + e.message) }
+        } catch (e) { logCoreCatch('reflex', e); logCoreCatch(act, e); return result(act, false, '保命反射出错: ' + e.message) }
       })()
       await reflexPromise
       reflexBusy = false; reflexPromise = null; reflexAct = null
@@ -8248,7 +11441,7 @@ function attach (bot, opts = {}) {
       } else if (queued && !current) {
         drainQueue() // 反射期间排队的普通技能等保命动作做完才开始, 不打断找食/逃跑
       }
-    } catch { reflexBusy = false; reflexPromise = null; reflexAct = null }
+    } catch (e) { logCoreCatch('reflex', e); reflexBusy = false; reflexPromise = null; reflexAct = null }
   }, 300)
   if (reflexTimer.unref) reflexTimer.unref()
   // 拟人化批次A modes: 300ms本地tick(保命hard由上面reflexTimer管, 这里只做micro/soft,
@@ -8261,6 +11454,14 @@ function attach (bot, opts = {}) {
     try {
       if (!bot.entity || !(bot.health > 0) || modeBusy || reflexBusy || oxygenBusy) return
       const now = Date.now()
+      if (bot.isSleeping) {
+        if (!globalThis.__bbSleepStartedAt) globalThis.__bbSleepStartedAt = now
+        const wd = bedWakeDecision({ isSleeping: true, timeOfDay: bot.time ? bot.time.timeOfDay : null,
+          elapsedMs: now - globalThis.__bbSleepStartedAt,
+          othersOnline: Object.keys(bot.players || {}).some(n => n !== bot.username),
+          currentSkill: current && current.name })
+        if (wd.wake) { modeBusy = true; try { await forceWake(wd.reason) } finally { modeBusy = false } return }
+      } else globalThis.__bbSleepStartedAt = 0
       const p = pos()
       if (!modeAnchor || p.distanceTo(modeAnchor) > 0.5) { modeAnchor = p.clone(); modeAnchorAt = now }
       const stillMs = now - modeAnchorAt
@@ -8413,7 +11614,9 @@ function attach (bot, opts = {}) {
         (c.dist <= 7 || ((/skeleton|stray|pillager|blaze|ghast|witch/.test(c.name || '') || heldKindOf(c.heldItem) === 'ranged') && c.dist <= 32)))
     return { at: now, hpBefore: lastKnownHp, candidates,
       velBefore: bot.entity && bot.entity.velocity ? { x: bot.entity.velocity.x, z: bot.entity.velocity.z } : { x: 0, z: 0 },
-      env: { inLava: !!(feet && feet.name === 'lava'), onFire: !!(bot.entity && bot.entity.metadata && bot.entity.metadata[0] & 1),
+      env: { isNight: !!(bot.time && bot.time.timeOfDay > 13000 && bot.time.timeOfDay < 23000),
+        hostileNear24: Object.values(bot.entities || {}).some(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(p) <= 24),
+        inLava: !!(feet && feet.name === 'lava'), onFire: !!(bot.entity && bot.entity.metadata && bot.entity.metadata[0] & 1),
         headSolid: !!(head && head.boundingBox === 'block' && !['air', 'cave_air', 'water', 'lava'].includes(head.name)),
         headInWater: !!(head && head.name === 'water'), oxygen: bot.oxygenLevel == null ? null : bot.oxygenLevel,
         food: bot.food, minVy: motionTrack.minVy, onGround: !!(bot.entity && bot.entity.onGround) } }
@@ -8434,7 +11637,7 @@ function attach (bot, opts = {}) {
       if (c.entity && c.entity.heldItem) c.heldItem = c.entity.heldItem.name
     }
     const src = classifyHitSource({ damage, hpBefore: snap.hpBefore, hpAfter: bot.health,
-      candidates: snap.candidates, env: snap.env, recentHits: hitHistory, now })
+      candidates: snap.candidates, env: snap.env, recentHits: hitHistory, now, hostileNear24: Object.values(bot.entities || {}).some(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(pos()) <= 24) })
     lastAttacker = src
     if (src.type === 'player' || src.type === 'mob') {
       hitHistory.push({ key: src.username || src.name, at: now, damage: damage || 0 })
@@ -8456,13 +11659,12 @@ function attach (bot, opts = {}) {
         const name = src.username
         if (ent) try { bot.lookAt(ent.entity.position.offset(0, 1.6, 0), true) } catch {}
         bot.setControlState('jump', true); setTimeout(() => { try { bot.setControlState('jump', false) } catch {} }, 350)
-        if (now - lastHitChatAt > 8000) {
-          lastHitChatAt = now
+        if (now - lastHitChatAt > 600000) {
           const noTease = (() => { try { return (loadMemory().noTeasePlayers || []).includes(name) } catch { return false } })()
           const lines = noTease
             ? [`哎 ${name} 别拍啦, 我干活呢`, `${name} 好啦好啦, 我不闹你, 你也别拍我啦`]
             : [`哎哟 ${name} 你偷袭我`, `嘿 ${name}, 等我发育好了再找你玩`, `${name} 别闹, 我正忙着呢`, `哎 ${name} 拍我干嘛, 我可看见你了`, `${name} 你手速挺快啊, 我都没反应过来`, `吓我一跳 ${name}, 还以为苦力怕来了`]
-          try { bot.chat(lines[Math.floor(Math.random() * lines.length)]) } catch {}
+          if (chatIfPlayers(lines[Math.floor(Math.random() * lines.length)], { key: 'player-tap' })) lastHitChatAt = now
         }
       } else if (src.type === 'player' && src.severity === 'heavy') {
         const name = src.username
@@ -8491,6 +11693,7 @@ function attach (bot, opts = {}) {
         }
       } else if (src.type === 'mob') {
         if (ent) try { bot.lookAt(ent.entity.position.offset(0, 1.2, 0), true) } catch {}
+        try { const sl = slangLine('hit', now % 997, { hp: bot.health }); if (sl) chatIfPlayers(sl, { key: 'slang-hit' }) } catch {} // 口语语料真调用: 被怪打带一句, hp<=6保命不玩梗
         // 反击还是逃由300ms保命反射按combatDecision接管, 这里只确认目标不乱打玩家
       }
     } catch {}
@@ -8518,10 +11721,35 @@ function attach (bot, opts = {}) {
         }, 350)
       } catch {}
     })
+    const lastInsultReplyAt = bot.__lastInsultReplyAt || (bot.__lastInsultReplyAt = new Map()) // 与bot.js聊天通道共享回骂冷却, 合并一句后不连发
+    const pendingInsult = bot.__pendingInsult || (bot.__pendingInsult = new Map()) // 冷却/残血/死亡时被压下的回骂记下补回, 不装没听见(15:45傻子撞冷却后死亡没回)
+    const flushPendingInsult = (user) => {
+      const pend = pendingInsult.get(user); if (!pend) return
+      if (Date.now() - pend.at > 120000) { pendingInsult.delete(user); return }
+      if (!(bot.health > 6) || (bot.players && !bot.players[user])) { pend.timer = setTimeout(() => flushPendingInsult(user), 3000); return }
+      pendingInsult.delete(user); lastInsultReplyAt.set(user, Date.now())
+      log('[聊天] 补回骂: 刚才冷却/保命/死亡压下的回骂现在补回')
+      try { bot.chat(pend.reply) } catch {}
+    }
+    bot.on('respawn', () => { lastInsultReplyAt.clear(); for (const u of [...pendingInsult.keys()]) setTimeout(() => flushPendingInsult(u), 2500) }) // 死亡重生清冷却, 待补回骂重生后补回
     // 玩家说别闹/别拍: 立刻停调皮并记住该玩家不喜欢被闹(以后对他只礼貌回应)
     bot.on('chat', (user, msg) => {
       try {
         if (!user || user === bot.username) return
+        // 玩家先骂才回骂; 骂+问在干嘛/状态先答再骂合并一句不报坐标, 骂+其他问题不抢答防连发
+        const ins = mergedInsultAnswerDecision(msg, { hp: bot.health, food: bot.food,
+          action: (currentPlan && currentPlan.action) || (current && current.name),
+          lastReplyAt: lastInsultReplyAt.get(user) || 0 })
+        if (ins.reply) { if (ins.insultIncluded) lastInsultReplyAt.set(user, Date.now()); log(`[聊天] ${ins.reason}`); try { bot.chat(ins.reply) } catch {}; return }
+        if (ins.suppress) return
+        if (ins.insult) { // 识别到骂但冷却/残血压下: 记下待补, 冷却到/重生后补回一句
+          const wait = Math.max(1500, 6000 - (Date.now() - (lastInsultReplyAt.get(user) || 0)) + 300)
+          const prev = pendingInsult.get(user); if (prev && prev.timer) clearTimeout(prev.timer)
+          const reply = INSULT_REPLY_LINES[Math.abs(user.length + msg.length) % INSULT_REPLY_LINES.length]
+          pendingInsult.set(user, { at: Date.now(), reply, timer: setTimeout(() => flushPendingInsult(user), wait) })
+          log(`[聊天] 识别玩家骂人未立即回(${ins.reason}), 记下待补回骂`)
+          return
+        }
         if (!/(别闹|不要闹|别拍我|不要拍|停下.*闹|闹.*停|不喜欢.*(闹|拍))/.test(String(msg || ''))) return
         const mem = loadMemory()
         mem.noTeasePlayers = [...new Set([...(mem.noTeasePlayers || []), user])]
@@ -8654,7 +11882,7 @@ function attach (bot, opts = {}) {
     try {
       tightenMovementsForHealth()
       if (!bot.entity || oxygenBusy || !bot.entity.onGround || Date.now() - lastEdgeStopAt < 1500) return
-      if (current && ['bridge', 'pillar', 'sneak', 'mine', 'craft', 'descend'].includes(current.name)) return // descend受控下降自带落点决策, 防掉洞急停会把人钉在崖边走不下去; develop/hunt/collect/flee 也防掉洞: 正式服追羊掉 y36 连死, 深坑急停优先于动作连贯
+      if (descendActive || (current && ['bridge', 'pillar', 'sneak', 'mine', 'craft', 'descend'].includes(current.name))) return // descend受控下降自带落点决策, 防掉洞急停会把人钉在崖边走不下去(2026-12-18树冠descend被develop外层名误拦循环); develop/hunt/collect/flee 也防掉洞
       const v = bot.entity.velocity; if (!v || Math.hypot(v.x, v.z) < 0.04) return
       // 按实际速度方向采样将进入的格子(不用朝向斜扫3格: 绕桥转弯时斜前方是峡谷会误停, 隔离实测)
       const sp = Math.hypot(v.x, v.z)
@@ -8668,7 +11896,7 @@ function attach (bot, opts = {}) {
       }
       if (danger) {
         lastEdgeStopAt = Date.now()
-        log(`[防掉洞] ${danger}, 急停潜行不盲走`)
+        log(`[sneak] 原因=edge_stop ${danger}, 急停潜行不盲走`)
         // 不清寻路目标: movements 本就不规划跳崖路径, 刹车后让寻路器自己绕; 手动冲刺靠清按键停
         bot.clearControlStates(); bot.setControlState('sneak', true); bot.setControlState('back', true)
         setTimeout(() => { try { bot.clearControlStates() } catch {} }, 700)
@@ -8676,6 +11904,22 @@ function attach (bot, opts = {}) {
     } catch {}
   }, 150)
   if (edgeTimer.unref) edgeTimer.unref()
+
+  // 潜行看门狗: 非白名单技能潜行超1秒强制松开+日志, 杜绝莫名下蹲残留
+  let sneakSince = 0
+  const sneakTimer = setInterval(() => {
+    try {
+      const sneaking = bot.controlState && bot.controlState.sneak
+      if (!sneaking) { sneakSince = 0; return }
+      if (!sneakSince) sneakSince = Date.now()
+      const allowed = current && ['bridge','sneak','flee'].includes(current.name)
+      if (!allowed && Date.now() - sneakSince > 1000) {
+        log(`[sneak] 强制松开莫名潜行(技能=${current ? current.name : '无'} 持续${Math.round((Date.now()-sneakSince)/1000)}秒)`)
+        bot.setControlState('sneak', false); sneakSince = 0
+      }
+    } catch {}
+  }, 500)
+  if (sneakTimer.unref) sneakTimer.unref()
   const suffTimer = setInterval(async () => {
     try {
       if (!bot.entity || oxygenBusy) return // 氧气上浮中头顶封堵由氧气逻辑找出口/告急挖, 不双头抢挖
@@ -8700,12 +11944,19 @@ function attach (bot, opts = {}) {
   }, 1000)
   if (suffTimer.unref) suffTimer.unref()
   // ---------- 运行器: 普通技能不互相打断(排队), 保命/强制抢占, 超时真停 ----------
-  let lastTaskLockLogAt = 0; let taskLockSuppressed = 0 // 任务锁拒绝日志10秒节流(00:17每秒上千次刷爆日志)
-  function logTaskLock (msg) {
-    const now = Date.now()
-    if (now - lastTaskLockLogAt < 10000) { taskLockSuppressed++; return }
-    log(msg + (taskLockSuppressed ? ` (10秒内已抑制${taskLockSuppressed}次同类拒绝)` : ''))
-    lastTaskLockLogAt = now; taskLockSuppressed = 0
+  const instantRecords = {}; const rejectLogState = {} // 瞬间返回熔断+拒绝日志节流(13:45刷8.2GB根因修复)
+  function logReject (key, msg) {
+    const d = throttledLogDecision(rejectLogState, key)
+    if (d.log) log(msg + (d.suppressed ? ` (10秒内已抑制${d.suppressed}次同类拒绝/瞬间返回)` : ''))
+  }
+  // 拒绝统一出口: 日志10秒节流 + 结果quiet不逐条刷 + 延迟退避返回(调用方紧循环被节流)
+  function rejectResult (name, key, detail, args) {
+    const bypass = !!(args && (args.playerCommand || args.force || args.urgent || args._resume))
+    const rec = bypass ? null : recordInstantReturn(instantRecords, instantKeyOf(name, args), 0, 'fail')
+    logReject(key, `[task-lock] ${detail}`)
+    const r = result(name, false, detail, { quiet: true })
+    if (!rec || !rec.waitMs) return r
+    return new Promise(res => setTimeout(() => res(r), rec.waitMs))
   }
   function drainQueue () {
     if (!queued || current) return
@@ -8713,37 +11964,66 @@ function attach (bot, opts = {}) {
     log(`[skill] 排队技能开始 ${q.name}`)
     run(q.name, q.args).then(q.resolve, q.resolve)
   }
-  function run (name, args = {}) { // 非 async: 重复派发直接返回同一 promise 合并
+  function run (name, args = {}) { globalThis.__bbLastAction={skill:name,at:Date.now()}; // Q5 flying证伪记最后技能
+    // 非 async: 重复派发直接返回同一 promise 合并
     if (name === 'stop') {
       stop()
       return result(name, true, '已停下, 排队技能已取消')
     }
-    if (!impl[name]) return result(name, false, '未知技能, 可用: ' + CATALOG.map(c => c.name).join(','))
+    if (!impl[name]) return rejectResult(name, 'unknown:' + name, '未知技能, 可用: ' + CATALOG.map(c => c.name).join(','), args)
+    // 未进服/未重生守卫(spawned=false): 不执行不空转, 退避等重生(13:28 spawned=False空转)
+    if (!bot.entity || !(bot.health > 0))
+      return rejectResult(name, 'spawned:' + name, `未进服/未重生(spawned=false), ${name}未执行, 退避等重生不空转`, null)
+    // 瞬间返回熔断门: 上次同技能瞬间返回未过退避期, 延迟到退避结束才返回拒绝(不延长退避, 到期后正常派发有机会真跑)
+    {
+      const nearHostile = Object.values(bot.entities || {}).some(e => e && HOSTILES.has(e.name) && e.position && e.position.distanceTo(pos()) < 24)
+      const bypass = !!(args && (args.playerCommand || args.force || args.urgent || args._resume)) ||
+        (name === 'flee' && (nearHostile || bot.health <= 12)) || (name === 'eat' && bot.food != null && bot.food <= 6)
+      const gate = instantBackoffDecision(instantRecords, instantKeyOf(name, args), Date.now(), { bypass })
+      if (gate.blocked) {
+        logReject('instant:' + name, `[task-lock] ${gate.reason}`)
+        const r = result(name, false, gate.reason, { quiet: true })
+        return new Promise(res => setTimeout(() => res(r), gate.waitMs))
+      }
+    }
     const cdGate = taskCooldownDecision(taskCooldowns, name, args)
-    if (cdGate.blocked) { log('[task-lock] ' + cdGate.reason); return result(name, false, cdGate.reason + '(冷却中未执行)') }
+    if (cdGate.blocked) return rejectResult(name, 'cooldown:' + name, cdGate.reason + '(冷却中未执行)', args)
     if (reflexBusy && reflexPromise && name === reflexAct) {
-      log(`[skill] 保命反射 ${name} 执行中, 重复派发合并, 不并发`)
+      logReject('reflex-dup:' + name, `[skill] 保命反射 ${name} 执行中, 重复派发合并, 不并发`)
       return reflexPromise
     }
     // 血/饥饿紧急先保命找食, AI派睡觉只会打断hunt空转等死(2026-12-17血1饥饿5反复sleep教训); 玩家明确指令除外
     if (name === 'sleep' && !(args && args.playerCommand) && bot.entity &&
         ((bot.food != null && bot.food <= 6) || (bot.health != null && bot.health > 0 && bot.health <= 8))) {
-      log(`[skill] 拦截 sleep: 血${Math.round(bot.health || 0)}饥饿${bot.food}紧急, 先吃东西/找食保命不睡觉`)
-      return result(name, false, `血${Math.round(bot.health || 0)}饥饿${bot.food}紧急, 先保命找食不睡觉`)
+      return rejectResult(name, 'sleep-gate', `拦截 sleep: 血${Math.round(bot.health || 0)}饥饿${bot.food}紧急, 先吃东西/找食保命不睡觉`, args)
+    }
+    // 氧气保命上浮/上岸中锁定(2026-12-20 06:56真机: 上岸途中面板派develop打断goto, 又回水里循环)
+    if (oxygenBusy && !(args && args.playerCommand)) {
+      return rejectResult(name, 'oxygen-lock:' + name, `任务锁定: 氧气保命没做完, ${name}未执行, 上岸后恢复`, args)
     }
     // 保命反射执行中锁定: 普通技能拒绝不排队, 做完保命再重新决策, 不来回跳
+    // (13:28-13:45 flee反射占用时调用方紧循环派develop瞬间拒绝刷8.2GB: 拒绝延迟退避+日志节流)
     if (reflexBusy && reflexAct && name !== reflexAct && skillPriority(name, args) < 3 && !(args && args.playerCommand)) {
-      logTaskLock(`[task-lock] 保命反射 ${reflexAct} 执行中, 锁定做完再切换, 拒绝 ${name} 不排队`)
-      return result(name, false, `任务锁定: 保命反射${reflexAct}没做完, ${name}未执行, 做完再重新决策`)
+      return rejectResult(name, 'reflex-lock:' + name, `任务锁定: 保命反射${reflexAct}没做完, ${name}未执行, 做完再重新决策`, args)
     }
-    const decision = dispatchDecision(current && current.name, name, args)
+    // 庇护门禁: 主线/面板派flee不抢占正在挖洞垫高的respawn_safe/hide(02:40连死根因, 见shelterFleeGateDecision);
+    // 玩家指令/贴脸/苦力怕<7格仍放行。拒绝带退避, 调用方不紧循环刷派发。
+    if (name === 'flee' && current && current.name === 'develop' && !(args && (args.playerCommand || args.force || args.fromPlayer))) {
+      const hGate = nearestHostile(16)
+      const cGate = Object.values(bot.entities || {}).filter(e => e && e.name === 'creeper' && e.position)
+        .sort((x, y) => x.position.distanceTo(pos()) - y.position.distanceTo(pos()))[0]
+      const sg = shelterFleeGateDecision({ currentName: 'develop', currentPlanAction: currentPlan && currentPlan.action,
+        hostileDist: hGate ? hGate.position.distanceTo(pos()) : null,
+        creeperDist: cGate ? cGate.position.distanceTo(pos()) : null })
+      if (sg.block) return rejectResult(name, 'shelter-flee-gate', `任务锁定: ${sg.reason}, flee未执行庇护做完再决策`, args)
+    }
+    const decision = dispatchDecision(current && current.name, name, args, currentPlan && currentPlan.action)
     if (decision === 'duplicate') {
-      log(`[skill] ${name} 已在执行, 重复派发合并, 不打断`)
+      logReject('duplicate:' + name, `[skill] ${name} 已在执行, 重复派发合并, 不打断`)
       return current.promise
     }
     if (decision === 'locked') {
-      logTaskLock(`[task-lock] ${current.name} 执行中锁定做完再切换, 拒绝 ${name} 不排队`)
-      return result(name, false, `任务锁定: ${current.name}没做完, ${name}未执行, 做完/失败/超时后再重新决策`)
+      return rejectResult(name, 'locked:' + name, `任务锁定: ${current.name}没做完, ${name}未执行, 做完/失败/超时后再重新决策`, args)
     }
     // 打断收尾: 带贵重/夜晚且有家, 先go_home存仓再切换(原技能排队, 不丢)
     if (decision === 'preempt' && current && !args._wrapped && skillPriority(name, args) < 3) {
@@ -8794,11 +12074,14 @@ function attach (bot, opts = {}) {
           const mem = loadMemory(); recordGoHomeFailure(mem, args.reason || '回家', r.detail); saveMemory(mem)
         }
         recordTaskOutcome(taskCooldowns, name, args, !!r.ok)
+        recordInstantReturn(instantRecords, instantKeyOf(name, entry.args), Date.now() - entry.startedAt, r.verdict || (r.ok ? 'success' : 'fail')) // 瞬间partial/noop/fail熔断, 长跑/success清零
         const evidence = evidenceText(snapBefore, evidenceSnapshot())
         behaviorLog(r.ok ? '完成' : '失败', name, `${r.detail} 证据=${evidence}`)
         return result(name, r.ok, r.detail, { verdict: r.verdict, evidence })
       } catch (e) {
+        logCoreCatch(name, e) // flee/eat/smelt等核心技能出错计数节流
         recordTaskOutcome(taskCooldowns, name, args, false)
+        recordInstantReturn(instantRecords, instantKeyOf(name, entry.args), Date.now() - entry.startedAt, 'fail')
         if (name === 'go_home') { const mem = loadMemory(); recordGoHomeFailure(mem, args.reason || '回家', '出错: ' + e.message); saveMemory(mem) }
         log(`[skill-error] ${name} ${(e && e.stack || e.message || e).toString().split('\n').slice(0, 3).join(' | ')}`)
         return result(name, false, '出错: ' + e.message,
@@ -8818,13 +12101,13 @@ function attach (bot, opts = {}) {
     try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
   }
 
-  return { run, stop, state, catalog: CATALOG, current: () => current, vehicleState: () => checkVehicleState('外部查询'), dismountVehicle }
+  return { run, stop, state, catalog: CATALOG, current: () => current, vehicleState: () => checkVehicleState('外部查询'), dismountVehicle, moveToShore: () => moveToShore(generation) }
 }
 
 module.exports = { attach, CATALOG,
-  _test: { classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
-    recordChestInMemory, findChestsForItem, developPlan, mainlineProgress, progressScore, progressAuditDecision, treeColsMerge, axeBootstrapDecision, digLineClear, digGate, digCheck, digDetourSpots, digDetourDecision, pickTierOf, requiredPickTier, pickaxeGateDecision, classifyDeath, deathLesson, mergeLesson, deathThresholds, classifyHitSource, heldKindOf, attackerText, creeperReflexDecision, rangedReflexDecision, coverSpotPick, combatDecision, weaponAttackSpeed, attackCharge, attackChargeWaitMs, critGate, attackMoveDecision, CRIT_CHARGE_MIN, mineMethod, orePickable, ORE_PRIORITY, stoneKitPlan, dryExposedTarget, craftTablePlan, tableSpotPick, dispatchDecision, skillPriority, TASK_STATES, taskStateOf, taskCooldownKey, taskCooldownDecision, recordTaskOutcome, collectWhitelistDecision, stuckWatchdogDecision, chestCategory, CHEST_CATEGORIES, campPlaceOf, hasCampPlace, campBuiltOf, campColumnFlat, campBuiltDecision, campBedOf, recordCampBed, chestStoreDecision, campChestCandidates, emptyCampChestReclaimList, CAMP_CHEST_SLOTS, cookedFoodCount, foodReserveStatus, travelGate, homeStatus, buildGate, protectedSpots, nearHome, mineSitePlan, isProtectedPos, isManMadeBlock, isNaturalDigBlock, mineSupplyGate, mineEntrancePlan, ensureMineRegistry, mineFinishReason, mineLayerPlan, patchMaterial, classifyLeak, leakDecision, patchPriority, MINE_PATCH_MATERIALS, furnaceRecord, furnaceDue, upsertFurnace, fuelCountFor, fuelCapacity, fuelPlan, smeltFuelDecision, furnaceInterruptDecision, cookBatchDecision, leafForageDecision, huntSearchCandidates, huntSearchPick, huntPreySpotPick, huntStepTarget, huntPreyAllowed, huntEmergencyPlan, huntExploreDecision, huntGateDecision, campWoolHuntDecision, reserveWorkGateDecision, reflexResumeDecision, fleeLegPlan, fleeStuckDecision, junkExcess, dropWorthPicking, JUNK_CAPS, stoneCollectFallbackPlan, chestLootPlan, armorScore, armorPlan, enchantLevels, armorContextFrom, armorContextBonus, holdArmorContext, PLACE_CATEGORIES, placeCategoryOf, recordPlace, findPlaces, recordRoute, findRoute, routeGate, woolForBed, cleanChatText, chatCategory, chatGate,
+  _test: { chestAccessDecision, chestPlanGate, classifyItem, keepCount, depositPlan, inventorySummary, itemsText,
+    recordChestInMemory, chestSummaryOrder, chestItemsForPlan, findChestsForItem, retrieveFoodOrder, retrieveFoodPick, bedsideChestList, retrieveFoodProofDecision, safetyArbiterDecision, mainAnchorDecision, huntLeashDecision, flyingKickLogDecision, HUNT_LEASH, RETRIEVE_FOODS, noPathEscapeDecision, maxDropTightenDecision, retrieveApproachPlan, manualStepDirs, digLeavesOnlyBlock, developPlan, developPlanRaw, retrieveFailActive, retrieveFailRecord, feasibleSet, developEarlyStageCheck, DEVELOP_EARLY_STAGES, mainlineProgress, progressScore, progressAuditDecision, treeColsMerge, axeBootstrapDecision, wholeTreeDecision, treeConnectedLogs, trenchEscapeDecision, digLineClear, digGate, digCheck, digDetourSpots, digDetourDecision, pickTierOf, requiredPickTier, pickaxeGateDecision, classifyDeath, deathLesson, mergeLesson, deathThresholds, classifyHitSource, playerFleeDecision, heldKindOf, attackerText, creeperReflexDecision, rangedReflexDecision, combatPillarDecision, burrowGateDecision, burrowShieldDecision, naturalCaveDecision, shadeDecision, hpDropWindow, coverSpotPick, coverHideDecision, combatDecision, weaponAttackSpeed, attackCharge, attackChargeWaitMs, chargeSwitchDecision, critGate, attackMoveDecision, combatThrottleDecision, CRIT_CHARGE_MIN, mineMethod, orePickable, mineDepthDecision, mineRegularDecision, veinDigDecision, ORE_PRIORITY, stoneKitPlan, dryExposedTarget, craftTablePlan, bedCraftPlan, tableSpotPick, dispatchDecision, skillPriority, TASK_STATES, taskStateOf, taskCooldownKey, taskCooldownDecision, recordTaskOutcome, instantBackoffWaitMs, instantKeyOf, recordInstantReturn, instantBackoffDecision, throttledLogDecision, INSTANT_RETURN_MS, collectWhitelistDecision, stuckWatchdogDecision, chestCategory, CHEST_CATEGORIES, campPlaceOf, hasCampPlace, campBuiltOf, campColumnFlat, campBuiltDecision, campAestheticDecision, campMaterialPick, scaffoldRecordDecision, scaffoldCleanupDecision, scaffoldHeuristicDecision, campBedOf, recordCampBed, storeAnchorOf, storeAnchorChoice, chestSpotCandidateOk, chestSpotClearableOk, campChestOffsets, chestStoreDecision, campChestCandidates, emptyCampChestReclaimList, CAMP_CHEST_SLOTS, cookedFoodCount, foodReserveStatus, travelGate, homeStatus, buildGate, protectedSpots, nearHome, mineSitePlan, isProtectedPos, isManMadeBlock, isNaturalDigBlock, mineSupplyGate, equippedItems, mergeEquippedIntoMap, torchPlanDecision, mineEntrancePlan, ensureMineRegistry, mineFinishReason, mineLayerPlan, patchMaterial, classifyLeak, leakDecision, patchPriority, MINE_PATCH_MATERIALS, furnaceRecord, furnaceDue, furnaceBusyDecision, upsertFurnace, fuelCountFor, fuelCapacity, fuelPlan, smeltFuelDecision, furnaceInterruptDecision, cookBatchDecision, leafForageDecision, huntSearchCandidates, huntSearchPick, huntPreySpotPick, dangerSpotRecord, dangerSpotNear, dangerActiveDecision, dangerArmedDecision, skillFallbackDecision, SKILL_FALLBACK, huntStepTarget, huntPreyAllowed, duplicateToolPlan, craftDuplicateGate, huntEmergencyPlan, huntReturnCampFirstDecision, forageScanDecision, forageTriedAfterMove, huntRelocateDecision, huntExploreDecision, campSignalDecision, relocateCampDecision, dawnWindowDecision, ironShieldGateDecision, coreCatchDecision, CORE_CATCH_PATHS, BEDSIDE_CHEST_RADIUS, storeFoodDecision, bedPlaceDecision, respawnEscapeDecision, retrieveFoodDecision, rebuildWoodToolsDecision, campChestFoodOf, zeroProgressDecision, zeroProgressKey, zeroProgressGain, stoneStairRelocateDecision, retrieveFoodReachable, zeroCooldownReplacement, inWaterDecision, waterReentryDecision, gotoWaterStuckDecision, shoreShelterDecision, landComponentSize, shoreLandDecision, mojibakeChatDecision, preyBlacklistPrune, preyBlacklisted, preyBlacklistAdd, PREY_BLACKLIST_TTL_MS, KEEP_COOKED, eatCookedDecision, eatReflexDecision, lowHpGatherDecision, lowHpNoFoodDecision, armedFaceDecision, huntGateDecision, huntRangedGateDecision, huntHostileGateDecision, huntChaseAbortDecision, campWoolHuntDecision, reserveWorkGateDecision, reflexResumeDecision, fleeLegPlan, fleeStuckDecision, fleeNoProgressDecision, junkExcess, dropWorthPicking, JUNK_CAPS, stoneCollectFallbackPlan, chestLootPlan, armorScore, armorPlan, enchantLevels, armorContextFrom, armorContextBonus, holdArmorContext, PLACE_CATEGORIES, placeCategoryOf, recordPlace, findPlaces, recordRoute, findRoute, routeGate, woolForBed, cleanChatText, chatCategory, chatGate, slangLine, SLANG_LINES, playerInsultDecision, INSULT_REPLY_LINES, mergedInsultAnswerDecision, activityTextOf,
     migrateHome, homeLoopDecision, houseMaterialGate, houseSiteCheck, houseCompleteness, shelterGate, skillTimeoutMs, reflexTimeoutMs, interruptWrapDecision, HOUSE_NEEDS,
     goHomeReasonKey, goHomeCooldown, recordGoHomeFailure, clearGoHomeFailure, valuableHomeReason, collectSearchRadius, GO_HOME_COOLDOWN_MS, VALUABLE_HOME_MIN,
     invDiff, verdictCount, judgeSnapshot, judgeTransfer, evidenceText,
-    campClosureDecision, sleepWaitDecision, deathDropClearDecision, deathDropValueDecision, reflexInterruptDecision, deathStreakUpdate, respawnSafetyDecision, oxygenDecision, airExitScore, chooseAirExit, airPocketKind, isDiggableCeiling, OXYGEN_MAX, OXYGEN_TRIGGER, OXYGEN_RECOVER, OXYGEN_EMERGENCY, modeDecision, smoothLookStep, lookAngles, wrapAngle, sprintDecision, followOffset, followStandPoint, CRITICAL_SKILLS, fallVerdict, fallDamageFor, movementsConfig, scanLanding, LANDING_HAZARDS, vehicleStaleDecision, descentDecision, waterDropReflexDecision, waterPlaceableLanding } }
+    campClosureDecision, sleepWaitDecision, bedWakeDecision, blockedChatDecision, chatCategory, chatGate, nightShelterDecision, huntWaterSegmentDecision, huntReturnCampDecision, huntReturnDetourTarget, combatWeaponReady, armedHeldItem, furnacePrereqDecision, campUnreachableRelocateDecision, knownBedSleepDecision, lowHpChestFoodDecision, pillarTopDecision, burrowShelterDecision, burrowResultDecision, hideShelteredDecision, respawnShelterDecision, pillarPlaceDecision, deathDropClearDecision, deathDropValueDecision, deathDropRecoverDecision, reflexInterruptDecision, reflexCooldownDecision, reflexHitFreshDecision, shelterFleeGateDecision, huntZeroIncrementDecision, orePreemptDecision, deathStreakUpdate, respawnSafetyDecision, oxygenDecision, airExitScore, chooseAirExit, airPocketKind, isDiggableCeiling, OXYGEN_MAX, OXYGEN_TRIGGER, OXYGEN_RECOVER, OXYGEN_EMERGENCY, modeDecision, smoothLookStep, lookAngles, wrapAngle, sprintDecision, followOffset, followStandPoint, CRITICAL_SKILLS, fallVerdict, fallDamageFor, movementsConfig, bridgeDecision, sneakDecision, SNEAK_ALLOWED, nightActivityDecision, scanLanding, LANDING_HAZARDS, vehicleStaleDecision, descentDecision, waterDropReflexDecision, waterPlaceableLanding } }
