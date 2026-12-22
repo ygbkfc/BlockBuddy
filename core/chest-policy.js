@@ -1,26 +1,42 @@
 'use strict'
-// 箱子叫拿才拿(业主2026-12-23拍板, 推翻食物闭环优先):
-// 全局禁止自主拿箱物; 玩家明确叫拿才拿。存粮同样保守处理:
-// 自主存/取/看箱一律拦, 只有玩家明确指令(playerCommand且explicitChest)放行。
-// 理由: 箱子可能是玩家的, 自主存取都会动别人东西; 食物靠随身+打猎, 不靠箱。
+// 箱子边界(业主+DeepSeek 2026-12-23修正, 推翻全拦):
+// 自己的箱子(自己合成自己放下, memory标记owner=bot)自主存取看;
+// 玩家的箱子要同意: 存/取须玩家明确指令(playerCommand且explicitChest);
+// 未知箱子默认当玩家的: 可看并报告, 拿/存要问。
 const CHEST_ACTIONS = new Set([
   'retrieve', 'retrieve_food', 'retrieve_material',
   'store', 'store_food', 'inspect_chest', 'pack'
 ])
+function chestOwnerOf (chest) {
+  if (!chest || typeof chest !== 'object') return null
+  return chest.owner === 'bot' ? 'bot' : (chest.owner || null)
+}
 function chestAccessDecision (st = {}) {
   const action = st.action || st.skill || ''
   if (!CHEST_ACTIONS.has(action)) return { allow: true, chest: false, reason: '非箱子动作' }
-  const explicit = !!(st.playerCommand && st.explicitChest)
-  if (explicit) return { allow: true, chest: true, reason: '玩家明确叫拿/叫存, 放行' }
-  return { allow: false, chest: true,
-    reason: `箱子叫拿才拿: ${action}无玩家明确指令, 自主存取看箱禁止` }
+  const owner = st.owner != null ? st.owner : chestOwnerOf(st.chest)
+  if (action === 'inspect_chest') return { allow: true, chest: true, owner, take: !!(st.playerCommand && st.explicitChest) || owner === 'bot',
+    reason: '未知/玩家箱子可看并报告, 拿要玩家同意' }
+  if (owner === 'bot') return { allow: true, chest: true, owner, reason: '自己的箱子(owner=bot)自主存取' }
+  if (st.playerCommand && st.explicitChest) return { allow: true, chest: true, owner, reason: '玩家明确叫拿/叫存, 放行' }
+  return { allow: false, chest: true, owner,
+    reason: `非自己箱子(owner=${owner || '未知, 默认玩家'}): ${action}须玩家明确指令, 不自主存取` }
 }
-// develop计划层: 命中箱子动作改就地找食/砍树推进, 不派箱子动作也不空转
+// develop计划层: 存粮进自己箱子(没有就自己放一个标记owner=bot)自主派;
+// 取食/取材只认自己箱子清单(chestFood/chestItems已按owner=bot过滤), 有货才派, 无货改打猎/砍树不空转
 function chestPlanGate (plan = {}, st = {}) {
-  const d = chestAccessDecision({ action: plan.action, playerCommand: st.playerCommand || plan.playerCommand, explicitChest: st.explicitChest || plan.explicitChest })
-  if (d.allow) return plan
+  const action = plan.action
+  if (!CHEST_ACTIONS.has(action)) return plan
+  const explicit = !!((st.playerCommand || plan.playerCommand) && (st.explicitChest || plan.explicitChest))
+  if (explicit || action === 'inspect_chest' || action === 'store' || action === 'store_food' || action === 'pack') return plan
+  const ownFood = st.ownChestFood != null ? st.ownChestFood : st.chestFood
+  const ownItems = st.ownChestItems || st.chestItems
+  const hasOwn = action === 'retrieve_food' ? (ownFood > 0)
+    : action === 'retrieve_material' ? !!(ownItems && Object.values(ownItems).some(v => v > 0))
+    : st.ownChest === true
+  if (hasOwn) return plan
   const fallback = (st.food != null && st.food <= 12) ? 'hunt' : 'collect_log'
-  return { action: fallback, stage: plan.stage, chestBlocked: plan.action,
-    reason: `${d.reason}; 改${fallback === 'hunt' ? '打猎找食' : '砍树推进'}, 食物靠随身不靠箱` }
+  return { action: fallback, stage: plan.stage, chestBlocked: action,
+    reason: `自己箱子里没货(${action}), 玩家/未知箱子不自主拿; 改${fallback === 'hunt' ? '打猎找食' : '砍树推进'}` }
 }
-module.exports = { CHEST_ACTIONS, chestAccessDecision, chestPlanGate }
+module.exports = { CHEST_ACTIONS, chestOwnerOf, chestAccessDecision, chestPlanGate }

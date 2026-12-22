@@ -442,7 +442,7 @@ function chestSummaryOrder (chests = [], pos = null, limit = 30) {
 function chestItemsForPlan (chests = [], pos = null, bed = null) {
   const acc = {}
   for (const c of (Array.isArray(chests) ? chests : [])) {
-    if (!c || c.x == null) continue
+    if (!c || c.x == null || c.owner !== 'bot') continue // 计划只算自己箱子, 玩家/未知不自主取
     const anchor = bed || pos
     const d = anchor ? Math.hypot(c.x - anchor.x, c.z - anchor.z) : 0
     for (const [n, v] of Object.entries(c.items || {})) {
@@ -453,7 +453,7 @@ function chestItemsForPlan (chests = [], pos = null, bed = null) {
   }
   return acc
 }
-function recordChestInMemory (mem, chestPos, itemsMap, note, category) {
+function recordChestInMemory (mem, chestPos, itemsMap, note, category, owner) {
   if (!mem || typeof mem !== 'object') mem = {}
   if (!Array.isArray(mem.chests)) mem.chests = []
   if (!Array.isArray(mem.places)) mem.places = []
@@ -464,13 +464,14 @@ function recordChestInMemory (mem, chestPos, itemsMap, note, category) {
   let entry = mem.chests.find(c => c.x === x && c.y === y && c.z === z)
   if (!entry) { entry = { x, y, z }; mem.chests.push(entry) }
   entry.items = items; entry.updatedAt = updatedAt
+  if (owner) entry.owner = owner // 自己合成放下标记owner=bot; 未标记默认玩家箱子
   if (category && CHEST_CATEGORIES[category]) entry.category = category
   if (!entry.category) {
     const first = Object.keys(items)[0]
     // 空箱不默认标杂物箱: 标了杂物后食物/工具存物不认它又新建, 地上留一排空箱(截图教训); 空箱未分类可被任何分类复用收编
     if (first) entry.category = chestCategory(first)
   }
-  entry.note = note || `${entry.category ? CHEST_CATEGORIES[entry.category] : '储物箱'}(自己放的, 不是建房)`
+  entry.note = note || `${entry.category ? CHEST_CATEGORIES[entry.category] : '储物箱'}(${entry.owner === 'bot' ? '自己放的' : '未知归属默认玩家'}, 不是建房)`
   const placeNote = `y=${y}; 分类=${entry.category ? CHEST_CATEGORIES[entry.category] : '未分类空箱可复用'}; 物品: ${itemsText(items)}`
   const placeName = entry.category ? CHEST_CATEGORIES[entry.category] : '储物箱'
   mem.places = mem.places.filter(p => !(p.x === x && p.z === z && p.name !== placeName &&
@@ -840,11 +841,11 @@ function recordCampBed (mem = {}, pos, name) {
   return bed
 }
 function chestIsEmpty (c) { return !c || !c.items || Object.values(c.items).every(v => !(v > 0)) }
-function chestIsOwn (c) { return !!c && !/发现/.test(String(c.note || '')) }
+function chestIsOwn (c) { return !!c && c.owner === 'bot' } // 未标记默认玩家, 不靠note猜
 function campChestCandidates (mem = {}, category, camp) {
   if (!camp) return []
   return (Array.isArray(mem.chests) ? mem.chests : [])
-    .filter(c => c && c.x != null && Math.hypot(c.x - camp.x, c.z - camp.z) <= CAMP_CHEST_RADIUS)
+    .filter(c => c && c.owner === 'bot' && c.x != null && Math.hypot(c.x - camp.x, c.z - camp.z) <= CAMP_CHEST_RADIUS) // 存粮只复用自己箱子
     .map(c => {
       const empty = chestIsEmpty(c)
       const rank = c.category === category && !empty ? 0
@@ -1076,7 +1077,7 @@ function campChestFoodOf (mem = {}, botPos = null) {
   const bed = campBedOf(mem); const camp = bed || campPlaceOf(mem)
   let campFood = 0, nearFood = 0, nearestDist = null
   for (const c of (Array.isArray(mem.chests) ? mem.chests : [])) {
-    if (!c || c.x == null) continue
+    if (!c || c.x == null || c.owner !== 'bot') continue // 箱粮只算自己箱子
     const n = Object.entries(c.items || {}).filter(([k]) => /^(cooked_|bread|baked_potato)/.test(k)).reduce((x, [, v]) => x + v, 0)
     if (!n) continue
     const dCamp = camp ? Math.hypot(c.x - camp.x, c.z - camp.z) : 9999
@@ -1107,7 +1108,7 @@ function bedsideChestList (mem = {}) {
   const bed = campBedOf(mem); const camp = bed || campPlaceOf(mem)
   if (!camp) return { anchor: null, chests: [], items: {}, cooked: 0 }
   const chests = (Array.isArray(mem.chests) ? mem.chests : [])
-    .filter(c => c && c.x != null && Math.hypot(c.x - camp.x, c.z - camp.z) <= BEDSIDE_CHEST_RADIUS)
+    .filter(c => c && c.owner === 'bot' && c.x != null && Math.hypot(c.x - camp.x, c.z - camp.z) <= BEDSIDE_CHEST_RADIUS) // 床边清单只认自己箱子
   const items = {}
   for (const c of chests) for (const [n, v] of Object.entries(c.items || {}))
     if (v > 0) items[n] = (items[n] || 0) + v
@@ -4086,7 +4087,7 @@ function developPlanRaw (st = {}) {
  * 每个计划动作先过可行集, 危险/不可行(夜猎远猎/有怪外出/没镐挖铁/残血远猎)
  * 根本不生成, 按效用分换安全候选, 不再靠事后拦截补边界。 */
 function developPlan (st = {}) {
-  const plan = chestPlanGate(developPlanRaw(st), st) // 箱子叫拿才拿: 自主计划不派存取看箱
+  const plan = chestPlanGate(developPlanRaw(st), st) // 箱子按归属: 自己箱自主存取, 玩家/未知不自主拿
   const args = { ore: plan.ore, item: plan.item, nearOnly: !!st.preyNear }
   const action = plan.action === 'mine_diamond' ? 'mine' : plan.action
   const checkArgs = plan.action === 'mine_diamond' ? { ore: 'diamond_ore' } : args
@@ -5316,9 +5317,9 @@ function attach (bot, opts = {}) {
     globalThis.__bbHuntZeroStreak = n
     const mem = loadMemory(); mem.huntZeroStreak = n; saveMemory(mem)
   }
-  function updateChestMemory (chestPos, itemsMap, note, category) {
+  function updateChestMemory (chestPos, itemsMap, note, category, owner) {
     const mem = loadMemory()
-    const entry = recordChestInMemory(mem, chestPos, itemsMap, note, category)
+    const entry = recordChestInMemory(mem, chestPos, itemsMap, note, category, owner)
     saveMemory(mem)
     return entry
   }
@@ -5333,7 +5334,7 @@ function attach (bot, opts = {}) {
     try {
       const mem = loadMemory()
       return chestSummaryOrder(mem.chests, pos())
-        .map(c => ({ x: c.x, y: c.y, z: c.z, category: c.category || null, items: c.items || {}, updatedAt: c.updatedAt || null }))
+        .map(c => ({ x: c.x, y: c.y, z: c.z, category: c.category || null, owner: c.owner || null, items: c.items || {}, updatedAt: c.updatedAt || null }))
     } catch { return [] }
   }
 
@@ -7494,6 +7495,7 @@ function attach (bot, opts = {}) {
         if (!item) { fnOk[key] = false; continue }
         const r = await placeBlockAt(spot, item.name)
         fnOk[key] = r.ok
+        if (key === 'chest' && r.ok) updateChestMemory(spot, {}, null, 'misc', 'bot') // 自己放下立刻标记owner=bot
         if (!r.ok) log(`[build] 入驻${key}失败: ${r.detail}`)
       }
       let torches = 0
@@ -9948,10 +9950,10 @@ function attach (bot, opts = {}) {
       let detail = `背包整理实查(移动${r.moves}次 合并${r.mergedOk ? '完' : '未完'} 错位${r.misplaced}格): ${r.summary.text}`
       let autoStoreOk = true
       // 背包满(空位<=1)自动把材料存进箱子腾地方, 工具/食物/火把留随身
-      if ((r.summary.freeSlots <= 1 || duplicateToolPlan(bot.inventory.items()).length) && a.autoStore !== false && a.playerCommand && a.explicitChest && !loadMemory().packedForTravel && gen === generation) {
+      if ((r.summary.freeSlots <= 1 || duplicateToolPlan(bot.inventory.items()).length) && a.autoStore !== false && !loadMemory().packedForTravel && gen === generation) {
         const plan = depositPlan(bot.inventory.items(), { allMaterials: true })
         if (plan.length) {
-          const s = await impl.store({ allMaterials: true, playerCommand: true, explicitChest: true }, gen)
+          const s = await impl.store({ allMaterials: true }, gen) // 存自己箱子自主
           autoStoreOk = s.ok
           detail += `; 自动存多余工具/材料: ${s.detail}`
         }
@@ -9960,7 +9962,7 @@ function attach (bot, opts = {}) {
       return { ok: orgOk, verdict: orgOk ? 'success' : 'partial', detail, summary: r.summary }
     },
     async store (a, gen) {
-      { const cd = chestAccessDecision({ action: 'store', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
+      { const cd = chestAccessDecision({ action: 'store', owner: 'bot' }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } } // store只复用/新建自己箱子
       // 分类箱只放营地: 没营地/回不了营地/已打包赶路一律不沿途放箱子; 一类一箱固定槽位, 空箱复用收编
       if (loadMemory().packedForTravel && !a.force) {
         return { ok: false, detail: '已打包赶路, 不存箱也不沿途乱放箱子; 到达安家后再存' }
@@ -10030,6 +10032,7 @@ function attach (bot, opts = {}) {
             const placed = await placeBlockAt(spot, 'chest')
             if (!placed.ok) { results.push(`${CHEST_CATEGORIES[cat]}营地槽位放不下: ${placed.detail}, 不换地方乱放`); break }
             chestPos = spot
+            updateChestMemory(spot, {}, null, cat, 'bot') // 放下那刻标记owner=bot进memory, 重启可区分
             log(`[skill] ${CHEST_CATEGORIES[cat]}放在营地固定槽位 ${chestPos.x},${chestPos.y},${chestPos.z}`)
           }
         }
@@ -10049,7 +10052,7 @@ function attach (bot, opts = {}) {
         detail: (results.join(' | ') || '没存进去') + ` [分类存好${catsOk}/${cats.length}]` + (reclaimed ? ` 回收营地空箱x${reclaimed}` : '') }
     },
     async inspect_chest (a, gen) {
-      { const cd = chestAccessDecision({ action: 'inspect_chest', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
+      const inspectCd = chestAccessDecision({ action: 'inspect_chest', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!inspectCd.allow) return { ok: false, verdict: 'blocked', detail: inspectCd.reason } // 未知可看报告, take才拿
       // 没标记箱子打开看: 有用基础物拿, 贵重不拿, 标记记录坐标+剩余清单
       const mem0 = loadMemory()
       const known = new Set((mem0.chests || []).map(c => `${c.x},${c.y},${c.z}`))
@@ -10068,7 +10071,7 @@ function attach (bot, opts = {}) {
         win = await openChestWindow(blk)
         const inside = readContainerItems(win)
         const insideMap = aggregateToMap(inside) // 槽引用会被取物改写, 先拍快照
-        const plan = chestLootPlan(inside, {})
+        const plan = inspectCd.take ? chestLootPlan(inside, {}) : { take: [], leave: inside } // 未知默认玩家: 只看报告不拿, 玩家叫拿才拿有用物
         const invBeforeInspect = windowInvMap(win)
         for (const t of plan.take) {
           const takeN = Math.min(t.count, inventorySpaceFor(t.name))
@@ -10082,17 +10085,17 @@ function attach (bot, opts = {}) {
         const taken = Object.entries(invDiff(invBeforeInspect, windowInvMap(win)).gained)
           .map(([k, v]) => `${k}x${v}`)
         await closeChestWindow(win); win = null
-        updateChestMemory(chestPos, aggregateToMap(after), `发现的没标记箱子已检查标记, 拿了有用基础物[${taken.join(',') || '无'}], 贵重/用不上的留着不拿别人贵重物品`)
+        updateChestMemory(chestPos, aggregateToMap(after), `发现的未知箱子已看并报告(默认玩家, 未标记owner), ${inspectCd.take ? '玩家同意拿了[' + (taken.join(',') || '无') + ']' : '没拿, 拿要问玩家'}`)
         const mem = loadMemory(); if (!Array.isArray(mem.places)) mem.places = []
         if (!mem.places.some(pl => pl.name === '发现箱子' && pl.x === chestPos.x && pl.z === chestPos.z))
           mem.places.push({ name: '发现箱子', x: chestPos.x, y: chestPos.y, z: chestPos.z, category: 'other', note: `y=${chestPos.y}; 已检查标记, 剩余: ${itemsText(aggregateToMap(after))}`, at: new Date().toISOString() })
         saveMemory(mem)
         log(`[chest] 没标记箱子 ${chestPos.x},${chestPos.y},${chestPos.z} 里面[${itemsText(aggregateToMap(inside))}] 拿[${taken.join(',')}] 留[${plan.leave.map(x => x.name + 'x' + x.count).join(',')}] 已标记记录`)
-        return { ok: true, detail: `没标记箱子(${chestPos.x},${chestPos.y},${chestPos.z})打开看了: 里面${itemsText(insideMap)}; 拿有用背包到账${taken.join(',') || '无'}(双向${inspectTransfer.evidence}); 贵重不拿; 已标记记录剩余${itemsText(aggregateToMap(after))}` }
+        return { ok: true, detail: `未知箱子(${chestPos.x},${chestPos.y},${chestPos.z})打开看了并报告: 里面${itemsText(insideMap)}; ${inspectCd.take ? '玩家同意拿背包到账' + (taken.join(',') || '无') : '没拿(默认玩家箱子, 拿要问玩家)'}; 已记录剩余${itemsText(aggregateToMap(after))}` }
       } catch (e) { await closeChestWindow(win); return { ok: false, detail: '打开没标记箱子失败: ' + e.message } }
     },
     async retrieve (a, gen) {
-      { const cd = chestAccessDecision({ action: 'retrieve', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
+      // 按归属: 自己箱子自主取; 玩家/未知须玩家明确指令
       if (!a.item) return { ok: false, detail: 'retrieve 要指定 item, 如 {"item":"oak_log","count":16}' }
       const mem = loadMemory()
       let candidates = findChestsForItem(mem, a.item, pos())
@@ -10115,6 +10118,7 @@ function attach (bot, opts = {}) {
           return (a.maxDist == null || d <= a.maxDist) && (!a.campOnly || isCamp)
         })
       }
+      candidates = candidates.filter(c => chestAccessDecision({ action: 'retrieve', owner: c.owner, playerCommand: a.playerCommand, explicitChest: a.explicitChest }).allow)
       if (!candidates.length) {
         const known = (Array.isArray(mem.chests) ? mem.chests : [])
           .map(c => `(${c.x},${c.y},${c.z}): ${itemsText(c.items, 6)}`).join('; ')
@@ -10178,13 +10182,13 @@ function attach (bot, opts = {}) {
       return { ok: false, detail: lastDetail || `没能取出 ${a.item}` }
     },
     async pack (a, gen) {
-      { const cd = chestAccessDecision({ action: 'pack', playerCommand: a && a.playerCommand, explicitChest: a && a.explicitChest }); if (!cd.allow) return { ok: false, verdict: 'blocked', detail: cd.reason } }
+      // pack只收自己箱子家当, 玩家/未知箱子不动
       // 收拾营地全部家当出发: 营地周边分类箱逐件取回(食物/装备/铁锭优先, 杂物有空位才带), 穿甲带盾整理
       const mem = loadMemory(); mem.packedForTravel = true; saveMemory(mem)
       const base = findPlaces(mem).find(x => ['survival_base', 'base', 'home'].includes(x.category) && x.x != null)
       const cx = base ? base.x : pos().x, cz = base ? base.z : pos().z
       const chests = (Array.isArray(mem.chests) ? mem.chests : [])
-        .filter(c => Math.hypot(c.x - cx, c.z - cz) <= 64)
+        .filter(c => c.owner === 'bot' && Math.hypot(c.x - cx, c.z - cz) <= 64)
       if (!chests.length) return { ok: false, detail: `营地(${Math.round(cx)},${Math.round(cz)})周边64格记忆里没箱子, 没东西可收拾` }
       const prio = n => /^(cooked_|bread|baked_potato)/.test(n) ? 0
         : /_(helmet|chestplate|leggings|boots)$|^shield$/.test(n) ? 1
@@ -10206,9 +10210,9 @@ function attach (bot, opts = {}) {
       try { await organizeInventory(gen) } catch {}
       const invNow = Object.fromEntries(aggregateItems(bot.inventory.items()).map(i => [i.name, i.count]))
       const cooked = cookedFoodCount(invNow)
-      const left = (loadMemory().chests || []).filter(c => Math.hypot(c.x - cx, c.z - cz) <= 64)
+      const left = (loadMemory().chests || []).filter(c => c.owner === 'bot' && Math.hypot(c.x - cx, c.z - cz) <= 64)
         .flatMap(c => Object.entries(c.items || {}).map(([n, v]) => `${n}x${v}`))
-      const leftImportant = (loadMemory().chests || []).filter(c => Math.hypot(c.x - cx, c.z - cz) <= 64)
+      const leftImportant = (loadMemory().chests || []).filter(c => c.owner === 'bot' && Math.hypot(c.x - cx, c.z - cz) <= 64)
         .flatMap(c => Object.entries(c.items || {}).filter(([n]) => prio(n) < 5).map(([n, v]) => `${n}x${v}`))
       const packOk = cooked >= 16 && leftImportant.length === 0
       return { ok: packOk, verdict: packOk ? 'success' : 'partial',
@@ -10613,7 +10617,7 @@ function attach (bot, opts = {}) {
       const after = windowInvMap(win)
       // 打开箱子读实际内容更新记忆, 不靠自己记的账; 双向判定: 背包减少=箱子增加才算存入
       const inside = aggregateToMap(readContainerItems(win))
-      updateChestMemory(chestPos, inside, null, category)
+      updateChestMemory(chestPos, inside, null, category, 'bot')
       const transfer = judgeTransfer(before, after, boxBefore, inside)
       const deposited = {}
       for (const p of plan) {

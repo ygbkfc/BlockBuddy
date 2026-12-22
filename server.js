@@ -1676,10 +1676,9 @@ function dispatchSkill (skill, args) {
     if (!mg.allow) { if (Date.now() - (global.__modeGateLogAt || 0) > 60000) { global.__modeGateLogAt = Date.now(); appendLog(mg.reason) } return false } }
   // 玩家指令最高优先真执行: 玩家刚下的指令2分钟内AI周期决策不许打断/改派(保命flee/eat/stop除外),
   // 2026-12-17用户: 给他的指令他也不听/不专心发育。玩家新指令随时覆盖旧指令。
-  // 箱子叫拿才拿(2026-12-23): 自主存取看箱一律拦改develop; 玩家明确指令才带explicitChest放行
-  if (['store', 'retrieve', 'inspect_chest', 'pack'].includes(skill)) {
-    if (args && args.playerCommand) args = { ...args, explicitChest: true }
-    else { appendLog(`箱子叫拿才拿拦截自主 ${skill}: 改 develop, 不动箱子`); skill = 'develop'; args = { target: 'diamond', minutes: 4 } }
+  // 箱子按归属(2026-12-23修正): 自己箱子自主存取, 玩家/未知执行层按owner拦; 玩家指令带explicitChest放行
+  if (['store', 'retrieve', 'inspect_chest', 'pack'].includes(skill) && args && args.playerCommand) {
+    args = { ...args, explicitChest: true }
   }
   if (args && args.playerCommand) global.__lastPlayerCmd = { skill, at: Date.now() }
   else if (global.__lastPlayerCmd && Date.now() - global.__lastPlayerCmd.at < 120000 &&

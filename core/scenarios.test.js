@@ -87,7 +87,7 @@ const scenarios = [
   ['夜里近猎16格有怪取消例外', _test.huntGateDecision({food:9,hp:20,hasWoodKit:true,isNight:true,preyNear:true,hostile16:true}).allow, false],
   ['夜里近猎16格无怪放行', _test.huntGateDecision({food:9,hp:20,hasWoodKit:true,isNight:true,preyNear:true,hostile16:false}).allow, true],
   ['白天血10饥饿13没食物采食不hide', _test.developPlan({ hp: 10, food: 13, inventory: { stone_pickaxe: 1, stone_sword: 1 } }).action, 'hunt'],
-  ['白天血8饥饿10箱有面包先取箱不hide空转', _test.developPlan({ hp: 8, food: 10, huntZeroStreak: 4, hasCamp: true, campDist: 30, chestItems: { bread: 32 }, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } }).chestBlocked, 'retrieve_material'],
+  ['白天血8饥饿10箱有面包先取箱不hide空转', _test.developPlan({ hp: 8, food: 10, huntZeroStreak: 4, hasCamp: true, campDist: 30, chestItems: { bread: 32 }, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } }).action, 'retrieve_material'],
   ['白天血8饥饿10无箱食零收获无家派camp回营地换源', _test.developPlan({ hp: 8, food: 10, huntZeroStreak: 4, hasCamp: true, campDist: 30, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } }).action, 'camp'],
   ['白天血7饥饿12有原木先合木板做剑不hide空转', _test.developPlan({ hp: 7, food: 12, inventory: { dark_oak_log: 1 } }).action, 'craft'],
   ['白天血7饥饿10无武器木板够先合台做剑不挖石双排除', _test.developPlan({ hp: 7, food: 10, inventory: { wooden_pickaxe: 1, dark_oak_planks: 16 } }).action, 'craft'],
@@ -105,7 +105,7 @@ const scenarios = [
   ['熟食10存8留2', _test.storeFoodDecision({ cooked: 10 }).excess, 8],
   ['存粮怪贴脸先flee', _test.storeFoodDecision({ cooked: 10, hostileDist: 5 }).fleeFirst, true],
   ['存粮夜里怪近暂缓', _test.storeFoodDecision({ cooked: 10, isNight: true, hostileDist: 10 }).store, false],
-  ['develop熟食4压过挖矿先存', _test.developPlan({ ...base, inventory: { ...kit, cooked_beef: 4 } }).chestBlocked, 'store_food'],
+  ['develop熟食4压过挖矿先存', _test.developPlan({ ...base, inventory: { ...kit, cooked_beef: 4 } }).action, 'store_food'],
   ['develop常备2箱存不取回循环', _test.developPlan({ ...base, inventory: { ...kit } }).action, 'mine'],
   ['床合成立刻放', _test.bedPlaceDecision({ hasBedItem: true }).place, true],
   ['已有campBed不重复放床', _test.bedPlaceDecision({ hasBedItem: true, campBedKnown: true }).place, false],
@@ -148,9 +148,9 @@ const scenarios = [
   ['重建空背包只砍差额3原木', _test.developPlan({ hp: 16, food: 14, chestFood: 5, chestFoodDist: 300, bedsideChest: true, inventory: {} }).count, 3],
   ['取食挂起木料够合木棍不collect_log', _test.retrieveFoodDecision({ cooked: 0, chestFood: 5, chestFoodDist: 300, bedsideChest: true, hp: 16, food: 14, hasWeapon: false, hasPickaxe: false, logs: 43, samePlanks: 12, stick: 0, hasTable: true }).item, 'stick'],
   ['取食挂起有剑无镐合木镐', _test.retrieveFoodDecision({ cooked: 0, chestFood: 5, chestFoodDist: 300, bedsideChest: true, hp: 16, food: 14, hasWeapon: true, hasPickaxe: false, logs: 0, samePlanks: 12, stick: 3, hasTable: true }).item, 'wooden_pickaxe'],
-  ['develop白天取食压过空猎', _test.developPlan({ hp: 20, food: 14, chestFood: 2, chestFoodDist: 10, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } }).chestBlocked, 'retrieve_food'],
-  ['床边箱粮才算营地存粮', _test.campChestFoodOf({ campBed: { x: 0, y: 64, z: 0, at: '2026-12-20T00:00:00Z' }, chests: [{ x: 3, y: 64, z: 0, items: { cooked_beef: 4 } }, { x: 500, y: 64, z: 0, items: { cooked_beef: 4 } }] }, { x: 0, z: 0 }).campFood, 4],
-  ['旧远箱不算营地存粮', _test.campChestFoodOf({ campBed: { x: 0, y: 64, z: 0, at: '2026-12-20T00:00:00Z' }, chests: [{ x: 500, y: 64, z: 0, items: { cooked_beef: 4 } }] }, { x: 0, z: 0 }).campFood, 0],
+  ['develop白天取食压过空猎', _test.developPlan({ hp: 20, food: 14, chestFood: 2, chestFoodDist: 10, inventory: { stone_pickaxe: 1, stone_sword: 1, stone_axe: 1, stone_shovel: 1 } }).action, 'retrieve_food'],
+  ['床边箱粮才算营地存粮', _test.campChestFoodOf({ campBed: { x: 0, y: 64, z: 0, at: '2026-12-20T00:00:00Z' }, chests: [{ x: 3, y: 64, z: 0, owner: 'bot', items: { cooked_beef: 4 } }, { x: 500, y: 64, z: 0, owner: 'bot', items: { cooked_beef: 4 } }] }, { x: 0, z: 0 }).campFood, 4],
+  ['旧远箱不算营地存粮', _test.campChestFoodOf({ campBed: { x: 0, y: 64, z: 0, at: '2026-12-20T00:00:00Z' }, chests: [{ x: 500, y: 64, z: 0, owner: 'bot', items: { cooked_beef: 4 } }] }, { x: 0, z: 0 }).campFood, 0],
   ['零进展连续3次熔断', _test.zeroProgressDecision({ key: 'craft:white_bed', detail: '材料不够2', invTotal: 5, hp: 20, food: 14, x: 0, z: 0, streak: 2 }, { key: 'craft:white_bed', ok: false, detail: '材料不够3', invTotal: 5, hp: 20, food: 14, x: 1, z: 0 }).circuitOpen, true],
   ['collect_stone挖土丢垃圾不算进展', _test.zeroProgressGain({ action: 'collect_stone' }, { cobblestone: 2, dirt: 50 }, { cobblestone: 1, dirt: 60 }), false],
   ['collect_stone圆石到账算进展', _test.zeroProgressGain({ action: 'collect_stone' }, { cobblestone: 2 }, { cobblestone: 5, dirt: 9 }), true],
@@ -180,7 +180,7 @@ const scenarios = [
   ['猎物拉黑不误伤其他猎物', _test.preyBlacklisted(_test.preyBlacklistAdd([], 42, 1000), 43, 2000), false],
   ['进猎区前扫远程怪24格拦', _test.huntRangedGateDecision({ hp: 20, rangedDist: 20 }).abort, true],
   ['近箱汇总不被前10截断', _test.chestSummaryOrder(
-    Array.from({ length: 12 }, (_, i) => ({ x: 500 + i, z: 500, items: {} })).concat([{ x: 3, z: 4, items: { cooked_beef: 3 } }]),
+    Array.from({ length: 12 }, (_, i) => ({ x: 500 + i, z: 500, items: {} })).concat([{ x: 3, z: 4, owner: 'bot', items: { cooked_beef: 3 } }]),
     { x: 0, z: 0 })[0].items.cooked_beef, 3]
 ]
 let fail = 0
@@ -246,9 +246,9 @@ console.log(`scenarios: ${scenarios.length} 场景全过`)
   chk('非核心路径保持静默', !T.coreCatchDecision(null, 'wander', e5, 1000).log)
   // Q6床边64审计口径
   chk('床边64内箱粮算存粮', T.campChestFoodOf({ campBed: { x: 0, y: 64, z: 0, at: '2026-12-20T00:00:00Z' },
-    chests: [{ x: 60, y: 64, z: 0, items: { cooked_beef: 3 } }] }, { x: 0, z: 0 }).campFood === 3)
+    chests: [{ x: 60, y: 64, z: 0, owner: 'bot', items: { cooked_beef: 3 } }] }, { x: 0, z: 0 }).campFood === 3)
   chk('床边65外箱粮不算存粮', T.campChestFoodOf({ campBed: { x: 0, y: 64, z: 0, at: '2026-12-20T00:00:00Z' },
-    chests: [{ x: 65, y: 64, z: 0, items: { cooked_beef: 3 } }] }, { x: 0, z: 0 }).campFood === 0)
+    chests: [{ x: 65, y: 64, z: 0, owner: 'bot', items: { cooked_beef: 3 } }] }, { x: 0, z: 0 }).campFood === 0)
   // Q7追猎位移算进展
   chk('追猎位移算进展', T.zeroProgressGain({ action: 'hunt' }, {}, {}, { chasing: true, dist: 10 }))
   chk('普通位移不冒充进展', !T.zeroProgressGain({ action: 'hunt' }, {}, {}, { chasing: false, dist: 10 }))
